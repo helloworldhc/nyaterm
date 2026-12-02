@@ -13,7 +13,7 @@ use nyaterm_core::TransferBrowserViewMode;
 use nyaterm_files::file_browser::listing::{FileBrowserSortColumn, FileBrowserSortDirection};
 use nyaterm_files::sftp::SftpFileEntry;
 use nyaterm_ui::NyaInputState;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Colours the transfers panel needs that are not on the palette itself.
@@ -42,10 +42,15 @@ pub(in crate::features) struct TransferBrowserPresentation {
     pub tree: crate::features::transfers::TransferTreePresentation,
     pub tree_focus: FocusHandle,
     pub local_backend: bool,
+    pub upload_shortcut: String,
+    pub download_shortcut: String,
     pub path: String,
     pub terminal_cwd: Option<String>,
     pub home_dir: String,
     pub path_editing: bool,
+    pub path_completion: nyaterm_file_browser_gpui::completion::CompletionPresentation,
+    pub path_completion_scroll: ScrollHandle,
+    pub path_completion_edited: bool,
     pub expanded_children_path: Option<String>,
     /// The filtered, sorted listing straight from the state's memo. A progress batch
     /// leaves the memo alone, so this is a refcount bump on the hot path.
@@ -70,6 +75,7 @@ pub(in crate::features) struct TransferBrowserPresentation {
     pub focus: FocusHandle,
     pub rename: Option<TransferRenameState>,
     pub auto_sync_cwd_enabled: bool,
+    pub cwd_tracking: crate::models::transfer_ui::TransferCwdTracking,
     pub connection_id: Option<String>,
     /// Built where the field is revealed, never in render.
     pub search_field: Option<Entity<NyaInputState>>,
@@ -111,6 +117,9 @@ pub(in crate::features) struct TransferPanel {
     /// Weak, so the panel does not keep the app alive.
     app: WeakEntity<NyaTermApp>,
     snapshot: Option<TransferSnapshot>,
+    pub(super) queue_scroll: gpui::ListState,
+    queue_positions: HashMap<String, usize>,
+    queue_updates: HashMap<String, TransferJobRowSnapshot>,
     #[cfg(test)]
     paint_count: usize,
     #[cfg(test)]
@@ -122,6 +131,9 @@ impl TransferPanel {
         Self {
             app,
             snapshot: None,
+            queue_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(100.)),
+            queue_positions: HashMap::new(),
+            queue_updates: HashMap::new(),
             #[cfg(test)]
             paint_count: 0,
             #[cfg(test)]
@@ -138,8 +150,55 @@ impl TransferPanel {
         snapshot: TransferSnapshot,
         cx: &mut Context<Self>,
     ) {
+        let offset = self.queue_scroll.logical_scroll_top();
+        let anchor = self
+            .snapshot
+            .as_ref()
+            .and_then(|old| old.queue.rows.get(offset.item_ix))
+            .map(|row| row.id.clone());
+        self.queue_positions = snapshot
+            .queue
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.id.clone(), index))
+            .collect();
+        self.queue_updates.clear();
+        self.queue_scroll.reset(snapshot.queue.rows.len());
+        if let Some(index) = anchor.and_then(|id| self.queue_positions.get(&id).copied()) {
+            self.queue_scroll.scroll_to(gpui::ListOffset {
+                item_ix: index,
+                offset_in_item: offset.offset_in_item,
+            });
+        }
         self.snapshot = Some(snapshot);
         cx.notify();
+    }
+
+    pub(super) fn queue_row(&self, index: usize) -> Option<&TransferJobRowSnapshot> {
+        let row = self.snapshot.as_ref()?.queue.rows.get(index)?;
+        Some(self.queue_updates.get(&row.id).unwrap_or(row))
+    }
+
+    pub(in crate::features) fn update_queue_progress(
+        &mut self,
+        rows: Vec<TransferJobRowSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for mut row in rows {
+            if let Some(&index) = self.queue_positions.get(&row.id) {
+                if let Some(previous) = self.queue_row(index) {
+                    row.operation_label = previous.operation_label.clone();
+                }
+                self.queue_scroll.remeasure_items(index..index + 1);
+                self.queue_updates.insert(row.id.clone(), row);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// The one hop from a panel interaction back to the owner.
@@ -282,7 +341,38 @@ mod tests {
                     self.app.update(cx, |app, cx| {
                         crate::features::view_widgets::full_window_overlay_layer(
                             "transfer-favorites-menu-input-layer",
-                            app.transfer_browser_favorites_menu_overlay(cx),
+                            app.transfer_browser_favorites_menu_overlay(window, cx),
+                        )
+                        .into_any_element()
+                    })
+                });
+            let upload_overlay = self
+                .app
+                .read(cx)
+                .transfer
+                .browser_view()
+                .upload_menu
+                .is_some()
+                .then(|| {
+                    self.app.update(cx, |app, cx| {
+                        crate::features::view_widgets::full_window_overlay_layer(
+                            "transfer-upload-menu-input-layer",
+                            app.transfer_browser_upload_menu_overlay(cx),
+                        )
+                        .into_any_element()
+                    })
+                });
+            let job_overlay = self
+                .app
+                .read(cx)
+                .transfer
+                .transfer_job_menu()
+                .is_some()
+                .then(|| {
+                    self.app.update(cx, |app, cx| {
+                        crate::features::view_widgets::full_window_overlay_layer(
+                            "transfer-job-menu-input-layer",
+                            app.transfer_job_menu_overlay(cx),
                         )
                         .into_any_element()
                     })
@@ -304,6 +394,8 @@ mod tests {
                 )
                 .children(overlay)
                 .children(favorites_overlay)
+                .children(upload_overlay)
+                .children(job_overlay)
         }
     }
 
@@ -312,6 +404,13 @@ mod tests {
         root: &Path,
     ) -> (Entity<NyaTermApp>, &'a mut VisualTestContext) {
         let app = app(cx, root);
+        host_app(cx, app)
+    }
+
+    fn host_app(
+        cx: &mut TestAppContext,
+        app: Entity<NyaTermApp>,
+    ) -> (Entity<NyaTermApp>, &mut VisualTestContext) {
         cx.update_entity(&app, |app, cx| {
             app.sync_component_theme(cx);
             app.open_or_toggle_panel(NavItem::Transfers, cx);
@@ -323,6 +422,7 @@ mod tests {
             nyaterm_ui::nya_root(host, window, cx)
         });
         let vcx: &mut VisualTestContext = vcx;
+        vcx.update(|window, _| window.activate_window());
         vcx.run_until_parked();
         for _ in 0..3 {
             vcx.update(|window, cx| {
@@ -877,6 +977,20 @@ mod tests {
             .debug_bounds("transfer-tree-details")
             .expect("structured file details");
         assert_eq!(details.size.width, px(208.));
+        let cwd_marker = vcx.debug_bounds(marker).unwrap();
+        vcx.simulate_mouse_move(cwd_marker.center(), None, Modifiers::none());
+        vcx.executor().advance_clock(Duration::from_secs(1));
+        vcx.run_until_parked();
+        draw_path_fixture(vcx);
+        assert!(
+            vcx.debug_bounds("transfer-tree-details").is_none(),
+            "status tooltips must not also open file details"
+        );
+        vcx.simulate_mouse_move(row_bounds.center(), None, Modifiers::none());
+        vcx.executor().advance_clock(Duration::from_millis(800));
+        vcx.run_until_parked();
+        draw_path_fixture(vcx);
+        assert!(vcx.debug_bounds("transfer-tree-details").is_some());
         vcx.simulate_click(row_bounds.center(), Modifiers::none());
         vcx.simulate_mouse_move(
             row_bounds.center() - gpui::point(px(0.), px(56.)),
@@ -1020,6 +1134,79 @@ mod tests {
     }
 
     #[test]
+    fn path_completion_in_sidebar_fills_then_navigates_selected_child() {
+        use nyaterm_file_browser_gpui::completion::CompletionStatus;
+        let test_dir = TestConfigDir::new("nyaterm-sidebar-completion");
+        std::fs::create_dir_all(test_dir.path().join("alpha").join("child")).unwrap();
+        let mut cx = TestAppContext::single();
+        cx.executor().allow_parking();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let (app, vcx) = hosted_file_browser(&mut cx, test_dir.path());
+        let button = vcx.debug_bounds("transfer-browser-path-edit").unwrap();
+        vcx.simulate_click(button.center(), Modifiers::none());
+        draw_path_fixture(vcx);
+        vcx.simulate_input(&test_dir.path().join("al").display().to_string());
+        let wait_for_candidate = |vcx: &mut VisualTestContext, name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                draw_path_fixture(vcx);
+                vcx.executor().advance_clock(Duration::from_millis(20));
+                if vcx.update(|_, cx| {
+                    let completion = &app.read(cx).transfer.browser_view().completion.presentation;
+                    completion.status == CompletionStatus::Ready
+                        && completion
+                            .candidates
+                            .first()
+                            .is_some_and(|c| c.label == name)
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "completion timed out: {name}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for_candidate(vcx, "alpha");
+        vcx.update(|_, cx| {
+            assert!(
+                app.read(cx)
+                    .transfer
+                    .browser_view()
+                    .completion
+                    .presentation
+                    .selected
+                    .is_none()
+            );
+        });
+        vcx.simulate_keystrokes("tab");
+        wait_for_candidate(vcx, "child");
+        vcx.update(|_, cx| {
+            let browser = app.read(cx).transfer.browser_view();
+            assert!(browser.path_editing);
+            assert_eq!(browser.path, "/remote");
+            assert!(
+                browser
+                    .path_draft
+                    .ends_with(if cfg!(windows) { "alpha\\" } else { "alpha/" })
+            );
+        });
+        vcx.simulate_keystrokes("down enter");
+        wait_for_browser(vcx, &app);
+        vcx.update(|_, cx| {
+            let browser = app.read(cx).transfer.browser_view();
+            assert!(!browser.path_editing);
+            assert_eq!(
+                browser.path,
+                test_dir
+                    .path()
+                    .join("alpha")
+                    .join("child")
+                    .to_str()
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
     fn path_edit_button_builds_a_focused_selected_input_and_preserves_editing_shortcuts() {
         let test_dir = TestConfigDir::new("nyaterm-path-edit");
         let mut cx = TestAppContext::single();
@@ -1068,6 +1255,19 @@ mod tests {
             );
             assert!(app.read(cx).transfer.browser_view().search.is_empty());
         });
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|_, cx| {
+            let app = app.read(cx);
+            assert!(app.transfer.browser_view().path_editing);
+            assert!(
+                !app.transfer
+                    .browser_view()
+                    .completion
+                    .presentation
+                    .visible()
+            );
+        });
+        draw_path_fixture(vcx);
         vcx.simulate_keystrokes("escape");
         vcx.update(|window, cx| {
             let app = app.read(cx);
@@ -1285,6 +1485,108 @@ mod tests {
     }
 
     #[test]
+    fn favorites_menu_measures_unicode_paths_and_respects_width_limits() {
+        let test_dir = TestConfigDir::new("nyaterm-favorites-width");
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let (app, vcx) = hosted_file_browser(&mut cx, test_dir.path());
+        for (path, viewport_width) in [
+            (None, 1000.),
+            (Some("/short".to_string()), 1000.),
+            (Some(format!("/{}", "中文目录".repeat(6))), 1000.),
+            (Some(format!("/{}", "long-directory/".repeat(12))), 1000.),
+            (Some("/short".to_string()), 316.),
+            (Some("/short".to_string()), 300.),
+            (Some(format!("/{}", "中文目录".repeat(12))), 276.),
+            (Some(format!("/{}", "中文目录".repeat(12))), 260.),
+        ] {
+            vcx.update(|_, cx| {
+                app.update(cx, |app, _| {
+                    app.shell.set_viewport_size_for_test((viewport_width, 720.));
+                    app.transfer
+                        .replace_browser_favorites(path.iter().cloned().collect());
+                });
+            });
+            show_favorites_menu(vcx, &app, viewport_width - 4., 100.);
+            let menu = vcx.debug_bounds("transfer-browser-favorites-menu").unwrap();
+            let expected = vcx.update(|window, cx| {
+                let label = path.as_deref().unwrap_or("");
+                let mut run = window.text_style().to_run(label.len());
+                run.font = app.read(cx).gpui_ui_font().font();
+                let measured = f32::from(
+                    window
+                        .text_system()
+                        .shape_line(label.into(), px(12.), &[run], None)
+                        .width,
+                );
+                (measured.ceil() + 88.)
+                    .clamp(260., 400.)
+                    .min(viewport_width - 16.)
+            });
+            assert_eq!(menu.size.width, px(expected));
+            assert!(menu.left() >= px(8.));
+            assert_eq!(menu.right(), px(viewport_width - 8.));
+            if let Some(path) = &path {
+                let remove = Box::leak(
+                    format!("transfer-browser-favorite-menu-remove-{path}").into_boxed_str(),
+                );
+                let action = vcx.debug_bounds(remove).expect("reserved remove action");
+                assert!(action.left() >= menu.left());
+                assert!(action.right() < menu.right());
+            }
+            vcx.simulate_keystrokes("escape");
+            draw_path_fixture(vcx);
+        }
+    }
+
+    #[test]
+    fn file_details_open_below_pointer_without_moving_the_row() {
+        let test_dir = TestConfigDir::new("nyaterm-file-hover-position");
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let (app, vcx) = hosted_file_browser(&mut cx, test_dir.path());
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.transfer.replace_browser_entries_for_test(vec![
+                    super::super::tests_support::browser_entry(0),
+                ]);
+                app.flush_transfer_panel_snapshot(cx);
+            });
+        });
+        draw_path_fixture(vcx);
+        let row = vcx
+            .debug_bounds("transfer-browser-entry-/remote/entry-0000")
+            .unwrap();
+        let pointer = gpui::point(row.left() + px(80.), row.center().y);
+        vcx.simulate_mouse_move(pointer, None, Modifiers::none());
+        vcx.executor().advance_clock(Duration::from_millis(800));
+        vcx.run_until_parked();
+        draw_path_fixture(vcx);
+        let details = vcx
+            .debug_bounds("transfer-browser-entry-details")
+            .expect("file details card");
+        assert!(details.left() >= pointer.x + px(12.));
+        assert!(details.top() >= pointer.y + px(16.));
+        assert_eq!(
+            vcx.debug_bounds("transfer-browser-entry-/remote/entry-0000"),
+            Some(row)
+        );
+        vcx.simulate_mouse_move(
+            pointer + gpui::point(px(10.), px(0.)),
+            None,
+            Modifiers::none(),
+        );
+        draw_path_fixture(vcx);
+        assert_eq!(
+            vcx.debug_bounds("transfer-browser-entry-details"),
+            Some(details)
+        );
+        vcx.simulate_click(pointer, Modifiers::none());
+        draw_path_fixture(vcx);
+        assert!(vcx.debug_bounds("transfer-browser-entry-details").is_none());
+    }
+
+    #[test]
     fn favorites_menu_add_remove_keyboard_and_focus_restore() {
         let test_dir = TestConfigDir::new("nyaterm-favorites-actions");
         let mut cx = TestAppContext::single();
@@ -1296,7 +1598,7 @@ mod tests {
                 .unwrap()
                 .size
                 .width,
-            px(220.)
+            px(260.)
         );
         let add = vcx
             .debug_bounds("transfer-browser-favorite-menu-add-current")
@@ -1624,6 +1926,188 @@ mod tests {
                 Some(entries[4].path.as_str())
             );
         });
+    }
+
+    #[test]
+    fn upload_menu_items_open_the_matching_picker_and_close_the_menu() {
+        use crate::models::{TransferBrowserUploadMenuState, TransferPathPromptKind};
+        let test_dir = TestConfigDir::new("nyaterm-upload-menu-actions");
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = crate::features::test_support::app_with_visible_android_session(
+            &mut cx,
+            test_dir.path(),
+            "upload-test",
+            "/device",
+        );
+        let (app, vcx) = host_app(&mut cx, app);
+        for (selector, kind) in [
+            (
+                "transfer-browser-upload-menu-files",
+                TransferPathPromptKind::UploadFile,
+            ),
+            (
+                "transfer-browser-upload-menu-folder",
+                TransferPathPromptKind::UploadDirectory,
+            ),
+            (
+                "transfer-browser-upload-menu-folder-contents",
+                TransferPathPromptKind::UploadDirectoryContents,
+            ),
+        ] {
+            vcx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    app.transfer
+                        .open_browser_upload_menu(TransferBrowserUploadMenuState {
+                            x: px(20.),
+                            y: px(20.),
+                        });
+                    app.flush_transfer_panel_snapshot(cx);
+                })
+            });
+            draw_path_fixture(vcx);
+            let item = vcx
+                .debug_bounds(selector)
+                .expect("upload menu item is visible");
+            vcx.simulate_click(item.center(), Modifiers::none());
+            vcx.update(|_, cx| {
+                let transfer = &app.read(cx).transfer;
+                assert!(transfer.browser_view().upload_menu.is_none());
+                assert!(transfer.browser_view().path_menu.is_none());
+                assert!(transfer.path_prompt_is_open());
+            });
+            assert!(vcx.did_prompt_for_paths());
+            vcx.simulate_path_prompt_response(|options| {
+                assert_eq!(options.files, kind == TransferPathPromptKind::UploadFile);
+                assert_eq!(
+                    options.directories,
+                    kind != TransferPathPromptKind::UploadFile
+                );
+                assert!(options.multiple);
+                None
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| assert!(!app.read(cx).transfer.path_prompt_is_open()));
+        }
+    }
+
+    #[test]
+    fn upload_and_job_menus_block_file_selection_until_outside_click_dismisses() {
+        use crate::models::{
+            TransferBrowserUploadMenuState, TransferJobKind, TransferJobState, TransferJobStatus,
+        };
+        for job_menu in [false, true] {
+            let test_dir = TestConfigDir::new("nyaterm-transfer-menu-pointer");
+            let mut cx = TestAppContext::single();
+            let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+            let (app, vcx) = hosted_file_browser(&mut cx, test_dir.path());
+            let entries = (0..8)
+                .map(super::super::tests_support::browser_entry)
+                .collect::<Vec<_>>();
+            vcx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    app.transfer
+                        .replace_browser_entries_for_test(entries.clone());
+                    app.transfer.select_browser_entry(entries[0].identity_key());
+                    app.flush_transfer_panel_snapshot(cx);
+                })
+            });
+            draw_path_fixture(vcx);
+            let row = vcx
+                .debug_bounds("transfer-browser-entry-/remote/entry-0001")
+                .unwrap();
+            let position = gpui::point(px(20.), row.top() - px(8.));
+            vcx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    if job_menu {
+                        app.transfer.enqueue_transfer_job(TransferJobState {
+                            source_type: None,
+                            id: "menu-test".into(),
+                            session_id: Some("path-test".into()),
+                            kind: TransferJobKind::Upload {
+                                local_path: Default::default(),
+                                remote_path: "/remote/item".into(),
+                            },
+                            status: TransferJobStatus::Completed,
+                            detail: String::new(),
+                            created_at_ms: 0,
+                            display_name: String::new(),
+                            entries: Vec::new(),
+                            summary: None,
+                            progress: None,
+                            control: None,
+                            speed: Default::default(),
+                        });
+                        assert!(app.transfer.open_transfer_job_menu_at(
+                            "menu-test",
+                            position.x,
+                            position.y
+                        ));
+                    } else {
+                        app.transfer
+                            .open_browser_upload_menu(TransferBrowserUploadMenuState {
+                                x: position.x,
+                                y: position.y,
+                            });
+                    }
+                    app.flush_transfer_panel_snapshot(cx);
+                })
+            });
+            draw_path_fixture(vcx);
+            let selector = if job_menu {
+                "transfer-job-menu"
+            } else {
+                "transfer-browser-upload-menu"
+            };
+            let menu = vcx
+                .debug_bounds(selector)
+                .expect("real transfer menu is mounted");
+            // Padding is intentionally inert: clicking it must neither dismiss the
+            // menu nor select the file row that it covers.
+            let inside = gpui::point(menu.left() + px(2.), row.center().y);
+            assert!(menu.contains(&inside));
+            for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+                vcx.simulate_mouse_move(inside, None, Modifiers::none());
+                vcx.simulate_mouse_down(inside, button, Modifiers::none());
+                vcx.simulate_mouse_up(inside, button, Modifiers::none());
+            }
+            draw_path_fixture(vcx);
+            assert!(vcx.debug_bounds(selector).is_some());
+            vcx.update(|_, cx| {
+                let browser = app.read(cx).transfer.browser_view();
+                assert_eq!(
+                    browser.selected_remote_path.as_deref(),
+                    Some(entries[0].path.as_str())
+                );
+                assert!(browser.path_menu.is_none());
+                assert!(browser.drag_selection.is_none());
+            });
+            let outside = gpui::point(row.left() + px(280.), row.center().y);
+            assert!(!menu.contains(&outside));
+            vcx.simulate_click(outside, Modifiers::none());
+            draw_path_fixture(vcx);
+            assert!(vcx.debug_bounds(selector).is_none());
+            vcx.update(|_, cx| {
+                let transfer = &app.read(cx).transfer;
+                assert!(transfer.browser_view().upload_menu.is_none());
+                assert!(transfer.transfer_job_menu().is_none());
+                assert_eq!(
+                    transfer.browser_view().selected_remote_path.as_deref(),
+                    Some(entries[0].path.as_str())
+                );
+            });
+            vcx.simulate_click(outside, Modifiers::none());
+            vcx.update(|_, cx| {
+                assert_eq!(
+                    app.read(cx)
+                        .transfer
+                        .browser_view()
+                        .selected_remote_path
+                        .as_deref(),
+                    Some(entries[1].path.as_str())
+                )
+            });
+        }
     }
 
     #[test]
@@ -2255,6 +2739,70 @@ mod tests {
     }
 
     #[test]
+    fn ten_thousand_queue_rows_only_build_the_viewport_and_patch_progress_in_place() {
+        use crate::models::{TransferJobKind, TransferJobRowSnapshot, TransferJobStatus};
+        let dir = TestConfigDir::new("nyaterm-queue-virtualization");
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = app(&mut cx, dir.path());
+        let panel = app.update(&mut cx, |app, cx| {
+            app.sync_component_theme(cx);
+            app.flush_transfer_panel_snapshot(cx);
+            app.transfer_panel.clone()
+        });
+        panel.update(&mut cx, |panel, cx| {
+            let mut snapshot = panel.snapshot.take().unwrap();
+            snapshot.has_session = true;
+            snapshot.queue.rows = (0..10_000)
+                .map(|index| TransferJobRowSnapshot {
+                    operation_label: None,
+                    source_type: None,
+                    id: format!("job-{index}"),
+                    kind: TransferJobKind::Download {
+                        remote_path: "/file".into(),
+                        raw_path_token: None,
+                        local_path: "file".into(),
+                    },
+                    status: TransferJobStatus::Running,
+                    display_name: "file".into(),
+                    detail: "running".into(),
+                    created_at_ms: 0,
+                    progress: None,
+                    summary: None,
+                    speed_bytes_per_sec: 0.,
+                })
+                .collect();
+            panel.set_snapshot(snapshot, cx);
+        });
+        let host_panel = panel.clone();
+        let (_, vcx) = cx.add_window_view(move |_, _| QueueHost {
+            panel: host_panel,
+            width: 400.,
+        });
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        panel.read_with(vcx, |panel, _| {
+            assert!(panel.rows_built() > 0 && panel.rows_built() < 100)
+        });
+        panel.update(vcx, |panel, cx| {
+            let original = panel.snapshot.as_ref().unwrap().queue.rows.clone();
+            let mut changed = original[0].clone();
+            changed.speed_bytes_per_sec = 42.;
+            panel.update_queue_progress(vec![changed], cx);
+            assert!(std::sync::Arc::ptr_eq(
+                &original,
+                &panel.snapshot.as_ref().unwrap().queue.rows
+            ));
+            assert_eq!(panel.queue_row(0).unwrap().speed_bytes_per_sec, 42.);
+            assert_eq!(panel.queue_row(1).unwrap().speed_bytes_per_sec, 0.);
+        });
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    #[test]
     fn long_transfer_text_shrinks_without_displacing_status_when_panel_resizes() {
         use crate::models::{TransferJobKind, TransferJobRowSnapshot, TransferJobStatus};
         use std::path::PathBuf;
@@ -2303,7 +2851,8 @@ mod tests {
                         summary: None,
                         speed_bytes_per_sec: 1024. * 1024. * 128.,
                     }]);
-                    cx.notify();
+                    let snapshot = panel.snapshot.take().unwrap();
+                    panel.set_snapshot(snapshot, cx);
                 });
             });
             let mut previous_name_width = px(0.);
@@ -2392,6 +2941,7 @@ mod tests {
             response_receivers.push(
                 broker
                     .enqueue_decision_request_for_test(SftpDuplicateRequest {
+                        allow_overwrite: true,
                         direction: SftpTransferDirection::Upload,
                         source_path: format!("/local/{name}"),
                         target_path: format!("/remote/{name}"),
@@ -2526,6 +3076,7 @@ mod tests {
         let broker = vcx.update(|_, cx| app.read(cx).session.prompt_duplicate_broker());
         let batch = UploadBatchDuplicateResolver::new(broker.clone());
         let request = |name: &str| SftpDuplicateRequest {
+            allow_overwrite: true,
             direction: SftpTransferDirection::Upload,
             source_path: format!("/local/{name}"),
             target_path: format!("/remote/{name}"),

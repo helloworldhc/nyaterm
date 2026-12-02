@@ -289,7 +289,6 @@ impl NyaTermApp {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        self.mark_user_activity();
         self.recording.set_search_draft(text);
         cx.notify();
     }
@@ -483,6 +482,20 @@ fn recording_launch_context(
         SessionLaunchConfig::Local(config) => {
             (config.name.clone(), "local".to_string(), None, None, None)
         }
+        SessionLaunchConfig::Et(config) => (
+            config.ssh.name.clone(),
+            "et".into(),
+            Some(config.ssh.host.clone()),
+            Some(config.ssh.port),
+            Some(config.ssh.username.clone()),
+        ),
+        SessionLaunchConfig::Mosh(config) => (
+            config.ssh.name.clone(),
+            "mosh".into(),
+            Some(config.ssh.host.clone()),
+            Some(config.ssh.port),
+            Some(config.ssh.username.clone()),
+        ),
         SessionLaunchConfig::Ssh(config) => (
             config.name.clone(),
             "ssh".to_string(),
@@ -511,12 +524,22 @@ fn recording_launch_context(
             Some(config.port),
             Some(config.username.clone()),
         ),
+        SessionLaunchConfig::Spice(config) => {
+            (config.name.clone(), "spice".into(), None, None, None)
+        }
         SessionLaunchConfig::Vnc(config) => (
             config.name.clone(),
             "vnc".to_string(),
             Some(config.host.clone()),
             Some(config.port),
             None,
+        ),
+        SessionLaunchConfig::Ftp(config) => (
+            config.name.clone(),
+            "ftp".to_string(),
+            Some(config.host.clone()),
+            Some(config.port),
+            Some(config.username.clone()),
         ),
     }
 }

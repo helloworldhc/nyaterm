@@ -52,6 +52,7 @@ impl NyaTermApp {
             transfer_panel_height: self.transfer.panel_height().round().clamp(60., 600.) as u32,
             serial_send_panel_height: self.shell.command_send_height().round() as u32,
             bottom_panel_mode: bottom_panel_mode.to_string(),
+            quick_commands_visible: Some(self.quick_commands_is_visible()),
             active_left_panel: self
                 .shell
                 .active_left_panel()
@@ -146,6 +147,11 @@ impl NyaTermApp {
     }
 
     pub(crate) fn shutdown_blocking_jobs(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.close_note_hosts_for_shutdown(cx);
+        // Webviews own processes; they must go before the window does, or a
+        // browser would outlive the application it was opened from.
+        self.shutdown_browser_tabs();
+        let networktools_worker = self.networktools.take_shutdown();
         self.stop_mcp_background_operations(cx);
         let mcp_shutdown = self
             .mcp
@@ -156,11 +162,19 @@ impl NyaTermApp {
         self.ai.invalidate_provider_jobs();
         self.ai.cancel_all_chats_and_agents();
         let agent_worker = self.ai.shutdown_agent_management_worker();
+        self.transfer.path_completion_mut().reset();
+        for workspace in self.file_manager.all_workspaces() {
+            workspace.update(cx, |workspace, _| {
+                workspace.left.completion.reset();
+                workspace.right.completion.reset();
+            });
+        }
         let stop_jobs = self.blocking_jobs.begin_shutdown();
         let stop_transfers = self.transfer.begin_bulk_shutdown();
         let ssh_connections = self.session.ssh_connection_pool();
         self.remote_desktop.routes.clear();
         self.shutdown_remote_desktop_workers();
+        let spice_shutdown = self.remote_desktop.take_spice_shutdown();
         self.android.shutdown();
         #[cfg(windows)]
         let native_hosts = self.remote_desktop.take_native_hosts_for_shutdown();
@@ -199,6 +213,9 @@ impl NyaTermApp {
             }
             cx.background_spawn(async move {
                 stop_editor_watchers.await;
+                if let Some(worker) = networktools_worker {
+                    let _ = worker.join();
+                }
                 session_shutdown();
                 if let Some(shutdown) = frame_worker {
                     shutdown();
@@ -213,6 +230,7 @@ impl NyaTermApp {
                 }
                 mcp_shutdown();
                 stop_jobs();
+                spice_shutdown();
                 stop_transfers();
                 ssh_connections.finish_disconnects();
             })
@@ -384,7 +402,10 @@ impl NyaTermApp {
                             store.save_appearance_settings(&snapshot.settings)?;
                         }
                         SettingsPersistenceDomain::UiLayout => {
-                            store.save_ui_layout_settings(&snapshot.settings)?;
+                            store.save_workspace_layout_settings(&snapshot.settings)?;
+                        }
+                        SettingsPersistenceDomain::HeaderStatus => {
+                            store.save_header_status_settings(&snapshot.settings)?;
                         }
                         SettingsPersistenceDomain::Keybindings => {
                             store.save_keybindings(&snapshot.settings.keybindings)?;

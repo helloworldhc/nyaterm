@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 mod browser_navigation;
 mod delete_jobs;
+mod encoding;
 
 fn transfer_focus(cx: &TestAppContext) -> TransferFeatureFocus {
     cx.update(|cx| TransferFeatureFocus {
@@ -50,6 +51,33 @@ fn transfer_state(cx: &TestAppContext) -> TransferFeatureState {
         transfer_focus(cx),
         cx.background_executor.clone(),
     )
+}
+
+#[test]
+fn queue_id_index_survives_event_removal_restore_and_history_cleanup() {
+    let cx = TestAppContext::single();
+    let mut queue = transfer_queue(&cx);
+    for index in 0..100 {
+        queue.enqueue(transfer_job(
+            &format!("job-{index}"),
+            "session",
+            TransferJobStatus::Running,
+            true,
+        ));
+    }
+    let taken = queue.take_job("job-40").unwrap();
+    assert!(queue.job("job-40").is_none());
+    assert_eq!(queue.job("job-41").unwrap().id, "job-41");
+    queue.restore_job(taken);
+    assert_eq!(queue.job("job-40").unwrap().id, "job-40");
+    queue.remove_job("job-2");
+    queue.job_mut("job-99").unwrap().status = TransferJobStatus::Completed;
+    queue.clear_completed_jobs(Some("session"));
+    assert!(queue.job("job-99").is_none());
+    for (index, job) in queue.jobs.iter().enumerate() {
+        assert_eq!(queue.positions[&job.id], index);
+        assert_eq!(queue.job(&job.id).unwrap().id, job.id);
+    }
 }
 
 #[test]
@@ -256,6 +284,7 @@ fn each_browser_filter_input_invalidates_the_memo_and_nothing_else_does() {
 
 fn file_entry(path: &str) -> SftpFileEntry {
     SftpFileEntry {
+        mtp_object: None,
         name: path.rsplit('/').next().unwrap_or(path).to_string(),
         path: path.to_string(),
         file_type: SftpFileType::File,
@@ -547,6 +576,7 @@ fn browser_navigation_clears_the_rename_click_candidate() {
 
 fn file_properties(path: &str) -> SftpFileProperties {
     SftpFileProperties {
+        mtp_object: None,
         symlink_target: None,
         name: path.rsplit('/').next().unwrap_or(path).to_string(),
         path: path.to_string(),
@@ -1002,6 +1032,7 @@ fn external_sync_prompt(session_id: Option<&str>, job_id: &str) -> TransferExter
 
 fn editor_tab(session_id: &str, remote_path: &str) -> TransferEditorState {
     TransferEditorState {
+        encoding: Default::default(),
         display: nyaterm_core::InternalEditorDisplay::Window,
         id: TransferEditorState::tab_id(Some(session_id), remote_path),
         session_id: Some(session_id.to_string()),
@@ -1118,6 +1149,50 @@ fn transfer_job_retry_keeps_the_original_policy_and_releases_it_after_success() 
 
     transfer.release_transfer_job_path_options("sftp-upload-1");
     assert!(!transfer.has_transfer_job_path_options("sftp-upload-1"));
+}
+
+#[test]
+fn restarted_upload_retains_its_new_conflict_policy_and_target_lock_for_later_retries() {
+    use nyaterm_files::sftp_transfer_types::{
+        SftpDuplicateDecision, SftpDuplicateRequest, SftpDuplicateResolver,
+    };
+
+    struct Resolver;
+    impl SftpDuplicateResolver for Resolver {
+        fn resolve_duplicate(
+            &self,
+            _: &SftpDuplicateRequest,
+        ) -> Result<SftpDuplicateDecision, String> {
+            Ok(SftpDuplicateDecision::Skip)
+        }
+    }
+
+    let cx = TestAppContext::single();
+    let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let mut transfer = transfer_state(&cx);
+    let initial =
+        transfer.bind_transfer_job_path_options("upload", SftpPathTransferOptions::default());
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    transfer.bind_upload_target_lock("upload", lock.clone());
+    let service = nyaterm_files::file_browser::FileBrowserService::local();
+    transfer.bind_transfer_job_source("upload", &service);
+    let restarted = transfer.restart_upload_path_options(
+        "upload",
+        Arc::new(Resolver),
+        SftpTransferOptions::default().with_resume_broken_transfer(true),
+    );
+    assert_eq!(initial.duplicate_policy(), SftpDuplicatePolicy::Overwrite);
+    assert_eq!(restarted.duplicate_policy(), SftpDuplicatePolicy::Ask);
+    assert!(!restarted.transfer_options().resume_broken_transfer);
+    let retry =
+        transfer.transfer_job_retry_path_options("upload", SftpPathTransferOptions::default());
+    assert_eq!(retry.duplicate_policy(), SftpDuplicatePolicy::Ask);
+    assert!(std::ptr::eq(
+        restarted.duplicate_resolver().unwrap(),
+        retry.duplicate_resolver().unwrap()
+    ));
+    assert!(Arc::ptr_eq(&lock, &transfer.upload_target_lock("upload")));
+    assert!(transfer.transfer_job_is_local("upload"));
 }
 
 #[test]
@@ -1592,6 +1667,65 @@ fn transfer_properties_ignore_stale_results_and_close_for_the_owner_session() {
 }
 
 #[test]
+fn sidebar_property_results_cannot_overwrite_a_manager_dialog_for_the_same_session_and_path() {
+    use crate::features::file_manager::properties::FileManagerPropertiesTarget;
+    use crate::features::file_manager::{PaneEndpoint, PaneId};
+    use nyaterm_files::sftp::RemoteFilePath;
+
+    let cx = TestAppContext::single();
+    let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let mut transfer = transfer_state(&cx);
+    transfer.open_properties_dialog(TransferPropertiesState {
+        symlink_target_value: String::new(),
+        session_id: Some("session".into()),
+        entry: file_entry("/srv/file.txt"),
+        properties: None,
+        mode_value: "0640".into(),
+        owner_value: String::new(),
+        group_value: String::new(),
+        recursive: false,
+        saving: false,
+        error: None,
+    });
+    transfer.set_properties_target(FileManagerPropertiesTarget {
+        request_id: "manager-request".into(),
+        dialog: None,
+        manager_id: "manager".into(),
+        pane: PaneId::Left,
+        endpoint: PaneEndpoint::Session("session".into()),
+        directory: RemoteFilePath::new("/srv"),
+        path: RemoteFilePath::new("/srv/file.txt"),
+        access_generation: None,
+    });
+    assert!(!transfer.complete_properties_load(
+        Some("session"),
+        "/srv/file.txt",
+        file_properties("/srv/file.txt"),
+        "0600".into(),
+        "owner".into(),
+        "group".into()
+    ));
+    assert!(!transfer.complete_properties_update(
+        Some("session"),
+        "/srv/file.txt",
+        file_properties("/srv/file.txt")
+    ));
+    assert!(!transfer.fail_properties_operation(
+        Some("session"),
+        "/srv/file.txt",
+        "old request failed".into()
+    ));
+    assert!(transfer.properties_dialog().unwrap().properties.is_none());
+    assert!(transfer.properties_dialog().unwrap().error.is_none());
+    assert_eq!(
+        transfer.properties_target().unwrap().request_id,
+        "manager-request"
+    );
+    assert!(transfer.close_properties_dialog_for_session("session"));
+    assert!(transfer.properties_target().is_none());
+}
+
+#[test]
 fn transfer_queue_owns_admission_events_and_job_removal() {
     let cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
@@ -1896,6 +2030,7 @@ fn transfer_editor_keeps_warning_visible_after_successful_save() {
 
 fn preview_tab(session_id: &str, remote_path: &str) -> crate::models::TransferPreviewState {
     crate::models::TransferPreviewState {
+        text_encoding: Default::default(),
         id: crate::models::TransferPreviewState::tab_id_for_remote_path(
             Some(session_id),
             &nyaterm_files::sftp::RemoteFilePath::new(remote_path),
@@ -2236,6 +2371,7 @@ fn file_operation_context_retains_both_sessions_and_migrates_retry_identity() {
     state.track_file_operation(
         "frozen".into(),
         FileOperationContext {
+            mtp_generation: None,
             source_label: "source".into(),
             target_label: "target".into(),
             request: FileOperationRequest::Transfer(FileTransferIntent {
@@ -2297,6 +2433,7 @@ fn metadata_file_operations_are_excluded_from_shared_pause() {
     state.track_file_operation(
         "metadata".into(),
         FileOperationContext {
+            mtp_generation: None,
             source_label: "source".into(),
             target_label: "source".into(),
             request: FileOperationRequest::Mutation(FileMutationIntent {
@@ -2362,4 +2499,19 @@ fn session_close_and_window_shutdown_cancel_queued_work_without_starting_it() {
     assert!(other.is_cancelled());
     assert!(!state.manages_bulk_job("other"));
     assert!(state.admission.shutdown().is_empty());
+}
+
+#[test]
+fn external_editor_saves_coalesce_into_one_followup_per_document() {
+    let cx = TestAppContext::single();
+    let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let mut transfer = transfer_state(&cx);
+    assert!(transfer.begin_external_upload("document-a"));
+    assert!(!transfer.begin_external_upload("document-a"));
+    assert!(!transfer.begin_external_upload("document-a"));
+    assert!(transfer.begin_external_upload("document-b"));
+    assert!(!transfer.finish_external_upload("document-b"));
+    assert!(transfer.finish_external_upload("document-a"));
+    assert!(transfer.begin_external_upload("document-a"));
+    assert!(!transfer.finish_external_upload("document-a"));
 }

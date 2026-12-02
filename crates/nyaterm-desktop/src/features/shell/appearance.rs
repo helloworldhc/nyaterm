@@ -1,3 +1,4 @@
+pub(in crate::features) use nyaterm_ui::presentation::gpui_code_font_family;
 use rust_i18n::t;
 
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use crate::features::{
 };
 pub(in crate::features) use crate::theme::{ThemePalette, apply_component_theme};
 
-const TERMINAL_FONT_SIZE_MIN: i16 = 8;
-const TERMINAL_FONT_SIZE_MAX: i16 = 72;
+const TERMINAL_FONT_SIZE_MIN: u16 = 8;
+const TERMINAL_FONT_SIZE_MAX: u16 = 72;
 
 impl NyaTermApp {
     pub(in crate::features) fn apply_gpui_settings(
@@ -29,8 +30,13 @@ impl NyaTermApp {
         settings: AppSettingsSummary,
         cx: &mut Context<Self>,
     ) {
+        self.request_idle_lock_refresh(cx);
+        let command_blocks_changed = self.settings.summary().terminal_show_command_blocks
+            != settings.terminal_show_command_blocks;
         let users_changed = self.settings.summary().ui_remote_stats_show_users
             != settings.ui_remote_stats_show_users;
+        let terminal_font_size_changed =
+            self.settings.summary().terminal_font_size != settings.terminal_font_size;
         let terminal_font_changed = {
             let current = self.settings.summary();
             current.terminal_font_family != settings.terminal_font_family
@@ -47,6 +53,15 @@ impl NyaTermApp {
             settings.diagnostics_retention_days,
         );
         self.settings.replace_summary(settings);
+        if terminal_font_size_changed {
+            self.terminal.reset_font_zoom();
+        }
+        self.sync_terminal_wrap_mode(cx);
+        self.sync_terminal_screen_policy();
+        self.sync_terminal_free_type_policy();
+        if command_blocks_changed {
+            self.apply_terminal_command_blocks_setting(cx);
+        }
         // Settings reload and draft cancellation must update existing surfaces,
         // which cache this flag independently of their compiled rule list.
         self.terminal
@@ -71,6 +86,19 @@ impl NyaTermApp {
             .ui_quick_cmd_selected_category
             .clone();
         self.commands.select_quick_category(selected);
+        let expanded = self
+            .settings
+            .summary()
+            .ui_quick_cmd_sidebar_expanded_category_ids
+            .clone();
+        self.commands
+            .set_quick_sidebar_expanded_categories(expanded);
+        let configured_view_mode = crate::features::commands::quick_command_view_mode_from_setting(
+            &self.settings.summary().ui_quick_cmd_view_mode,
+        );
+        if self.commands.quick_view_mode() != configured_view_mode {
+            self.set_quick_command_view_mode(configured_view_mode, cx);
+        }
         self.sync_quick_command_selected_category(cx);
         self.sync_component_theme(cx);
         if terminal_font_changed {
@@ -440,6 +468,7 @@ impl NyaTermApp {
     ) {
         // Background sessions must answer with the new theme even when no pane is visible.
         self.sync_terminal_color_palette();
+        self.refresh_terminal_keyword_sources(cx);
         let ids = self
             .visible_terminal_session_ids()
             .into_iter()
@@ -462,20 +491,8 @@ impl NyaTermApp {
             theme
         };
         self.settings.set_appearance_theme(theme.to_string());
-        self.sync_component_theme(cx);
+        self.refresh_applied_theme(cx);
         self.save_appearance_settings(cx);
-        // The side panels (connections, remote monitor, transfers, AI) render
-        // from snapshots whose key embeds the panel chrome -- palette included.
-        // Their flush boundaries are interactions, input subscriptions, store
-        // replies, session switches, and their own clocks; a theme change is
-        // not one of them, so the panels kept painting the old palette until
-        // the next poll or relayout, surfacing as "the sidebars only follow
-        // after Apply". Queue their flushes so the chrome follows the theme
-        // immediately; each is a key comparison when nothing else moved.
-        self.defer_connection_panel_snapshot_flush(cx);
-        self.defer_remote_panel_snapshot_flush(cx);
-        self.defer_transfer_panel_snapshot_flush(cx);
-        self.defer_ai_panel_snapshot_flush(cx);
     }
 
     pub(in crate::features) fn update_terminal_font_family(
@@ -502,6 +519,11 @@ impl NyaTermApp {
         self.refresh_visible_terminal_surfaces(cx);
     }
 
+    pub(in crate::features) fn effective_terminal_font_size(&self) -> u16 {
+        self.terminal
+            .effective_font_size(self.settings.summary().terminal_font_size)
+    }
+
     pub(in crate::features) fn adjust_terminal_font_size(
         &mut self,
         delta: i16,
@@ -513,13 +535,14 @@ impl NyaTermApp {
             cx.notify();
             return;
         }
-        let next = (self.settings.summary().terminal_font_size as i16 + delta)
-            .clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX);
-        if !self.settings.set_terminal_font_size(next as u16) {
+        if !self
+            .terminal
+            .adjust_font_zoom(self.settings.summary().terminal_font_size, delta)
+        {
             return;
         }
         self.invalidate_terminal_cell_metrics(cx);
-        self.save_appearance_settings(cx);
+        cx.notify();
     }
 
     pub(in crate::features) fn set_terminal_font_size_from_input(
@@ -527,12 +550,17 @@ impl NyaTermApp {
         size: u16,
         cx: &mut Context<Self>,
     ) {
-        let next = (size as i16).clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX) as u16;
-        if !self.settings.set_terminal_font_size(next) {
+        let next = size.clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX);
+        let settings_changed = self.settings.set_terminal_font_size(next);
+        let zoom_changed = self.terminal.reset_font_zoom();
+        if !settings_changed && !zoom_changed {
             return;
         }
         self.invalidate_terminal_cell_metrics(cx);
-        self.save_appearance_settings(cx);
+        if settings_changed {
+            self.save_appearance_settings(cx);
+        }
+        cx.notify();
     }
 
     pub(in crate::features) fn reset_terminal_font_size(&mut self, cx: &mut Context<Self>) {
@@ -542,12 +570,11 @@ impl NyaTermApp {
             cx.notify();
             return;
         }
-        let default_size = AppSettingsSummary::default().terminal_font_size;
-        if !self.settings.set_terminal_font_size(default_size) {
+        if !self.terminal.reset_font_zoom() {
             return;
         }
         self.invalidate_terminal_cell_metrics(cx);
-        self.save_appearance_settings(cx);
+        cx.notify();
     }
 
     pub(in crate::features) fn set_cursor_style(&mut self, style: &str, cx: &mut Context<Self>) {
@@ -1028,14 +1055,6 @@ pub(in crate::features) fn gpui_terminal_font_fallback() -> &'static str {
         "Consolas"
     } else {
         "monospace"
-    }
-}
-
-pub(in crate::features) fn gpui_code_font_family() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Consolas"
-    } else {
-        "JetBrains Mono"
     }
 }
 

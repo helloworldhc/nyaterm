@@ -45,6 +45,9 @@ pub(in crate::features) struct SessionStartSuccess {
     pub(in crate::features) multiplex_handle: Option<SshConnectionLease>,
     pub(in crate::features) launch_config: Option<SessionLaunchConfig>,
     pub(in crate::features) cleanup: Option<PendingSession>,
+    /// Connected FTP service; the worker owns the blocking connection until
+    /// the UI registers the session.
+    pub(in crate::features) ftp_service: Option<Arc<nyaterm_files::ftp::FtpFileService>>,
 }
 
 /// The worker's session is not owned by a window until its result is accepted.
@@ -72,6 +75,7 @@ impl SessionStartSuccess {
             multiplex_handle: Some(connection),
             launch_config,
             cleanup: Some(cleanup),
+            ftp_service: None,
         }
     }
 
@@ -90,6 +94,22 @@ impl SessionStartSuccess {
             launch_config,
             multiplex_handle: None,
             cleanup: Some(cleanup),
+            ftp_service: None,
+        }
+    }
+
+    /// A view-only FTP session owns no `SessionManager` channel; the service is
+    /// dropped with the result when the start is cancelled before registration.
+    pub(in crate::features) fn ftp(
+        session_info: SessionInfo,
+        service: Arc<nyaterm_files::ftp::FtpFileService>,
+    ) -> Self {
+        Self {
+            session_info,
+            multiplex_handle: None,
+            launch_config: None,
+            cleanup: None,
+            ftp_service: Some(service),
         }
     }
 
@@ -240,6 +260,11 @@ pub(in crate::features) struct AiChatJobResult {
 
 #[derive(Debug)]
 pub(in crate::features) enum AiChatWorkerEvent {
+    AcpPermission {
+        job_id: u64,
+        session_id: String,
+        approval: nyaterm_agent_client::acp::permissions::AgentPermissionRequest,
+    },
     Delta {
         job_id: u64,
         session_id: String,
@@ -266,7 +291,8 @@ pub(in crate::features) enum AiChatWorkerEvent {
 impl AiChatWorkerEvent {
     pub(in crate::features) fn session_id(&self) -> &str {
         match self {
-            Self::Delta { session_id, .. }
+            Self::AcpPermission { session_id, .. }
+            | Self::Delta { session_id, .. }
             | Self::AgentToolCallDelta { session_id, .. }
             | Self::AgentProtocolFallback { session_id, .. }
             | Self::AgentProtocolRepair { session_id, .. } => session_id,
@@ -300,24 +326,7 @@ pub(in crate::features) struct AiAgentLoopState {
     pub(in crate::features) max_steps: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::features) struct AiAgentStepView {
-    pub(in crate::features) kind: crate::features::ai::presentation::AiAgentStepKind,
-    pub(in crate::features) source_message_id: Option<String>,
-    pub(in crate::features) command_card_id: Option<String>,
-    pub(in crate::features) exit_code: Option<i32>,
-    pub(in crate::features) step_index: u16,
-    pub(in crate::features) status: AiAgentStepStatus,
-    pub(in crate::features) title: String,
-    /// Short summary line (Tauri duration / status meta).
-    pub(in crate::features) detail: String,
-    /// Collapsible thought text (Tauri AgentStepView.thought).
-    pub(in crate::features) thought: Option<String>,
-    /// Shell command body when the step is execute_command-like.
-    pub(in crate::features) command: Option<String>,
-    /// Observation / terminal output snippet.
-    pub(in crate::features) observation: Option<String>,
-}
+pub(in crate::features) use nyaterm_ai_gpui::presentation::AiAgentStepView;
 
 pub(in crate::features) use nyaterm_core::ai::AiAgentStepStatus;
 

@@ -20,6 +20,7 @@ mod cells;
 pub mod colors;
 pub mod command_blocks;
 pub mod command_navigation;
+pub mod cwd;
 pub mod display_rows;
 pub mod editing;
 mod encoding;
@@ -27,9 +28,12 @@ mod graphics;
 pub mod kitty_clipboard;
 mod kitty_payload;
 mod line_numbers;
+pub mod local_mode;
+pub mod local_progress;
 pub mod logical_lines;
 pub mod navigation;
 pub mod output;
+pub mod prediction;
 pub mod protocol;
 pub mod recording_sanitizer;
 mod reflow_timestamps;
@@ -39,6 +43,7 @@ pub mod selection;
 mod signature;
 mod sixel;
 pub mod snapshot_window;
+mod synchronized_output;
 pub use cell_string::CellText;
 pub use cells::{
     TerminalTextCell, terminal_byte_index_for_cell_col, terminal_cell_col_for_byte_index,
@@ -91,7 +96,7 @@ pub enum ShellInputLineKind {
 
 pub use graphics::{
     GraphicsEvent, GraphicsImageSnapshot, GraphicsIngress, GraphicsPlacement, GraphicsProtocol,
-    GraphicsScreenKind, GraphicsSegment, GraphicsSegmentRef, KittyDeleteMode,
+    GraphicsScreenKind, GraphicsSegment, GraphicsSegmentRef, GraphicsSourceRect, KittyDeleteMode,
     TerminalGraphicsState,
 };
 
@@ -248,6 +253,8 @@ pub struct TerminalSnapshotRow {
     pub hyperlinks: Box<[HyperlinkSpan]>,
     pub command_mark: Option<ShellCommandMark>,
     pub shell_input: Option<ShellInputLineKind>,
+    /// Echo-confirmed fallback input background; never authorizes editing or execution.
+    pub inferred_input: bool,
     /// Proven input region for highlighting; columns are half-open. While editing,
     /// only the OSC input anchor and its soft wraps qualify, since completion output
     /// can appear before OSC 133 C. Submitted regions retain their column bounds.
@@ -360,6 +367,8 @@ pub struct TerminalDamageSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSnapshot {
+    /// Speculative display only; text, history, selection and recording remain confirmed.
+    pub prediction: Option<Arc<prediction::TerminalPrediction>>,
     pub command_blocks: Arc<[command_blocks::CommandBlock]>,
     pub display_rows: Option<Arc<display_rows::TerminalDisplayRows>>,
     pub history: TerminalHistoryState,
@@ -494,6 +503,7 @@ impl TerminalSnapshot {
     ) -> Self {
         let row_data = rows.into();
         Self {
+            prediction: None,
             history: meta.history,
             cols: meta.cols,
             viewport_rows: meta.viewport_rows,
@@ -642,6 +652,7 @@ struct TerminalSnapshotRowCacheKey {
     command_mark: Option<ShellCommandMark>,
     line_id: Option<TerminalLineId>,
     shell_input: Option<ShellInputLineKind>,
+    inferred_input: bool,
     shell_input_columns: Option<(usize, usize)>,
     shell_integration: bool,
 }
@@ -751,6 +762,7 @@ struct LineMetadata {
     revision: Option<u64>,
     command_mark: Option<ShellCommandMark>,
     shell_input: bool,
+    inferred_input: bool,
     input_start_col: Option<usize>,
     input_end_col: Option<usize>,
 }
@@ -758,6 +770,7 @@ struct LineMetadata {
 #[derive(Debug, Default)]
 struct ScreenLineState {
     command_blocks: command_blocks::CommandBlocks,
+    inference: Option<command_blocks::InferredCommand>,
     /// Logical first retained input row after a local clear.
     clear_line_origin: Option<i64>,
     line_numbers: line_numbers::LineNumbers,
@@ -791,6 +804,13 @@ impl ScreenLineState {
         let last = self.logical_line(bottommost);
         self.line_numbers.retain_from(first);
         self.command_blocks.retain(first, last);
+        if self.inference.as_ref().is_some_and(|pending| {
+            !(first..=last).contains(&pending.submission.anchor.logical_line)
+        }) {
+            // History trimming may happen without another output chunk to drive
+            // inference; release its zeroizing submission buffer immediately.
+            self.inference = None;
+        }
         let before = self.metadata.len();
         let mut retained = self.metadata.split_off(&first);
         if let Some(after_last) = last.checked_add(1) {
@@ -842,9 +862,11 @@ impl ScreenLineState {
 }
 
 pub struct TerminalCore {
+    local_progress: local_progress::LocalProgressState,
     #[cfg(feature = "benchmark")]
     benchmark_counts: (u64, u64),
     parser: ansi::Processor,
+    synchronized_output: synchronized_output::SynchronizedOutput,
     file_context_filter: nyaterm_core::terminal::file_context::filter::FileContextFilter,
     scroll_region_tracker: scroll_region::ScrollRegionTracker,
     term: Term<NyaTermEventProxy>,
@@ -877,6 +899,8 @@ pub struct TerminalCore {
     session_encoding: SessionEncoding,
     #[cfg(test)]
     last_signature_scan_count: usize,
+    #[cfg(test)]
+    inference_cells_visited: usize,
     #[cfg(test)]
     last_metadata_prune_count: usize,
     #[cfg(test)]
@@ -1036,6 +1060,8 @@ impl TerminalCore {
         let consumed_reset_generation = term.reset_generation();
         Self {
             parser: ansi::Processor::new(),
+            local_progress: Default::default(),
+            synchronized_output: Default::default(),
             file_context_filter: Default::default(),
             #[cfg(feature = "benchmark")]
             benchmark_counts: (0, 0),
@@ -1069,6 +1095,8 @@ impl TerminalCore {
             #[cfg(test)]
             last_signature_scan_count: 0,
             #[cfg(test)]
+            inference_cells_visited: 0,
+            #[cfg(test)]
             last_metadata_prune_count: 0,
             #[cfg(test)]
             last_shell_input_commit_count: 0,
@@ -1083,6 +1111,17 @@ impl TerminalCore {
 
     pub fn color_palette(&self) -> TerminalColorPalette {
         self.color_palette
+    }
+
+    /// Ignore parsed requests to enter the alternate screen, preserving the byte stream.
+    /// Existing alternate-screen applications can still exit normally. This host
+    /// policy survives terminal resets and does not itself change the active screen.
+    pub fn set_ignore_alternate_screen(&mut self, enabled: bool) {
+        self.term.set_ignore_alternate_screen(enabled);
+    }
+
+    pub fn ignores_alternate_screen(&self) -> bool {
+        self.term.ignores_alternate_screen()
     }
 
     /// Enable richer frames without changing the protocol grid or VT modes.
@@ -1159,7 +1198,7 @@ impl TerminalCore {
         }
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    fn resize_grid(&mut self, cols: u16, rows: u16) {
         let old_cols = self.cols;
         let old_rows = self.rows;
         let next_cols = usize::from(cols).max(1);
@@ -1167,6 +1206,7 @@ impl TerminalCore {
         if next_cols == old_cols && next_rows == old_rows {
             return;
         }
+        self.finish_synchronized_output();
         let cols_changed = old_cols != next_cols;
         // Growing the viewport moves retained rows *down* in Alacritty grid
         // coordinates (`grow_lines` pulls history rows into the taller view)
@@ -1189,6 +1229,9 @@ impl TerminalCore {
         let pending_prompt = self.primary_lines.pending_command_prompt;
         let blocks_before_reflow =
             cols_changed.then(|| std::mem::take(&mut self.primary_lines.command_blocks));
+        let inference_before_reflow = cols_changed
+            .then(|| self.primary_lines.inference.take())
+            .flatten();
         // A width reflow rewrites grid coordinates arbitrarily and rebuilds the
         // numbering indices, so remember the cursor's pinned number to re-anchor
         // it afterwards. Row-only growth keeps logical identities instead (see
@@ -1341,7 +1384,23 @@ impl TerminalCore {
                 block.end = end;
                 true
             });
+            let mapped_inference = inference_before_reflow.and_then(|mut pending| {
+                pending.submission.anchor.logical_line =
+                    remap(pending.submission.anchor.logical_line)?;
+                pending.submission.anchor.epoch = self.primary_lines.epoch;
+                pending.output = match pending.output {
+                    Some(output) => Some(remap(output)?),
+                    None => None,
+                };
+                pending.return_prompt = match pending.return_prompt {
+                    Some(prompt) => Some(remap(prompt)?),
+                    None => None,
+                };
+                pending.invalidate_cache();
+                Some(pending)
+            });
             self.primary_lines.command_blocks = blocks;
+            self.primary_lines.inference = mapped_inference;
             self.primary_lines.command_navigation.revision = navigation.revision.wrapping_add(1);
             self.primary_lines.command_navigation.position = mapped_position;
             self.primary_lines.command_navigation.selection = mapped_selection;
@@ -1355,6 +1414,7 @@ impl TerminalCore {
                     LineMetadata {
                         timestamp_ms: metadata.timestamp_ms,
                         cleared: metadata.cleared,
+                        inferred_input: metadata.inferred_input,
                         signature: Some(signature),
                         revision: Some(revision),
                         ..LineMetadata::default()
@@ -1573,6 +1633,8 @@ impl TerminalCore {
     /// This keeps a newly fed tail from being interpreted as the continuation of
     /// a skipped UTF-8/charset, ANSI, OSC, or graphics payload.
     pub fn reset_stream_state(&mut self) {
+        self.cancel_command_inference();
+        self.synchronized_output = Default::default();
         self.parser = ansi::Processor::new();
         self.scroll_region_tracker.reset_stream();
         self.graphics_ingress = GraphicsIngress::new();
@@ -1646,12 +1708,15 @@ impl TerminalCore {
 
     /// Discard history and completed output while retaining the editable input rows.
     pub fn clear_except_input(&mut self) {
+        self.suspend_local_progress();
+        self.cancel_command_inference();
         self.active_line_state_mut().command_blocks = Default::default();
         self.collapsed_commands.clear();
         self.active_line_state_mut().command_navigation = Default::default();
         self.active_line_state_mut().pending_command_prompt = None;
         for metadata in self.active_line_state_mut().metadata.values_mut() {
             metadata.command_anchor = false;
+            metadata.inferred_input = false;
         }
         let cursor = self.term.renderable_content().cursor.point;
         let cursor_row = cursor.line.0.clamp(0, self.rows.saturating_sub(1) as i32) as usize;
@@ -1731,6 +1796,7 @@ impl TerminalCore {
         if self.session_encoding.label() == next.label() {
             return Ok(());
         }
+        self.finish_synchronized_output();
         self.session_encoding = next;
         self.graphics_ingress = GraphicsIngress::new();
         Ok(())
@@ -1763,76 +1829,96 @@ impl TerminalCore {
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.suspend_local_progress();
+        }
         let mut graphics_ingress = std::mem::take(&mut self.graphics_ingress);
-        let mut placed_image_moved_cursor = false;
-        graphics_ingress.advance_segments(bytes, |segment| {
-            match segment {
-                GraphicsSegmentRef::Terminal(data) => {
-                    if data.is_empty() {
-                        return;
-                    }
-                    // Charset conversion after graphics split, before ANSI/grid.
-                    // Borrows straight through for valid UTF-8, which is the
-                    // default charset and so the overwhelming majority.
-                    let data = self.session_encoding.decode_output_bytes(data);
-                    if data.is_empty() {
-                        return;
-                    }
-                    let boundaries = self.sidecar.advance(&data);
-                    self.advance_terminal_data_with_boundaries(&data, &boundaries);
-                }
-                GraphicsSegmentRef::Event(event) => {
-                    if event == GraphicsEvent::ClearScrollback {
-                        self.clear_scrollback();
-                        return;
-                    }
-                    if let GraphicsEvent::KittyClipboard {
-                        body,
-                        bell_terminated,
-                    } = event
-                    {
-                        self.kitty_clipboard.handle_osc(
-                            &body,
-                            bell_terminated,
-                            &mut self.pending_effects,
-                        );
-                        return;
-                    }
-                    let point = self.term.renderable_content().cursor.point;
-                    let screen = self.active_graphics_screen();
-                    let logical_origin = self.active_line_state().logical_origin;
-                    let result = self.graphics.handle_on_screen(
-                        event,
-                        screen,
-                        logical_origin,
-                        point.line.0,
-                        point.column.0,
-                        self.cols,
-                        self.cell_width_px,
-                        self.cell_height_px,
-                    );
-                    if let Some(motion) = result.cursor_motion {
-                        // Kitty C=1: move past image via relative CSI (CUD + CHA).
-                        let ansi = motion.to_ansi();
-                        self.sidecar.advance(&ansi);
-                        self.parser.advance(&mut self.term, &ansi);
-                        self.drain_alacritty_events();
-                        self.sync_presentation_state();
-                        placed_image_moved_cursor = true;
-                    }
-                    for reply in result.pty_writes {
-                        self.pending_effects.pty_write.push(reply);
-                    }
-                }
+        let mut synchronized_output = std::mem::take(&mut self.synchronized_output);
+        graphics_ingress.advance_segments(bytes, |segment| match segment {
+            GraphicsSegmentRef::Terminal(data) => {
+                // Graphics retain their original bytes; the frame coordinator
+                // observes only decoded text and already parsed graphics events.
+                let data = self.session_encoding.decode_output_bytes(data);
+                synchronized_output.advance(GraphicsSegmentRef::Terminal(&data), |output| {
+                    self.apply_synchronized_output(output);
+                });
+            }
+            GraphicsSegmentRef::Event(event) => {
+                synchronized_output.advance(GraphicsSegmentRef::Event(event), |output| {
+                    self.apply_synchronized_output(output);
+                });
             }
         });
         self.graphics_ingress = graphics_ingress;
-        // Terminal slices stamp the rows they produced themselves. The kitty
-        // placement path is the only grid write outside a slice, so only it
-        // still needs a trailing stamp.
-        if placed_image_moved_cursor {
-            self.stamp_changed_lines();
+        self.synchronized_output = synchronized_output;
+    }
+
+    fn apply_synchronized_output(&mut self, output: synchronized_output::Output<'_>) {
+        match output {
+            synchronized_output::Output::Finish => self.flush_synchronized_parser(),
+            synchronized_output::Output::Segment(GraphicsSegmentRef::Terminal(data)) => {
+                let boundaries = self.sidecar.advance(data);
+                self.advance_terminal_data_with_boundaries(data, &boundaries);
+            }
+            synchronized_output::Output::Segment(GraphicsSegmentRef::Event(event)) => {
+                // The coordinator releases a synchronized frame only at commit.
+                // Flush VTE's preceding text now so placement uses the cursor at
+                // this point in the frame, without exposing an unfinished frame.
+                self.flush_synchronized_parser();
+                if event == GraphicsEvent::ClearScrollback {
+                    self.clear_scrollback();
+                    return;
+                }
+                if let GraphicsEvent::KittyClipboard {
+                    body,
+                    bell_terminated,
+                } = event
+                {
+                    self.kitty_clipboard
+                        .handle_osc(&body, bell_terminated, &mut self.pending_effects);
+                    return;
+                }
+                let point = self.term.grid().cursor.point;
+                let screen = self.active_graphics_screen();
+                let logical_origin = self.active_line_state().logical_origin;
+                let result = self.graphics.handle_on_screen(
+                    event,
+                    screen,
+                    logical_origin,
+                    point.line.0,
+                    point.column.0,
+                    self.cols,
+                    self.cell_width_px,
+                    self.cell_height_px,
+                );
+                if let Some(motion) = result.cursor_motion {
+                    let last_row = self.rows - 1;
+                    // Logical image rows track full-screen scrolls. A partial
+                    // scroll region keeps the usual bounded cursor motion.
+                    let rows_before_scroll = (self.scroll_region() == (0, last_row))
+                        .then(|| last_row.saturating_sub(point.line.0 as usize));
+                    let ansi = motion.to_ansi(self.cols, rows_before_scroll);
+                    self.sidecar.advance(&ansi);
+                    self.parser.advance(&mut self.term, &ansi);
+                    self.sync_after_parser_advance();
+                }
+                self.pending_effects.pty_write.extend(result.pty_writes);
+            }
         }
+    }
+
+    fn flush_synchronized_parser(&mut self) {
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            self.parser.stop_sync(&mut self.term);
+            self.scroll_region_tracker.stop_sync();
+            self.sync_after_parser_advance();
+        }
+    }
+
+    fn finish_synchronized_output(&mut self) {
+        let mut synchronized_output = std::mem::take(&mut self.synchronized_output);
+        synchronized_output.finish(|output| self.apply_synchronized_output(output));
+        self.synchronized_output = synchronized_output;
     }
 
     /// Advance already-decoded UTF-8 terminal text.
@@ -1841,13 +1927,14 @@ impl TerminalCore {
     /// session bytes must use [`Self::advance`] so graphics protocols and the
     /// configured session charset are honored.
     pub fn advance_decoded_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.suspend_local_progress();
         }
-        let data = text.as_bytes();
-        let boundaries = self.sidecar.advance(data);
-        // Slices stamp their own rows inside `advance_terminal_data_with_boundaries`.
-        self.advance_terminal_data_with_boundaries(data, &boundaries);
+        let mut synchronized_output = std::mem::take(&mut self.synchronized_output);
+        synchronized_output.advance(GraphicsSegmentRef::Terminal(text.as_bytes()), |output| {
+            self.apply_synchronized_output(output);
+        });
+        self.synchronized_output = synchronized_output;
     }
 
     fn advance_terminal_data_with_boundaries(&mut self, data: &[u8], boundaries: &[ShellBoundary]) {
@@ -1874,11 +1961,16 @@ impl TerminalCore {
         let data = self.file_context_filter.filter(data);
         for part in data.chunks(16 * 1024) {
             self.parser.advance(&mut self.term, part);
-            self.drain_alacritty_events();
-            self.sync_presentation_state();
-            self.update_active_input_end();
-            self.stamp_changed_lines();
+            self.sync_after_parser_advance();
         }
+    }
+
+    fn sync_after_parser_advance(&mut self) {
+        self.drain_alacritty_events();
+        self.sync_presentation_state();
+        self.update_active_input_end();
+        self.stamp_changed_lines();
+        self.update_command_inference();
     }
 
     fn update_active_input_end(&mut self) {
@@ -2131,13 +2223,32 @@ impl TerminalCore {
         self.search_grid_in_absolute_range(query, 0..self.total_rows())
     }
 
+    /// Line identity for a retained absolute row on the current screen.
+    pub fn search_line_id(&self, row: usize) -> Option<TerminalLineId> {
+        if row >= self.total_rows() {
+            return None;
+        }
+        let state = self.active_line_state();
+        Some(TerminalLineId {
+            epoch: state.epoch,
+            logical_line: state.logical_origin + row as i64 - self.scrollback_len() as i64,
+        })
+    }
+
+    /// Start of the first logical line that can be rewritten by live output.
+    pub fn search_mutable_start(&self) -> usize {
+        let first = self.term.line_search_left(Point::new(Line(0), Column(0)));
+        self.scrollback_len()
+            .saturating_add_signed(first.line.0 as isize)
+    }
+
     pub fn search_grid_occurrences_in_absolute_range(
         &self,
         query: &TerminalSearchQuery,
         absolute_lines: Range<usize>,
         mode: TerminalSearchRangeMode,
     ) -> Result<Vec<TerminalGridOccurrence>, TerminalSearchError> {
-        if query.pattern.trim().is_empty() || query.limit == 0 {
+        if query.pattern.is_empty() || query.limit == 0 {
             return Ok(Vec::new());
         }
         let total_rows = self.total_rows();
@@ -2215,7 +2326,7 @@ impl TerminalCore {
         query: &TerminalSearchQuery,
         absolute_lines: Range<usize>,
     ) -> Result<Vec<TerminalGridMatch>, TerminalSearchError> {
-        if query.pattern.trim().is_empty() || query.limit == 0 {
+        if query.pattern.is_empty() || query.limit == 0 {
             return Ok(Vec::new());
         }
 
@@ -2522,11 +2633,18 @@ impl TerminalCore {
             metadata.timestamp_ms = Some(now_ms);
             metadata.revision = Some(revision);
         }
+        let content_changed = metadata.signature != Some(signature);
+        if content_changed {
+            metadata.inferred_input = false;
+        }
         metadata.signature = Some(signature);
         if erased_input {
             metadata.shell_input = false;
             metadata.input_start_col = None;
             metadata.input_end_col = None;
+        }
+        if content_changed && let Some(pending) = self.active_line_state_mut().inference.as_mut() {
+            pending.invalidate_line(logical_line);
         }
         if erased_input {
             self.active_line_state_mut()
@@ -2551,7 +2669,17 @@ impl TerminalCore {
             .flags
             .contains(Flags::WRAPLINE);
         let state = self.active_line_state_mut();
-        state.line_numbers.update(state.logical_line(line), wraps);
+        let logical_line = state.logical_line(line);
+        if state.line_numbers.update(logical_line, wraps)
+            && let Some(pending) = state.inference.as_mut()
+        {
+            // Rendered signatures omit WRAPLINE; joining or splitting a hard
+            // line must independently invalidate parsed prompt observations.
+            pending.invalidate_line(logical_line);
+            if let Some(metadata) = state.metadata.get_mut(&logical_line) {
+                metadata.inferred_input = false;
+            }
+        }
     }
 
     fn initialize_line_numbers(&mut self) {
@@ -2626,12 +2754,14 @@ impl TerminalCore {
     fn sync_presentation_state(&mut self) {
         let alternate = self.alternate_screen();
         if alternate != self.presentation_alternate {
+            self.cancel_command_inference();
             self.primary_lines.input_anchor = None;
             self.alternate_lines.input_anchor = None;
             self.presentation_alternate = alternate;
         }
         let reset_generation = self.term.reset_generation();
         if reset_generation != self.consumed_reset_generation {
+            self.primary_lines.inference = None;
             self.primary_lines.command_blocks = Default::default();
             self.alternate_lines.command_blocks = Default::default();
             self.collapsed_commands.clear();
@@ -2670,6 +2800,7 @@ impl TerminalCore {
         // Entering and leaving alternate screen can occur in one parser chunk.
         // Its generation records the transition even when the final mode agrees.
         if alternate_generation != self.alternate_lines.consumed_generation {
+            self.cancel_command_inference();
             self.primary_lines.input_anchor = None;
         }
         Self::sync_screen_line_state(
@@ -2701,6 +2832,7 @@ impl TerminalCore {
             state.reflow_number_anchor = None;
             state.metadata.clear();
             state.command_blocks = Default::default();
+            state.inference = None;
             state.line_numbers = Default::default();
             state.command_navigation = Default::default();
             state.pending_command_prompt = None;
@@ -2763,6 +2895,9 @@ impl TerminalCore {
     fn apply_shell_boundary(&mut self, boundary: ShellBoundaryKind) {
         if self.alternate_screen() {
             return;
+        }
+        if !matches!(boundary, ShellBoundaryKind::InputStart) {
+            self.supersede_command_inference();
         }
         let point = self.term.renderable_content().cursor.point;
         let logical_line = self.active_line_state().logical_line(point.line);
@@ -3048,6 +3183,7 @@ fn snapshot_window_from_term(
         let display_line_number =
             line_id.and_then(|id| line_state.line_numbers.number(id.logical_line));
         let shell_input = line_state.shell_input_kind(line_id.map(|id| id.logical_line));
+        let inferred_input = metadata.is_some_and(|metadata| metadata.inferred_input);
         let shell_input_columns = shell_input.and_then(|kind| {
             if kind == ShellInputLineKind::Active
                 && !active_input_highlight_end
@@ -3096,6 +3232,7 @@ fn snapshot_window_from_term(
             command_mark,
             line_id,
             shell_input,
+            inferred_input,
             shell_input_columns,
             shell_integration,
         };
@@ -3127,6 +3264,7 @@ fn snapshot_window_from_term(
                     command_mark,
                     line_id,
                     shell_input,
+                    inferred_input,
                     shell_input_columns,
                     shell_integration,
                 },
@@ -3264,6 +3402,7 @@ struct SnapshotRowMetadata {
     command_mark: Option<ShellCommandMark>,
     line_id: Option<TerminalLineId>,
     shell_input: Option<ShellInputLineKind>,
+    inferred_input: bool,
     shell_input_columns: Option<(usize, usize)>,
     shell_integration: bool,
 }
@@ -3286,6 +3425,7 @@ fn snapshot_row_from_term(
         command_mark,
         line_id,
         shell_input,
+        inferred_input,
         shell_input_columns,
         shell_integration,
     } = metadata;
@@ -3337,6 +3477,7 @@ fn snapshot_row_from_term(
         wraps_to_next,
         command_mark,
         shell_input,
+        inferred_input,
         shell_input_columns,
         shell_integration,
     }
@@ -3763,7 +3904,12 @@ impl NyaTermSidecar {
                         self.escaped = false;
                     }
                     buffer.push(byte);
-                    if buffer.len() > 4096 {
+                    let limit = if buffer.starts_with(b"9;9;") {
+                        cwd::MAX_DIRECTORY_PAYLOAD + 4
+                    } else {
+                        4096
+                    };
+                    if buffer.len() > limit {
                         self.osc = None;
                         self.file_context = None;
                     }
@@ -3782,6 +3928,13 @@ impl NyaTermSidecar {
     }
 
     fn handle_osc(&mut self, payload: &[u8]) -> Option<ShellBoundaryKind> {
+        if let Some(payload) = payload.strip_prefix(b"9;9;") {
+            if let Some(path) = cwd::parse_windows_directory(payload) {
+                self.cwd = Some(path.clone());
+                self.pending_cwd = Some(path);
+            }
+            return None;
+        }
         let text = String::from_utf8_lossy(payload);
         if text.starts_with("7777;NyaTermFileContext;") {
             self.file_context =

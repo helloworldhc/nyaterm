@@ -117,6 +117,9 @@ impl NyaTermApp {
                                         crate::models::SessionLaunchConfig::Vnc(config) => {
                                             config.password = Some(password.into())
                                         }
+                                        crate::models::SessionLaunchConfig::Spice(config) => {
+                                            config.session.password = password.into()
+                                        }
                                         _ => return true,
                                     }
                                 } else {
@@ -172,6 +175,15 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         if self.remote_desktop.start_is_pending(session_id) {
+            return;
+        }
+        if self.session.metadata(session_id).is_some_and(|m| {
+            matches!(
+                m.launch_config,
+                crate::models::SessionLaunchConfig::Spice(_)
+            )
+        }) {
+            self.retry_spice_runtime(session_id, cx);
             return;
         }
         self.remote_desktop.renew_start(session_id);
@@ -262,10 +274,10 @@ impl NyaTermApp {
                                 if let Some(metadata) = app.session.metadata_mut(&session_id) {
                                     match &mut metadata.launch_config {
                                         crate::models::SessionLaunchConfig::Rdp(config) => {
-                                            config.relay = Some(route.endpoint.clone())
+                                            config.relay = Some(route.endpoint.clone().into())
                                         }
                                         crate::models::SessionLaunchConfig::Vnc(config) => {
-                                            config.relay = Some(route.endpoint.clone())
+                                            config.relay = Some(route.endpoint.clone().into())
                                         }
                                         _ => {}
                                     }
@@ -406,10 +418,10 @@ impl NyaTermApp {
                             if let Some(metadata) = app.session.metadata_mut(&session_id) {
                                 match &mut metadata.launch_config {
                                     crate::models::SessionLaunchConfig::Rdp(config) => {
-                                        config.relay = Some(route.endpoint.clone())
+                                        config.relay = Some(route.endpoint.clone().into())
                                     }
                                     crate::models::SessionLaunchConfig::Vnc(config) => {
-                                        config.relay = Some(route.endpoint.clone())
+                                        config.relay = Some(route.endpoint.clone().into())
                                     }
                                     _ => return,
                                 }
@@ -443,6 +455,15 @@ impl NyaTermApp {
         reset_attempts: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.session.metadata(session_id).is_some_and(|m| {
+            matches!(
+                m.launch_config,
+                crate::models::SessionLaunchConfig::Spice(_)
+            )
+        }) {
+            self.restart_spice_runtime(session_id, reset_attempts, cx);
+            return;
+        }
         if self.session.metadata(session_id).is_some_and(|metadata| {
             matches!(
                 metadata.launch_config,
@@ -476,6 +497,25 @@ impl NyaTermApp {
             _ => return,
         };
         config.normalize_backend_settings();
+        if let Some(relay) = &config.relay
+            && !self
+                .remote_desktop
+                .routes
+                .get(session_id)
+                .is_some_and(|route| {
+                    route.endpoint.address == relay.address
+                        && route.endpoint.token.expose_secret() == relay.token.expose_secret()
+                })
+        {
+            self.remote_desktop.insert_failed_session(
+                session_id.to_string(),
+                RdpErrorKind::Transport,
+                "The original RDP route is no longer available; reconnect using the saved connection to rebuild its proxy or SSH route".to_string(),
+            );
+            self.settle_remote_desktop_restore(cx);
+            cx.notify();
+            return;
+        }
         if let Err(error) = config.backend.validate_config(&config) {
             self.remote_desktop.insert_failed_session(
                 session_id.to_string(),
@@ -497,7 +537,8 @@ impl NyaTermApp {
         {
             authentication_disabled =
                 remote_desktop_authentication_disabled(connection.auth.as_ref());
-            config.password = inline_remote_desktop_password(connection.auth.as_ref());
+            config.password =
+                inline_remote_desktop_password(connection.auth.as_ref()).map(Into::into);
             if config.password.is_none()
                 && let Some(password_id) = remote_desktop_password_id(connection.auth.as_ref())
             {
@@ -537,7 +578,7 @@ impl NyaTermApp {
             .map(|session| (session.viewport, session.viewport_scale_factor));
         let route = self.remote_desktop.routes.remove(session_id);
         let start_context = self.remote_desktop.take_start_context(session_id);
-        let _ = self.close_rdp_runtime(session_id);
+        let _ = self.close_rdp_runtime(session_id, cx);
         if let Some(route) = route {
             self.remote_desktop
                 .routes
@@ -581,7 +622,8 @@ impl NyaTermApp {
             && let Some(connection_id) = metadata.source_connection_id.as_deref()
             && let Some(connection) = self.connection_state.connection_by_id(connection_id)
         {
-            config.password = inline_remote_desktop_password(connection.auth.as_ref());
+            config.password =
+                inline_remote_desktop_password(connection.auth.as_ref()).map(Into::into);
             if config.password.is_none() {
                 password_id = remote_desktop_password_id(connection.auth.as_ref());
             }
@@ -713,14 +755,19 @@ impl NyaTermApp {
                 };
                 match &mut metadata.launch_config {
                     crate::models::SessionLaunchConfig::Rdp(config) if !vnc => {
-                        config.password = Some(password);
+                        config.password = Some(password.into());
                     }
                     crate::models::SessionLaunchConfig::Vnc(config) if vnc => {
-                        config.password = Some(password);
+                        config.password = Some(password.into());
+                    }
+                    crate::models::SessionLaunchConfig::Spice(config) => {
+                        config.session.password = password.into();
                     }
                     _ => return,
                 }
-                if vnc {
+                if this.is_spice_session(&response_session_id) {
+                    this.restart_spice_runtime(&response_session_id, reset_attempts, cx);
+                } else if vnc {
                     this.restart_vnc_runtime(&response_session_id, reset_attempts, cx);
                 } else {
                     this.restart_rdp_runtime(&response_session_id, reset_attempts, cx);
@@ -734,17 +781,34 @@ impl NyaTermApp {
     pub(in crate::features) fn close_remote_desktop_runtime(
         &mut self,
         session_id: &str,
+        cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         match self
             .session
             .metadata(session_id)
             .map(|metadata| &metadata.launch_config)
         {
+            Some(crate::models::SessionLaunchConfig::Spice(_)) => {
+                if self.session.active_id() == Some(session_id) {
+                    crate::features::remote_desktop::keyboard_capture::set_keyboard_capture(
+                        self.remote_desktop.manager.clone(),
+                        self.remote_desktop.vnc_manager.clone(),
+                        self.remote_desktop.spice_manager.clone(),
+                        None,
+                    );
+                }
+                self.release_remote_keys(session_id);
+                self.remote_desktop.remove_session(session_id);
+                self.remote_desktop
+                    .spice_manager
+                    .close_detached(session_id)
+                    .map_err(|error| anyhow::anyhow!("{:?}", error))
+            }
             Some(crate::models::SessionLaunchConfig::Vnc(_)) => self
                 .close_vnc_runtime(session_id)
                 .map_err(anyhow::Error::from),
             _ => self
-                .close_rdp_runtime(session_id)
+                .close_rdp_runtime(session_id, cx)
                 .map_err(anyhow::Error::from),
         }
     }
@@ -752,11 +816,16 @@ impl NyaTermApp {
     pub(in crate::features) fn close_rdp_runtime(
         &mut self,
         session_id: &str,
+        cx: &mut Context<Self>,
     ) -> Result<(), RdpError> {
+        if self.is_remote_desktop_fullscreen(session_id) {
+            self.exit_remote_desktop_fullscreen(cx);
+        }
         if self.session.active_id() == Some(session_id) {
             crate::features::remote_desktop::keyboard_capture::set_keyboard_capture(
                 self.remote_desktop.manager.clone(),
                 self.remote_desktop.vnc_manager.clone(),
+                self.remote_desktop.spice_manager.clone(),
                 None,
             );
             self.release_remote_keys(session_id);
@@ -787,6 +856,7 @@ impl NyaTermApp {
             crate::features::remote_desktop::keyboard_capture::set_keyboard_capture(
                 self.remote_desktop.manager.clone(),
                 self.remote_desktop.vnc_manager.clone(),
+                self.remote_desktop.spice_manager.clone(),
                 None,
             );
             self.release_remote_keys(session_id);
@@ -871,6 +941,15 @@ impl NyaTermApp {
         for session_id in &due {
             if self.remote_start_blocked_by_configuration_replacement(cx) {
                 break;
+            }
+            if self.session.metadata(session_id).is_some_and(|m| {
+                matches!(
+                    m.launch_config,
+                    crate::models::SessionLaunchConfig::Spice(_)
+                )
+            }) {
+                self.restart_spice_runtime(session_id, false, cx);
+                continue;
             }
             if self.retry_saved_remote_desktop(session_id, false, cx) {
                 continue;

@@ -1,31 +1,258 @@
 use rust_i18n::t;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, KeyDownEvent, SharedString,
-    Window, div, prelude::*, px, rgb, rgba, svg,
+    AnyElement, App, ClickEvent, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    SharedString, Subscription, Window, div, prelude::*, px, rgb, rgba, svg,
 };
 
 use crate::features::pages::settings::panel::SettingsPanel;
+use crate::features::view_widgets::keyword_match_option_toggles;
 use crate::models::KeywordHighlightEditorField;
+use crate::models::KeywordMatchOption;
 use crate::theme::ThemePalette;
 use nyaterm_core::keyword_highlight_presets::{
     builtin_keyword_rule_ids, builtin_keyword_rule_is_specialized, builtin_keyword_rule_label,
+    keyword_highlight_color_palette,
 };
-use nyaterm_ui::NyaSwitch;
-use nyaterm_ui::NyaTooltip;
+use nyaterm_ui::{
+    ColorSelect, NYA_FORM_CONTROL_HEIGHT_PX, NyaColorPickerEvent, NyaColorPickerState, NyaSwitch,
+};
 
 use super::super::{
     settings_form_row, settings_form_section, settings_switch, settings_switch_with_enabled,
 };
 use super::helpers::parse_keyword_swatch;
 
+/// Colour-select controls for the custom-rule editor. Keyed by
+/// `{rule_id}:{field}` so a control is stable across presentation refreshes.
+#[derive(Default)]
+pub(in crate::features::pages::settings) struct KeywordColorPickerControls {
+    fields: std::collections::HashMap<String, (Entity<NyaColorPickerState>, Subscription, String)>,
+}
+
+impl KeywordColorPickerControls {
+    fn control_key(rule_id: &str, field: KeywordHighlightEditorField) -> String {
+        format!("{}:{}", rule_id, field.input_key())
+    }
+
+    fn color_of(
+        rule: &nyaterm_core::KeywordHighlightRule,
+        field: KeywordHighlightEditorField,
+    ) -> &str {
+        match field {
+            KeywordHighlightEditorField::ColorDark => &rule.color_dark,
+            KeywordHighlightEditorField::ColorLight => &rule.color_light,
+            KeywordHighlightEditorField::BgDark => &rule.bg_color_dark,
+            KeywordHighlightEditorField::BgLight => &rule.bg_color_light,
+            _ => "",
+        }
+    }
+
+    fn featured_colors(is_dark: bool) -> Vec<gpui::Hsla> {
+        keyword_highlight_color_palette(is_dark)
+            .iter()
+            .filter_map(|value| nyaterm_core::themes::parse_color(value))
+            .map(|bytes| gpui::Hsla::from(rgba(u32::from_be_bytes(bytes))))
+            .collect()
+    }
+
+    /// Create/update/discard picker states to match the current rules.
+    pub(in crate::features::pages::settings) fn sync(
+        &mut self,
+        rules: &[nyaterm_core::KeywordHighlightRule],
+        window: &mut Window,
+        cx: &mut Context<SettingsPanel>,
+    ) {
+        const FIELDS: [KeywordHighlightEditorField; 4] = [
+            KeywordHighlightEditorField::ColorDark,
+            KeywordHighlightEditorField::BgDark,
+            KeywordHighlightEditorField::ColorLight,
+            KeywordHighlightEditorField::BgLight,
+        ];
+        let mut live = std::collections::HashSet::new();
+        for rule in rules {
+            for field in FIELDS {
+                let key = Self::control_key(&rule.id, field);
+                live.insert(key.clone());
+                let value = Self::color_of(rule, field).to_string();
+                if let Some((picker, _, previous)) = self.fields.get_mut(&key) {
+                    if *previous != value {
+                        Self::apply_value(picker, &value, window, cx);
+                        *previous = value;
+                    }
+                    continue;
+                }
+                let picker = cx.new(|cx| {
+                    let mut state = NyaColorPickerState::new(window, cx);
+                    if let Some(bytes) = nyaterm_core::themes::parse_color(&value) {
+                        state = state.default_value(rgba(u32::from_be_bytes(bytes)));
+                    }
+                    state
+                });
+                let rule_id = rule.id.clone();
+                let subscription = cx.subscribe(&picker, move |panel, _, event, cx| {
+                    let NyaColorPickerEvent::Change(color) = event;
+                    let value = match color {
+                        Some(color) => {
+                            let c = gpui::Rgba::from(*color);
+                            let channel = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
+                            format!(
+                                "#{:02x}{:02x}{:02x}",
+                                channel(c.r),
+                                channel(c.g),
+                                channel(c.b)
+                            )
+                        }
+                        None => String::new(),
+                    };
+                    panel.with_app(cx, |app, cx| {
+                        app.set_keyword_highlight_rule_color_field(
+                            rule_id.clone(),
+                            field,
+                            value.as_str(),
+                            cx,
+                        );
+                    });
+                });
+                self.fields.insert(key, (picker, subscription, value));
+            }
+        }
+        let stale: Vec<String> = self
+            .fields
+            .keys()
+            .filter(|key| !live.contains(*key))
+            .cloned()
+            .collect();
+        for key in stale {
+            self.fields.remove(&key);
+        }
+    }
+
+    fn apply_value(
+        picker: &Entity<NyaColorPickerState>,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<SettingsPanel>,
+    ) {
+        picker.update(cx, |picker, cx| {
+            if let Some(bytes) = nyaterm_core::themes::parse_color(value) {
+                picker.set_value(rgba(u32::from_be_bytes(bytes)), window, cx);
+            } else {
+                picker.clear_value(window, cx);
+            }
+        });
+    }
+
+    pub(in crate::features::pages::settings) fn get(
+        &self,
+        rule_id: &str,
+        field: KeywordHighlightEditorField,
+    ) -> Option<&Entity<NyaColorPickerState>> {
+        self.fields
+            .get(&Self::control_key(rule_id, field))
+            .map(|(picker, _, _)| picker)
+    }
+}
+
 impl SettingsPanel {
+    /// Render a `ColorSelect` for a rule colour field, or a static swatch when
+    /// the rule is collapsed or highlighting is disabled.
+    fn keyword_color_select(
+        &self,
+        rule_id: &str,
+        field: KeywordHighlightEditorField,
+        value: &str,
+        interactive: bool,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = self.theme_palette();
+        if interactive && let Some(picker) = self.keyword_color_pickers.get(rule_id, field) {
+            let is_background = matches!(
+                field,
+                KeywordHighlightEditorField::BgDark | KeywordHighlightEditorField::BgLight
+            );
+            let label: SharedString = if is_background {
+                t!("settings.keywordHighlightBackgroundColor").into()
+            } else {
+                t!("settings.keywordHighlightTextColor").into()
+            };
+            let placeholder: SharedString = if is_background {
+                t!("settings.keywordHighlightNoBackground").into()
+            } else {
+                "#rrggbb".into()
+            };
+            // Both text and background rows use the same fixed width so the
+            // two selects line up. The background row spends 28px (clear
+            // button) + 8px (gap) of the 260px control slot on the button.
+            let color_select = ColorSelect::new(picker)
+                .w(px(224.))
+                .featured_colors(KeywordColorPickerControls::featured_colors(is_dark))
+                .placeholder(placeholder)
+                .accessibility_label(label);
+            if !is_background {
+                return color_select.into_any_element();
+            }
+            // Background rows get a leading clear button so the user can return
+            // to "no background" (inherit terminal). `clear_value()` does not
+            // emit a change event, so there is no write-back loop.
+            let mut control = div().flex().items_center().gap_2();
+            if !value.trim().is_empty() {
+                let clear_rule_id = rule_id.to_string();
+                control = control.child(keyword_highlight_icon_button(
+                    palette,
+                    format!("settings-keyword-bg-clear-{}", field.input_key()),
+                    "icons/close.svg",
+                    t!("settings.keywordHighlightClearBackground"),
+                    true,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.with_app(cx, |app, cx| {
+                            app.set_keyword_highlight_rule_color_field(
+                                clear_rule_id.clone(),
+                                field,
+                                "",
+                                cx,
+                            );
+                        });
+                        if let Some(picker) = this.keyword_color_pickers.get(&clear_rule_id, field)
+                        {
+                            picker.update(cx, |picker, cx| picker.clear_value(window, cx));
+                        }
+                    }),
+                ));
+            }
+            return control.child(color_select).into_any_element();
+        }
+        keyword_highlight_static_input(palette, value, false, true, 96.).into_any_element()
+    }
+
     pub(in crate::features) fn keyword_highlights_settings_section(
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.theme_palette();
         let is_dark = self.terminal_theme_is_dark();
+        // The preview paints the sample text over each theme's terminal
+        // background, exactly like the rule editor. A theme the app is not
+        // showing has no live background, so the stock light or dark terminal
+        // stands in for it.
+        let live_terminal_bg = self.terminal_background(cx);
+        let stock_terminal_bg = |dark: bool| {
+            crate::theme::theme_palette(if dark { "github-dark" } else { "github-light" })
+                .terminal_bg
+        };
+        let (preview_bg_light, preview_bg_dark) = if is_dark {
+            (
+                stock_terminal_bg(false),
+                live_terminal_bg.unwrap_or_else(|| stock_terminal_bg(true)),
+            )
+        } else {
+            (
+                live_terminal_bg.unwrap_or_else(|| stock_terminal_bg(false)),
+                stock_terminal_bg(true),
+            )
+        };
         let rules = self.settings.keyword_config().rules.clone();
         let keyword_highlighting_enabled = self.settings.keyword_config().enabled;
         let line_role_highlights = self.settings.summary().ui_highlight_line_roles;
@@ -34,12 +261,12 @@ impl SettingsPanel {
 
         settings_form_section(
             palette,
-            None,
+            Some(t!("settings.keywordHighlighting")),
             None,
             div()
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap_0()
                 .child(settings_form_row(
                     palette,
                     t!("settings.keywordHighlighting"),
@@ -173,7 +400,7 @@ impl SettingsPanel {
                                         .child(
                                             div()
                                                 .text_size(px(12.))
-                                                .text_color(rgb(palette.text_dimmed))
+                                                .text_color(rgb(palette.text_muted))
                                                 .child(t!(
                                                     "settings.keywordHighlightNoRules",
                                                 )),
@@ -228,10 +455,39 @@ impl SettingsPanel {
                                     )
                                 };
                                 let patterns_control = if is_open && keyword_highlighting_enabled {
-                                    let input = self.existing_text_input_box(Self::keyword_highlight_text_input_id(
+                                    let toggle_rule_id = rule.id.clone();
+                                    let panel = cx.entity().downgrade();
+                                    let input = self.existing_text_input_box_with(
+                                        Self::keyword_highlight_text_input_id(
                                             &rule.id,
                                             KeywordHighlightEditorField::Patterns,
-                                        ), true);
+                                        ),
+                                        true,
+                                        |shell| {
+                                            shell.bottom_right(keyword_match_option_toggles(
+                                                palette,
+                                                rule.case_sensitive,
+                                                rule.whole_word,
+                                                rule.use_regex,
+                                                std::rc::Rc::new(
+                                                    move |option: KeywordMatchOption,
+                                                          _window: &mut Window,
+                                                          cx: &mut App| {
+                                                        let toggle_rule_id = toggle_rule_id.clone();
+                                                        panel
+                                                            .update(cx, |panel, cx| {
+                                                                panel.toggle_keyword_highlight_rule_match_option(
+                                                                    toggle_rule_id,
+                                                                    option,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .ok();
+                                                    },
+                                                ),
+                                            ))
+                                        },
+                                    );
                                     div()
                                         .id(SharedString::from(format!(
                                             "settings-keyword-rule-patterns-{}",
@@ -260,77 +516,38 @@ impl SettingsPanel {
                                         0.,
                                     )
                                 };
-                                let dark_control = if is_open && keyword_highlighting_enabled {
-                                    let input = self.existing_text_input_box(Self::keyword_highlight_text_input_id(
-                                            &rule.id,
-                                            KeywordHighlightEditorField::ColorDark,
-                                        ), false);
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "settings-keyword-rule-dark-{}",
-                                            rule.id
-                                        )))
-                                        .w(px(96.))
-                                        .font_family(crate::features::shell::gpui_code_font_family())
-                                        .on_click(cx.listener({
-                                            let rule_id = rule_id.clone();
-                                            move |this, _, window, cx| {
-                                                this.focus_keyword_highlight_field(
-                                                    rule_id.clone(),
-                                                    KeywordHighlightEditorField::ColorDark,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child(input)
-                                        .into_any_element()
-                                } else {
-                                    keyword_highlight_static_input(
-                                        palette,
-                                        &rule.color_dark,
-                                        false,
-                                        true,
-                                        96.,
-                                    )
-                                };
-                                let light_control = if is_open && keyword_highlighting_enabled {
-                                    let input = self.existing_text_input_box(Self::keyword_highlight_text_input_id(
-                                            &rule.id,
-                                            KeywordHighlightEditorField::ColorLight,
-                                        ), false);
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "settings-keyword-rule-light-{}",
-                                            rule.id
-                                        )))
-                                        .w(px(96.))
-                                        .font_family(crate::features::shell::gpui_code_font_family())
-                                        .on_click(cx.listener({
-                                            let rule_id = rule_id.clone();
-                                            move |this, _, window, cx| {
-                                                this.focus_keyword_highlight_field(
-                                                    rule_id.clone(),
-                                                    KeywordHighlightEditorField::ColorLight,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child(input)
-                                        .into_any_element()
-                                } else {
-                                    keyword_highlight_static_input(
-                                        palette,
-                                        &rule.color_light,
-                                        false,
-                                        true,
-                                        96.,
-                                    )
-                                };
-                                let palette_dark = nyaterm_core::keyword_highlight_color_palette(true);
-                                let palette_light =
-                                    nyaterm_core::keyword_highlight_color_palette(false);
+                                let dark_text_control = self.keyword_color_select(
+                                    &rule.id,
+                                    KeywordHighlightEditorField::ColorDark,
+                                    &rule.color_dark,
+                                    is_open && keyword_highlighting_enabled,
+                                    is_dark,
+                                    cx,
+                                );
+                                let dark_bg_control = self.keyword_color_select(
+                                    &rule.id,
+                                    KeywordHighlightEditorField::BgDark,
+                                    &rule.bg_color_dark,
+                                    is_open && keyword_highlighting_enabled,
+                                    is_dark,
+                                    cx,
+                                );
+                                let light_text_control = self.keyword_color_select(
+                                    &rule.id,
+                                    KeywordHighlightEditorField::ColorLight,
+                                    &rule.color_light,
+                                    is_open && keyword_highlighting_enabled,
+                                    is_dark,
+                                    cx,
+                                );
+                                let light_bg_control = self.keyword_color_select(
+                                    &rule.id,
+                                    KeywordHighlightEditorField::BgLight,
+                                    &rule.bg_color_light,
+                                    is_open && keyword_highlighting_enabled,
+                                    is_dark,
+                                    cx,
+                                );
 
                                 div()
                                     .id(SharedString::from(format!(
@@ -506,156 +723,86 @@ impl SettingsPanel {
                                                         .flex()
                                                         .flex_col()
                                                         .gap_2()
-                                                        .child(settings_form_row(
-                                                            palette,
-                                                            t!(
-                                                                "settings.keywordHighlightDarkPalette",
-                                                            ),
-                                                            None,
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .size(px(20.))
-                                                                        .rounded_md()
-                                                                        .bg(rgb(
-                                                                            parse_keyword_swatch(
-                                                                                &rule.color_dark,
-                                                                            )
-                                                                            .unwrap_or(0x79c0ff),
-                                                                        ))
-                                                                        .border_1()
-                                                                        .border_color(rgb(
-                                                                            palette.border,
-                                                                        )),
-                                                                )
-                                                                .child(dark_control),
-                                                        ))
                                                         .child(
                                                             div()
-                                                                .flex()
-                                                                .flex_wrap()
-                                                                .gap_1()
-                                                                .children(palette_dark.iter().map(
-                                                                    |swatch| {
-                                                                        let color = parse_keyword_swatch(swatch)
-                                                                            .unwrap_or(0x79c0ff);
-                                                                        let rid = rule_id.clone();
-                                                                        let value = (*swatch).to_string();
-                                                                        div()
-                                                                            .id(SharedString::from(
-                                                                                format!(
-                                                                                    "settings-keyword-swatch-dark-{}-{swatch}",
-                                                                                    rule.id
-                                                                                ),
-                                                                            ))
-                                                                            .size(px(16.))
-                                                                            .rounded_sm()
-                                                                            .bg(rgb(color))
-                                                                            .border_1()
-                                                                            .border_color(rgb(
-                                                                                palette.border,
-                                                                            ))
-                                                                            .when(
-                                                                                keyword_highlighting_enabled,
-                                                                                |this| {
-                                                                                    this.cursor_pointer().on_click(cx.listener(
-                                                                                        move |this, _, _, cx| {
-                                                                                            this.set_keyword_highlight_rule_color(
-                                                                                                rid.clone(),
-                                                                                                true,
-                                                                                                &value,
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    ))
-                                                                                },
-                                                                            )
-                                                                    },
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight(600.))
+                                                                .text_color(rgb(palette.text_muted))
+                                                                .child(t!(
+                                                                    "settings.keywordHighlightDarkPalette",
                                                                 )),
                                                         )
                                                         .child(settings_form_row(
                                                             palette,
-                                                            t!(
-                                                                "settings.keywordHighlightLightPalette",
-                                                            ),
+                                                            t!("settings.keywordHighlightTextColor"),
                                                             None,
+                                                            dark_text_control,
+                                                        ))
+                                                        .child(settings_form_row(
+                                                            palette,
+                                                            t!("settings.keywordHighlightBackgroundColor"),
+                                                            None,
+                                                            dark_bg_control,
+                                                        ))
+                                                        .child(
                                                             div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .size(px(20.))
-                                                                        .rounded_md()
-                                                                        .bg(rgb(
-                                                                            parse_keyword_swatch(
-                                                                                &rule.color_light,
-                                                                            )
-                                                                            .unwrap_or(0x0969da),
-                                                                        ))
-                                                                        .border_1()
-                                                                        .border_color(rgb(
-                                                                            palette.border,
-                                                                        )),
-                                                                )
-                                                                .child(light_control),
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight(600.))
+                                                                .text_color(rgb(palette.text_muted))
+                                                                .mt_2()
+                                                                .child(t!(
+                                                                    "settings.keywordHighlightLightPalette",
+                                                                )),
+                                                        )
+                                                        .child(settings_form_row(
+                                                            palette,
+                                                            t!("settings.keywordHighlightTextColor"),
+                                                            None,
+                                                            light_text_control,
+                                                        ))
+                                                        .child(settings_form_row(
+                                                            palette,
+                                                            t!("settings.keywordHighlightBackgroundColor"),
+                                                            None,
+                                                            light_bg_control,
                                                         ))
                                                         .child(
                                                             div()
                                                                 .flex()
-                                                                .flex_wrap()
+                                                                .flex_col()
                                                                 .gap_1()
-                                                                .children(
-                                                                    palette_light.iter().map(
-                                                                        |swatch| {
-                                                                            let color =
-                                                                                parse_keyword_swatch(
-                                                                                    swatch,
-                                                                                )
-                                                                                .unwrap_or(
-                                                                                    0x0969da,
-                                                                                );
-                                                                            let rid =
-                                                                                rule_id.clone();
-                                                                            let value =
-                                                                                (*swatch)
-                                                                                    .to_string();
-                                                                            div()
-                                                                                .id(SharedString::from(
-                                                                                    format!(
-                                                                                        "settings-keyword-swatch-light-{}-{swatch}",
-                                                                                        rule.id
-                                                                                    ),
-                                                                                ))
-                                                                                .size(px(16.))
-                                                                                .rounded_sm()
-                                                                                .bg(rgb(color))
-                                                                                .border_1()
-                                                                                .border_color(rgb(
-                                                                                    palette.border,
-                                                                                ))
-                                                                                .when(
-                                                                                    keyword_highlighting_enabled,
-                                                                                    |this| {
-                                                                                        this.cursor_pointer().on_click(
-                                                                                            cx.listener(
-                                                                                                move |this, _, _, cx| {
-                                                                                                    this.set_keyword_highlight_rule_color(
-                                                                                                        rid.clone(),
-                                                                                                        false,
-                                                                                                        &value,
-                                                                                                        cx,
-                                                                                                    );
-                                                                                                },
-                                                                                            ),
-                                                                                        )
-                                                                                    },
-                                                                                )
-                                                                        },
-                                                                    ),
+                                                                .mt_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.))
+                                                                        .text_color(rgb(palette.text_muted))
+                                                                        .child(t!("settings.keywordHighlightPreview")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_stretch()
+                                                                        .gap_2()
+                                                                        .child(keyword_highlight_preview_cell(
+                                                                            palette,
+                                                                            t!("settings.keywordHighlightPreviewLight"),
+                                                                            keyword_highlight_preview_panel(
+                                                                                palette,
+                                                                                &rule,
+                                                                                false,
+                                                                                preview_bg_light,
+                                                                            ),
+                                                                        ))
+                                                                        .child(keyword_highlight_preview_cell(
+                                                                            palette,
+                                                                            t!("settings.keywordHighlightPreviewDark"),
+                                                                            keyword_highlight_preview_panel(
+                                                                                palette,
+                                                                                &rule,
+                                                                                true,
+                                                                                preview_bg_dark,
+                                                                            ),
+                                                                        )),
                                                                 ),
                                                         ),
                                                 ),
@@ -790,7 +937,7 @@ fn keyword_highlight_static_input(
         .when_else(
             multi_line,
             |this| this.h(px(88.)).py_2().items_start(),
-            |this| this.h(px(30.)).items_center(),
+            |this| this.h(px(NYA_FORM_CONTROL_HEIGHT_PX)).items_center(),
         )
         .px_2()
         .rounded_sm()
@@ -808,42 +955,18 @@ fn keyword_highlight_static_input(
 }
 
 fn keyword_highlight_action_button(
-    palette: ThemePalette,
+    _palette: ThemePalette,
     id: impl Into<String>,
     icon_path: &'static str,
     label: impl Into<SharedString>,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label: SharedString = label.into();
-    let hover_bg = palette.hover;
-    let hover_text = palette.text;
-
-    div()
-        .id(SharedString::from(id.into()))
-        .h(px(28.))
-        .px_3()
-        .flex()
-        .items_center()
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.surface_elevated))
-        .text_color(rgb(palette.text))
-        .text_xs()
-        .child(
-            svg()
-                .size(px(14.))
-                .flex_none()
-                .path(icon_path)
-                .text_color(rgb(palette.text)),
-        )
-        .child(div().ml_1().child(label))
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(move |this| this.bg(rgb(hover_bg)).text_color(rgb(hover_text)))
-                .on_click(on_click)
-        })
+    nyaterm_ui::NyaButton::new(id.into(), label)
+        .form_control()
+        .icon(icon_path)
+        .disabled(!enabled)
+        .on_click(on_click)
 }
 
 fn keyword_highlight_icon_button(
@@ -854,29 +977,12 @@ fn keyword_highlight_icon_button(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let tooltip: SharedString = tooltip.into();
-    let hover_bg = rgba((palette.danger << 8) | 0x18);
-
-    div()
-        .id(SharedString::from(id.into()))
-        .size(px(28.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .text_color(rgb(palette.danger))
-        .child(
-            svg()
-                .size(px(15.))
-                .path(icon_path)
-                .text_color(rgb(palette.danger)),
-        )
-        .tooltip(move |window, cx| NyaTooltip::new(tooltip.clone()).build(window, cx))
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(move |this| this.bg(hover_bg))
-                .on_click(on_click)
-        })
+    nyaterm_ui::NyaIconButton::new(id.into(), icon_path)
+        .form_control()
+        .color(rgb(palette.danger))
+        .tooltip(tooltip)
+        .disabled(!enabled)
+        .on_click(on_click)
 }
 
 fn keyword_highlight_rule_switch(
@@ -894,4 +1000,65 @@ fn keyword_highlight_rule_switch(
                 on_click(&ClickEvent::default(), window, cx);
             }
         })
+}
+
+/// One column of the combined preview: a caption over the painted panel.
+fn keyword_highlight_preview_cell(
+    palette: ThemePalette,
+    caption: impl Into<SharedString>,
+    panel: AnyElement,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(palette.text_muted))
+                .child(caption.into()),
+        )
+        .child(panel)
+}
+
+/// One theme of the combined preview.
+///
+/// Painted like the rule editor's preview: the sample text in the rule's
+/// colour over the rule's background, or over that theme's terminal background
+/// when the rule does not set one.
+fn keyword_highlight_preview_panel(
+    palette: ThemePalette,
+    rule: &nyaterm_core::KeywordHighlightRule,
+    is_dark: bool,
+    terminal_background: u32,
+) -> AnyElement {
+    let (text_value, background_value, fallback_text) = if is_dark {
+        (&rule.color_dark, &rule.bg_color_dark, 0x79c0ff)
+    } else {
+        (&rule.color_light, &rule.bg_color_light, 0x0969da)
+    };
+    let text = parse_keyword_swatch(text_value).unwrap_or(fallback_text);
+    let background = parse_keyword_swatch(background_value).unwrap_or(terminal_background);
+    div()
+        .w_full()
+        .min_w_0()
+        .min_h(px(52.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(palette.border))
+        .bg(rgb(background))
+        .text_color(rgb(text))
+        .font_family(crate::features::shell::gpui_code_font_family())
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_center()
+        .child(t!("settings.keywordHighlightPreviewSample"))
+        .into_any_element()
 }

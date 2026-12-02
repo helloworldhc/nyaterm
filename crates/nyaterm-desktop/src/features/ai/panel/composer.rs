@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, Context, IntoElement, MouseButton, MouseDownEvent, SharedString, deferred, div,
-    prelude::*, px, rgb, svg,
+    prelude::*, px, rgb,
 };
 use nyaterm_core::{AgentCommandExecutionMode, AiAgentKind, AiMode};
 use nyaterm_ui::{
@@ -11,7 +11,7 @@ use nyaterm_ui::{
 };
 use rust_i18n::t;
 
-use super::components::{agent_kind_display_name, ai_send_button, execution_mode_label};
+use super::components::{ai_send_button, execution_mode_label};
 use super::layout::{COMPOSER_GAP, COMPOSER_HEIGHT_MAX, COMPOSER_PADDING};
 use super::{AI_COMPOSER_RESIZE_HANDLE_ID, AiPanel, AiPanelSnapshot, ai_agent_status_badge};
 use crate::features::view_widgets::{APP_OVERLAY_PRIORITY, horizontal_resize_handle_borderless};
@@ -22,10 +22,10 @@ impl AiPanel {
     pub(super) fn ai_composer(
         &self,
         snapshot: &AiPanelSnapshot,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = snapshot.chrome.palette;
-        let compact = self.layout.is_compact();
         let minimum = snapshot
             .prompt_input
             .read(cx)
@@ -34,8 +34,17 @@ impl AiPanel {
         let limits = self.composer_layout.limits(minimum);
         let scroll_context = limits
             .is_some_and(|limits| self.composer_layout.context_height + minimum > limits.editable);
+        let paste_panel = cx.weak_entity();
         let prompt_input = NyaInputShell::new("ai.chat.prompt", &snapshot.prompt_input)
             .multi_line()
+            .on_paste(move |_, cx| {
+                paste_panel.upgrade().is_some_and(|panel| {
+                    panel.update(cx, |panel, cx| {
+                        panel.with_app(cx, |app, cx| app.paste_ai_attachment(cx))
+                    })
+                })
+            })
+            .bare()
             .height_limits(
                 px(snapshot.composer_min_height),
                 limits.map_or(COMPOSER_HEIGHT_MAX, |limits| limits.prompt),
@@ -56,68 +65,93 @@ impl AiPanel {
             && (snapshot.history_pending
                 || !snapshot.enabled
                 || (!snapshot.external_agent && !snapshot.selected_model_exists)
-                || snapshot.prompt_draft.trim().is_empty());
+                || !snapshot.attachments_ready
+                || (snapshot.prompt_draft.trim().is_empty() && snapshot.attachments.is_empty()));
 
         let mode_controls = div()
             .min_w_0()
-            .flex_none()
             .flex()
             .items_center()
             .gap_1()
-            .child(self.ai_work_mode_toggle(snapshot, cx))
             .when(snapshot.agent_mode, |row| {
                 row.child(self.ai_agent_kind_selector(snapshot, cx))
-            });
+            })
+            .child(self.ai_work_mode_toggle(snapshot, cx));
         let model_control = if snapshot.external_agent {
             ai_agent_status_badge(snapshot).into_any_element()
         } else {
-            self.ai_model_selector(snapshot, model_search_input, cx)
+            div()
+                .min_w_0()
+                .max_w(px(280.))
+                .flex_1()
+                .flex()
+                .items_center()
+                .child(self.ai_model_selector(snapshot, cx))
+                .when(
+                    snapshot.selected_model_exists && snapshot.reasoning_choices.len() > 1,
+                    |row| row.child(self.ai_reasoning_selector(snapshot, cx)),
+                )
                 .into_any_element()
         };
-        let trailing = div()
+        let leading = div()
             .flex_none()
             .flex()
             .items_center()
             .gap_1()
+            .child(
+                NyaDropdownMenu::new("ai-add-attachment")
+                    .icon("icons/plus.svg")
+                    .tooltip(t!("ai.attachFile"))
+                    .disabled(composer_disabled || snapshot.running)
+                    .anchor(NyaMenuAnchor::BottomLeft)
+                    .items(
+                        [false, true]
+                            .into_iter()
+                            .map(|images| {
+                                NyaMenuItem::action(if images {
+                                    t!("ai.attachImage")
+                                } else {
+                                    t!("ai.attachFile")
+                                })
+                                .disabled(composer_disabled || snapshot.running)
+                                .on_click(cx.listener(
+                                    move |panel, _, _, cx| {
+                                        panel.with_app(cx, |app, cx| {
+                                            app.pick_ai_attachments(images, cx)
+                                        });
+                                    },
+                                ))
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+            )
             .when(snapshot.agent_mode, |row| {
                 row.child(self.ai_execution_mode_chip(snapshot, cx))
-            })
-            .child(ai_send_button(palette, snapshot.running, send_disabled, cx));
-        let footer = if compact {
-            div()
-                .debug_selector(|| "ai-composer-controls".to_string())
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(mode_controls)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(model_control)
-                        .child(trailing),
-                )
-        } else {
-            div()
-                .debug_selector(|| "ai-composer-controls".to_string())
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(mode_controls)
-                .child(model_control)
-                .child(trailing)
-        }
-        .flex_none();
+            });
+        let toolbar_entity = cx.weak_entity();
+        let footer = nyaterm_ai_gpui::composer::controls(
+            leading.into_any_element(),
+            model_control,
+            ai_send_button(palette, snapshot.running, send_disabled, cx).into_any_element(),
+        )
+        .on_children_prepainted(move |bounds, _, cx| {
+            let bounds = bounds
+                .iter()
+                .copied()
+                .reduce(|left, right| left.union(&right));
+            let toolbar_entity = toolbar_entity.clone();
+            cx.defer(move |cx| {
+                if let Some(panel) = toolbar_entity.upgrade() {
+                    panel.update(cx, |panel, _| panel.composer_layout.toolbar_bounds = bounds);
+                }
+            });
+        });
+        let session_controls =
+            nyaterm_ai_gpui::composer::session_controls(mode_controls.into_any_element());
 
         let prompt_index = usize::from(snapshot.quoted_text.is_some())
-            + usize::from(!snapshot.target_sessions.is_empty());
+            + usize::from(!snapshot.target_sessions.is_empty())
+            + usize::from(!snapshot.attachments.is_empty());
         let body_entity = cx.weak_entity();
         let composer_entity = body_entity.clone();
         let editable = div()
@@ -163,6 +197,17 @@ impl AiPanel {
             })
             .when(!snapshot.target_sessions.is_empty(), |this| {
                 this.child(self.ai_extra_targets(snapshot, cx))
+            })
+            .when(!snapshot.attachments.is_empty(), |this| {
+                this.child(
+                    div().w_full().flex().flex_col().gap_1().children(
+                        snapshot
+                            .attachments
+                            .iter()
+                            .cloned()
+                            .map(|item| self.attachment_card(snapshot, item, true, cx)),
+                    ),
+                )
             })
             .child(
                 div()
@@ -215,11 +260,33 @@ impl AiPanel {
 
         div()
             .debug_selector(|| "ai-composer".to_string())
+            .can_drop(|drag, _, _| drag.is::<gpui::ExternalPaths>())
+            .on_drop(cx.listener(|panel, paths: &gpui::ExternalPaths, _, cx| {
+                panel.with_app(cx, |app, cx| {
+                    app.add_ai_attachment_paths(paths.paths().to_vec(), false, cx)
+                });
+            }))
+            .on_key_down(
+                cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && panel.with_app(cx, |app, cx| {
+                            if !app.ai.panel_execution_menu_is_open()
+                                && !app.ai.discovery_menu_is_open()
+                            {
+                                return false;
+                            }
+                            app.ai.close_transient_menus();
+                            app.defer_ai_panel_snapshot_flush(cx);
+                            app.focus_text_input_if_present("ai.chat.prompt", window, cx);
+                            true
+                        })
+                    {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .relative()
             .flex_none()
-            .border_t_1()
-            .border_color(rgb(palette.border))
-            .bg(snapshot.chrome.transparent_section_header)
             .p(COMPOSER_PADDING)
             .flex()
             .flex_col()
@@ -229,7 +296,13 @@ impl AiPanel {
                 let Some(panel) = composer_entity.upgrade() else {
                     return;
                 };
-                let footer_height = bounds[1].size.height;
+                // The scrolling body may be shorter than its content. Budget only
+                // fixed chrome, independent of the scroll offset or context size.
+                let footer_height = px(CONTROL_HEIGHT)
+                    + bounds[1].size.height
+                    + COMPOSER_PADDING * 2.
+                    + px(2.)
+                    + COMPOSER_GAP;
                 if panel.read(cx).composer_layout.footer_height == footer_height {
                     return;
                 }
@@ -242,8 +315,34 @@ impl AiPanel {
                     })
                 });
             })
-            .child(editable_viewport)
-            .child(footer)
+            .child(nyaterm_ai_gpui::composer::card(
+                palette,
+                snapshot
+                    .prompt_input
+                    .read(cx)
+                    .component_focus_handle(cx)
+                    .contains_focused(window, cx),
+                editable_viewport.into_any_element(),
+                footer.into_any_element(),
+            ))
+            .child(session_controls)
+            .when(snapshot.discovery_menu_open, |this| {
+                this.child(
+                    deferred(self.ai_model_menu(
+                        snapshot,
+                        snapshot.selected_model_id.clone(),
+                        model_search_input,
+                        cx,
+                    ))
+                    .with_priority(APP_OVERLAY_PRIORITY),
+                )
+            })
+            .when(snapshot.reasoning_menu_open, |this| {
+                this.child(
+                    deferred(self.ai_reasoning_menu(snapshot, cx))
+                        .with_priority(APP_OVERLAY_PRIORITY),
+                )
+            })
             .when(snapshot.mention_open && scroll_context, |this| {
                 this.child(self.ai_mention_popover(snapshot, cx))
             })
@@ -306,58 +405,52 @@ impl AiPanel {
         snapshot: &AiPanelSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = snapshot.chrome.palette;
-        let segment = |id: &'static str, label: String, selected: bool, mode: AiMode| {
+        let items = [
+            (AiMode::Ask, t!("ai.modeAsk")),
+            (AiMode::Agent, t!("ai.modeAgent")),
+        ]
+        .into_iter()
+        .map(|(mode, label)| {
             let restore = snapshot.last_agent_kind.clone();
-            div().debug_selector(move || id.to_string()).child(
-                NyaButton::new(id, label)
-                    .small()
-                    .compact()
-                    .height(px(CONTROL_HEIGHT - 6.))
-                    .selected(selected)
-                    .variant(if selected {
-                        NyaButtonVariant::Secondary
+            let selected = snapshot.agent_mode == (mode == AiMode::Agent);
+            NyaMenuItem::action(label)
+                .checked(selected)
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    let kind = if mode == AiMode::Ask {
+                        AiAgentKind::Nyaterm
                     } else {
-                        NyaButtonVariant::Ghost
-                    })
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        let kind = if mode == AiMode::Ask {
-                            AiAgentKind::Nyaterm
-                        } else {
-                            restore.clone()
-                        };
-                        let mode = mode.clone();
-                        panel.with_app(cx, move |app, cx| {
-                            app.set_ai_run_mode(mode, kind, cx);
-                            app.focus_text_input_if_present("ai.chat.prompt", window, cx);
-                        });
-                    })),
-            )
-        };
+                        restore.clone()
+                    };
+                    panel.with_app(cx, |app, cx| {
+                        app.ai.close_transient_menus();
+                        app.set_ai_run_mode(mode.clone(), kind, cx);
+                        app.focus_text_input_if_present("ai.chat.prompt", window, cx);
+                    });
+                }))
+        })
+        .collect::<Vec<_>>();
         div()
             .debug_selector(|| "ai-work-mode-toggle".to_string())
-            .flex_none()
             .h(px(CONTROL_HEIGHT))
-            .p(px(2.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.input))
-            .child(segment(
-                "ai-work-mode-ask",
-                t!("ai.modeAsk").to_string(),
-                !snapshot.agent_mode,
-                AiMode::Ask,
-            ))
-            .child(segment(
-                "ai-work-mode-agent",
-                t!("ai.modeAgent").to_string(),
-                snapshot.agent_mode,
-                AiMode::Agent,
-            ))
+            .w(px(96.))
+            .flex_none()
+            .child(
+                NyaDropdownMenu::new("ai-work-mode-selector")
+                    .select_trigger()
+                    .label(if snapshot.agent_mode {
+                        t!("ai.modeAgent")
+                    } else {
+                        t!("ai.modeAsk")
+                    })
+                    .anchor(NyaMenuAnchor::BottomLeft)
+                    .on_trigger(cx.listener(|panel, _, _, cx| {
+                        panel.with_app(cx, |app, cx| {
+                            app.ai.close_transient_menus();
+                            app.defer_ai_panel_snapshot_flush(cx);
+                        });
+                    }))
+                    .items(items),
+            )
             .into_any_element()
     }
 
@@ -366,17 +459,13 @@ impl AiPanel {
         snapshot: &AiPanelSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = snapshot.chrome.palette;
-        let kinds = [
-            (AiAgentKind::Nyaterm, true),
-            (AiAgentKind::Codex, snapshot.codex_enabled),
-            (AiAgentKind::ClaudeCode, snapshot.claude_code_enabled),
-        ];
-        let items = kinds
+        let items = snapshot
+            .agent_choices
+            .clone()
             .into_iter()
-            .map(|(kind, enabled)| {
-                let selected = snapshot.agent_kind == kind;
-                let name = agent_kind_display_name(&kind);
+            .map(|(kind, name, enabled)| {
+                let selected =
+                    nyaterm_core::ai::external_agents::same_agent(&snapshot.agent_kind, &kind);
                 let label = if enabled {
                     name.to_string()
                 } else {
@@ -388,6 +477,7 @@ impl AiPanel {
                     .on_click(cx.listener(move |panel, _, window, cx| {
                         let kind = kind.clone();
                         panel.with_app(cx, move |app, cx| {
+                            app.ai.close_transient_menus();
                             app.set_ai_run_mode(AiMode::Agent, kind, cx);
                             app.focus_text_input_if_present("ai.chat.prompt", window, cx);
                         });
@@ -398,39 +488,21 @@ impl AiPanel {
             .debug_selector(|| "ai-agent-kind-control".to_string())
             .h(px(CONTROL_HEIGHT))
             .min_w_0()
-            .max_w(px(if self.layout.is_compact() { 140. } else { 120. }))
+            .w(px(120.))
             .flex_none()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.input_surface()))
             .child(
                 NyaDropdownMenu::new("ai-agent-kind-selector")
+                    .select_trigger()
+                    .label(snapshot.agent_label.clone())
                     .anchor(NyaMenuAnchor::BottomLeft)
+                    .on_trigger(cx.listener(|panel, _, _, cx| {
+                        panel.with_app(cx, |app, cx| {
+                            app.ai.close_transient_menus();
+                            app.defer_ai_panel_snapshot_flush(cx);
+                        });
+                    }))
                     .min_width(px(180.))
-                    .tooltip(t!("ai.agentKind"))
-                    .content(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_size(px(11.))
-                                    .text_ellipsis()
-                                    .child(agent_kind_display_name(&snapshot.agent_kind)),
-                            )
-                            .child(
-                                svg()
-                                    .size(px(12.))
-                                    .flex_none()
-                                    .path("icons/chevron-down.svg"),
-                            ),
-                    )
+                    .tooltip(format!("{} · {}", t!("ai.agentKind"), snapshot.agent_label))
                     .items(items),
             )
             .into_any_element()
@@ -448,7 +520,7 @@ impl AiPanel {
             AgentCommandExecutionMode::Smart => "icons/ai/exec-smart.svg",
             AgentCommandExecutionMode::ConfirmEach => "icons/ai/exec-confirm.svg",
         };
-        let label = if self.layout.is_compact() {
+        let label = if self.layout.is_compact() && *mode != AgentCommandExecutionMode::Auto {
             String::new()
         } else {
             execution_mode_label(mode)
@@ -466,9 +538,11 @@ impl AiPanel {
                 t!("ai.agentCommandExecutionMode"),
                 execution_mode_label(mode)
             ))
-            .on_click(cx.listener(|panel, _, _, cx| {
+            .on_click(cx.listener(|panel, _, window, cx| {
                 panel.with_app(cx, |app, cx| {
-                    app.ai.toggle_execution_menu();
+                    if !app.ai.toggle_execution_menu() {
+                        app.focus_text_input_if_present("ai.chat.prompt", window, cx);
+                    }
                     app.defer_ai_panel_snapshot_flush(cx);
                 });
             }));

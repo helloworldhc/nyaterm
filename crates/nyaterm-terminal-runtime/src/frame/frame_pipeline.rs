@@ -19,15 +19,28 @@ use nyaterm_core::ActionLinksMatcherSettings;
 use nyaterm_core::keyword_highlight_presets::ResolvedKeywordHighlightRule;
 use nyaterm_recording::pipeline::{ExecutionRecordingEvent, RecordingWriteHandle};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// Identifies a display policy, independently of content revisions and VT modes.
+/// Non-default values are unique across pipelines so transferred replies cannot
+/// accidentally match a destination window's unrelated policy change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalLayoutGeneration(u64);
+
+#[derive(Debug, Default)]
+pub(super) struct LogicalLineSnapshotPolicy {
+    enabled: bool,
+    generation: TerminalLayoutGeneration,
+}
+
 #[derive(Debug)]
 pub struct TerminalFramePipeline {
     pub(super) keyword_rules: Arc<Mutex<Arc<Vec<ResolvedKeywordHighlightRule>>>>,
-    pub(super) logical_line_snapshots: Arc<AtomicBool>,
+    pub(super) logical_line_snapshots: Arc<Mutex<LogicalLineSnapshotPolicy>>,
+    pub(super) ignore_alternate_screen: Arc<AtomicBool>,
     pub(super) recording_writer: RecordingWriteHandle,
     pub(super) command_tx: TerminalFrameCommandSender,
     pub(super) event_queue: TerminalFrameEventQueue,
@@ -66,6 +79,22 @@ pub(super) fn terminal_frame_output_commands(
 }
 
 impl TerminalFramePipeline {
+    pub fn submit_mosh_frame(
+        &self,
+        session_id: String,
+        frame: nyaterm_transport::mosh::MoshFrame,
+        scrollback_limit: usize,
+    ) {
+        self.arm_event_wakes();
+        self.recording_writer
+            .write_raw_output(&session_id, &frame.data);
+        let _ = self.command_tx.send(TerminalFrameCommand::MoshFrame {
+            session_id,
+            frame,
+            scrollback_limit,
+        });
+    }
+
     /// Update every session and the default for future or transferred sessions.
     /// The command is ordered with output so queries cannot cross a theme change.
     pub fn set_color_palette(&self, palette: nyaterm_terminal::colors::TerminalColorPalette) {
@@ -117,7 +146,8 @@ impl TerminalFramePipeline {
             .expect("failed to spawn terminal frame processor");
         Self {
             keyword_rules: Arc::new(Mutex::new(Arc::new(Vec::new()))),
-            logical_line_snapshots: Arc::new(AtomicBool::new(false)),
+            logical_line_snapshots: Arc::new(Mutex::new(LogicalLineSnapshotPolicy::default())),
+            ignore_alternate_screen: Arc::new(AtomicBool::new(false)),
             recording_writer,
             command_tx,
             event_queue,
@@ -127,12 +157,49 @@ impl TerminalFramePipeline {
         }
     }
 
-    pub fn set_logical_line_snapshots(&self, enabled: bool) {
-        if self.logical_line_snapshots.swap(enabled, Ordering::Relaxed) != enabled {
+    pub fn layout_generation(&self) -> TerminalLayoutGeneration {
+        self.logical_line_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Serialize policy changes and their commands across cloned handles.
+    pub fn set_logical_line_snapshots(&self, enabled: bool) -> TerminalLayoutGeneration {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let mut policy = self
+            .logical_line_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if policy.enabled != enabled {
             self.arm_event_wakes();
+            let generation =
+                TerminalLayoutGeneration(NEXT_GENERATION.fetch_add(1, Ordering::Relaxed));
+            if self
+                .command_tx
+                .send(TerminalFrameCommand::SetLogicalLineSnapshots {
+                    enabled,
+                    generation,
+                })
+            {
+                policy.enabled = enabled;
+                policy.generation = generation;
+            }
+        }
+        policy.generation
+    }
+
+    /// Draw full-screen programs on the primary screen so their output reaches
+    /// scrollback. Idempotent; enqueue before starting ingress and when the host setting changes.
+    pub fn set_ignore_alternate_screen(&self, enabled: bool) {
+        if self
+            .ignore_alternate_screen
+            .swap(enabled, Ordering::Relaxed)
+            != enabled
+        {
             let _ = self
                 .command_tx
-                .send(TerminalFrameCommand::SetLogicalLineSnapshots { enabled });
+                .send(TerminalFrameCommand::SetIgnoreAlternateScreen { enabled });
         }
     }
 
@@ -240,11 +307,20 @@ impl TerminalFramePipeline {
     pub fn note_command_input(
         &self,
         session_id: String,
-        fallback: Option<nyaterm_terminal::TerminalLineId>,
+        fallback: Option<nyaterm_terminal::command_navigation::CommandSubmissionEvidence>,
     ) {
         let _ = self.command_tx.send(TerminalFrameCommand::CommandInput {
             session_id,
             fallback,
+            input_activity: true,
+        });
+    }
+
+    pub fn reset_command_navigation(&self, session_id: String) {
+        let _ = self.command_tx.send(TerminalFrameCommand::CommandInput {
+            session_id,
+            fallback: None,
+            input_activity: false,
         });
     }
 
@@ -329,6 +405,17 @@ impl TerminalFramePipeline {
                 .command_tx
                 .send(TerminalFrameCommand::SyntheticOutput { session_id, text });
         }
+    }
+
+    pub fn submit_local_progress(
+        &self,
+        session_id: String,
+        command: nyaterm_terminal::local_progress::LocalProgressCommand,
+    ) {
+        let _ = self.command_tx.send(TerminalFrameCommand::LocalProgress {
+            session_id,
+            command: Box::new(command),
+        });
     }
 
     pub fn submit_decoded_output(&self, session_id: String, text: String) {
@@ -636,6 +723,7 @@ impl Clone for TerminalFramePipeline {
         Self {
             keyword_rules: self.keyword_rules.clone(),
             logical_line_snapshots: self.logical_line_snapshots.clone(),
+            ignore_alternate_screen: self.ignore_alternate_screen.clone(),
             recording_writer: self.recording_writer.clone(),
             command_tx: self.command_tx.clone(),
             event_queue: self.event_queue.clone(),

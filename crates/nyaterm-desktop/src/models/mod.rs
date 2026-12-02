@@ -2,15 +2,16 @@
 //! Domain models live in `nyaterm-core`.
 
 mod chrome;
-mod connections;
+pub(crate) mod connections;
 pub(crate) mod event_wake;
+pub(crate) mod file_encoding;
 mod layout_state;
 mod navigation;
 mod network;
 mod prompts;
 pub(crate) mod recording;
 mod remote;
-mod security;
+pub(crate) mod security;
 pub(crate) mod session;
 mod session_event_bridge;
 pub(crate) mod terminal;
@@ -27,8 +28,7 @@ pub(crate) use navigation::*;
 pub(crate) use network::*;
 pub(crate) use prompts::*;
 pub(crate) use recording::{
-    RecordingEventReceiver, RecordingHistorySearchEvent, RecordingHistorySearchKey,
-    RecordingWriteEvent, RecordingWriteHandle, RecordingWritePipeline,
+    RecordingEventReceiver, RecordingWriteEvent, RecordingWriteHandle, RecordingWritePipeline,
 };
 pub(crate) use remote::*;
 pub(crate) use security::*;

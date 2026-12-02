@@ -34,7 +34,6 @@ impl NyaTermApp {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        self.mark_user_activity();
         self.transfer.set_browser_search(text);
         let visible = self.visible_transfer_browser_entries().len();
         let status = transfer_browser_search_status(
@@ -176,6 +175,7 @@ mod tests {
 
     fn sized_entry(name: &str, file_type: SftpFileType, size: u64) -> SftpFileEntry {
         SftpFileEntry {
+            mtp_object: None,
             name: name.to_string(),
             path: format!("/tmp/{name}"),
             file_type,

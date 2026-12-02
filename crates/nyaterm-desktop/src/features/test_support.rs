@@ -63,6 +63,20 @@ pub(crate) fn android_session_config_for_test(
     directory: &str,
 ) -> crate::models::session::AndroidSessionConfig {
     crate::models::session::AndroidSessionConfig {
+        access: crate::models::session::AndroidSessionAccess::Adb(
+            crate::models::session::AdbSessionAccess {
+                binding: nyaterm_android::adb::client::DeviceBinding {
+                    server: "127.0.0.1:1".parse().unwrap(),
+                    serial: "synthetic".into(),
+                    transport_id: Some(7),
+                    generation: 1,
+                },
+                client: nyaterm_android::adb::client::AdbClient::new(
+                    "unused".into(),
+                    "127.0.0.1:1".parse().unwrap(),
+                ),
+            },
+        ),
         name: "Android fixture".into(),
         device_key: "android-device".into(),
         device: nyaterm_core::models::android::AdbDeviceSelector::Usb {
@@ -70,16 +84,7 @@ pub(crate) fn android_session_config_for_test(
         },
         directory: directory.into(),
         screen: Default::default(),
-        binding: nyaterm_android::adb::client::DeviceBinding {
-            server: "127.0.0.1:1".parse().unwrap(),
-            serial: "synthetic".into(),
-            transport_id: Some(7),
-            generation: 1,
-        },
-        client: nyaterm_android::adb::client::AdbClient {
-            executable: "unused".into(),
-            server: "127.0.0.1:1".parse().unwrap(),
-        },
+
         cols: 80,
         rows: 24,
     }
@@ -104,7 +109,7 @@ pub(crate) fn app_with_visible_android_session(
             config.device_key.clone(),
             crate::features::android::DeviceLease {
                 files: std::sync::Arc::new(nyaterm_files::adb::AdbFileService::new(
-                    config.binding.clone(),
+                    config.adb().expect("ADB session").binding.clone(),
                 )),
                 config: config.clone(),
                 observed: true,
@@ -167,6 +172,13 @@ fn app_with_visible_session(
     };
     let app = cx.new(|cx| NyaTermApp::new(runtime, stores, cx));
     cx.update_entity(&app, |app, _| {
+        // Session lifecycle fixtures model an already acquired component. The
+        // nonexistent helper prevents network/process work if a job escapes its gate.
+        app.plugins.native_launch_fixture = Some(nyaterm_core::plugins::native::NativeLaunch {
+            executable: root.join("fixture-helper-does-not-exist"),
+            root: root.to_path_buf(),
+            lease: std::sync::Arc::new(()),
+        });
         let mut summary = app.settings.summary().clone();
         summary.cursor_blink = true;
         app.settings.replace_summary(summary);
@@ -202,6 +214,7 @@ pub(crate) fn editor_document(
     display: nyaterm_core::InternalEditorDisplay,
 ) -> crate::models::TransferEditorState {
     crate::models::TransferEditorState {
+        encoding: Default::default(),
         display,
         id: crate::models::TransferEditorState::tab_id(Some(session), path),
         session_id: Some(session.to_string()),
@@ -211,7 +224,13 @@ pub(crate) fn editor_document(
         content: "original".into(),
         search_query: String::new(),
         active_match: 0,
-        revision: None,
+        revision: Some(nyaterm_files::remote_file::RemoteTextRevision::from_bytes(
+            b"original",
+            nyaterm_files::remote_file::RemoteTextMetadata {
+                size: 8,
+                modified_at: Some(1),
+            },
+        )),
         generation: nyaterm_files::remote_file::RemoteTextGeneration::next(),
         loading: false,
         saving: false,

@@ -7,6 +7,10 @@ pub(in crate::features) use nyaterm_terminal_gpui::geometry::{
     TerminalVisualScrollGeometry, terminal_effective_visual_scroll_offset_px,
     terminal_snapshot_anchor_row_for_display_offset, terminal_snapshot_covers_display_offset,
 };
+use nyaterm_terminal_gpui::gutter::{
+    TerminalTimestampFormatter, terminal_gutter_labels, terminal_gutter_row_count,
+    terminal_timestamp_format_width_chars,
+};
 use nyaterm_terminal_gpui::keywords::{
     precompute_terminal_keyword_highlights_for_ranges_with_stats_and_cancel,
     terminal_keyword_highlight_expanded_ranges,
@@ -14,10 +18,6 @@ use nyaterm_terminal_gpui::keywords::{
 use nyaterm_terminal_gpui::stripes::{TerminalStripeMode, terminal_row_stripe_color};
 
 use crate::features::NyaTermApp;
-use crate::features::formatting::{
-    TerminalTimestampFormatter, terminal_gutter_labels, terminal_gutter_row_count,
-    terminal_timestamp_format_width_chars,
-};
 use crate::features::terminal::terminal_runtime::{
     TerminalScrollVisualState, TerminalScrollWheelStateResult, terminal_display_offset_from_state,
     terminal_local_scroll_delta_lines_from_state, terminal_scroll_needs_text_first_repaint,
@@ -35,7 +35,7 @@ use crate::features::terminal::terminal_surface::{
     terminal_scrollbar_track_bounds_tracker, terminal_scrollbar_track_color, track_height,
 };
 use crate::models::{
-    TerminalPerformanceOverlay, TerminalProtocolState, TerminalSelection,
+    TerminalBufferCellPos, TerminalPerformanceOverlay, TerminalProtocolState, TerminalSelection,
     terminal_geometry_diagnostics_enabled,
 };
 use crate::terminal::{
@@ -64,10 +64,9 @@ fn terminal_surface_text_first_repaint_ready(
 }
 
 mod command_blocks;
-mod wheel_zoom;
 mod wrapping;
 
-use self::wheel_zoom::TerminalWheelZoom;
+use nyaterm_terminal_gpui::wheel_zoom::TerminalWheelZoom;
 
 /// Process-wide surface paint counter (Phase 0 isolation diagnostics).
 pub(in crate::features) static TERMINAL_SURFACE_PAINT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -221,12 +220,28 @@ fn terminal_keyword_rule_sets_equal(
     left: &Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>,
     right: &Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>,
 ) -> bool {
-    Arc::ptr_eq(left, right) || left.as_ref() == right.as_ref()
+    Arc::ptr_eq(left, right)
+        || nyaterm_terminal_gpui::keywords::terminal_keyword_rules_equal_for_paint(left, right)
 }
 
 fn empty_terminal_keyword_rules() -> Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>> {
     static RULES: OnceLock<Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>> = OnceLock::new();
     Arc::clone(RULES.get_or_init(|| Arc::new(Vec::new())))
+}
+
+fn terminal_keyword_rules_with_session(
+    global: &Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>,
+    session_rules: &[nyaterm_core::models::KeywordHighlightRule],
+    is_dark: bool,
+) -> Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>> {
+    if session_rules.is_empty() {
+        return Arc::clone(global);
+    }
+    Arc::new(nyaterm_core::overlay_resolved_keyword_highlight_rules(
+        global,
+        session_rules,
+        is_dark,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +293,7 @@ pub(in crate::features) struct TerminalSurfacePaintChrome {
     pub minimum_contrast_ratio: f32,
     pub cell_width: f32,
     pub cell_height: f32,
+    pub show_command_blocks: bool,
     pub show_line_numbers: bool,
     pub max_line_number_digits: usize,
     pub show_timestamps: bool,
@@ -376,7 +392,15 @@ pub(in crate::features) struct TerminalSurface {
     retained_row_origin: usize,
     retained_rows: BTreeMap<usize, TerminalRetainedRow>,
     retained_row_estimated_bytes: usize,
+    global_keyword_rules: Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>,
+    resolved_keyword_theme: Option<bool>,
     keyword_rules: Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>,
+    /// Immutable projection of the rules owned by the session view.
+    session_keyword_rules: Arc<Vec<nyaterm_core::models::KeywordHighlightRule>>,
+    keyword_highlights_enabled: bool,
+    keyword_config_key: Option<u64>,
+    #[cfg(test)]
+    keyword_config_key_computations: usize,
     /// Cached `ui_highlight_line_roles`; the highlight path runs inside
     /// `app.update`, where reading the app entity would borrow it twice.
     line_roles: bool,
@@ -393,6 +417,7 @@ pub(in crate::features) struct TerminalSurface {
     decorations: Arc<[TerminalLineDecorations]>,
     selection_visual: Option<TerminalSelection>,
     selection_visual_history: nyaterm_terminal::TerminalHistoryState,
+    local_mode_cursor: Option<TerminalBufferCellPos>,
     palette: ThemePalette,
     font_family: String,
     font_fallbacks: Option<FontFallbacks>,
@@ -409,6 +434,7 @@ pub(in crate::features) struct TerminalSurface {
     cursor_blink_basis: Option<TerminalCursorBlinkBasis>,
     cursor_style: String,
     layout_cache: Arc<Mutex<NyaTerminalLayoutCache>>,
+    show_command_blocks: bool,
     show_line_numbers: bool,
     max_line_number_digits: usize,
     show_timestamps: bool,
@@ -428,6 +454,7 @@ pub(in crate::features) struct TerminalSurface {
     wheel_zoom: TerminalWheelZoom,
     display_offset: usize,
     scroll_snapshot_pending: bool,
+    wrap_layout_pending: bool,
     scrollback_len: usize,
     viewport_rows: usize,
     has_new_while_scrolled: bool,
@@ -468,7 +495,14 @@ impl TerminalSurface {
             retained_row_origin: 0,
             retained_rows: BTreeMap::new(),
             retained_row_estimated_bytes: 0,
-            keyword_rules: Arc::new(Vec::new()),
+            global_keyword_rules: empty_terminal_keyword_rules(),
+            resolved_keyword_theme: None,
+            keyword_rules: empty_terminal_keyword_rules(),
+            session_keyword_rules: Arc::new(Vec::new()),
+            keyword_highlights_enabled: true,
+            keyword_config_key: None,
+            #[cfg(test)]
+            keyword_config_key_computations: 0,
             line_roles: true,
             keyword_highlights: None,
             keyword_highlight_generation: 0,
@@ -483,6 +517,7 @@ impl TerminalSurface {
             decorations: Arc::from(Vec::<TerminalLineDecorations>::new()),
             selection_visual: None,
             selection_visual_history: Default::default(),
+            local_mode_cursor: None,
             palette: crate::theme::theme_palette("github-dark"),
             font_family: "monospace".to_string(),
             font_fallbacks: None,
@@ -497,6 +532,7 @@ impl TerminalSurface {
             cursor_blink_basis: None,
             cursor_style: "block".to_string(),
             layout_cache: Arc::new(Mutex::new(NyaTerminalLayoutCache::default())),
+            show_command_blocks: true,
             show_line_numbers: false,
             max_line_number_digits: 1,
             show_timestamps: false,
@@ -516,6 +552,7 @@ impl TerminalSurface {
             wheel_zoom: TerminalWheelZoom::default(),
             display_offset: 0,
             scroll_snapshot_pending: false,
+            wrap_layout_pending: false,
             scrollback_len: 0,
             viewport_rows: 1,
             has_new_while_scrolled: false,
@@ -625,6 +662,9 @@ impl TerminalSurface {
         viewport_rows: usize,
         scrollback_len: usize,
     ) -> Option<Arc<TerminalSnapshot>> {
+        if self.wrap_layout_pending {
+            return None;
+        }
         self.snapshot
             .as_ref()
             .filter(|snapshot| {
@@ -667,6 +707,9 @@ impl TerminalSurface {
         viewport_rows: usize,
         scrollback_len: usize,
     ) -> Option<Arc<TerminalSnapshot>> {
+        if self.wrap_layout_pending {
+            return None;
+        }
         self.snapshot
             .as_ref()
             .filter(|snapshot| {
@@ -829,10 +872,11 @@ impl TerminalSurface {
         let desired_show_cursor = show_cursor
             && !terminal_visual_scroll_active_for_state(scroll_offset, scroll_residual_lines);
         self.advance_history(history);
-        let retained_rows_should_reset = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|old| old.display_rows != snapshot.display_rows)
+        let retained_rows_should_reset = self.wrap_layout_pending
+            || self.snapshot.as_ref().is_some_and(|old| {
+                old.display_rows != snapshot.display_rows
+                    || old.logical_lines.is_some() != snapshot.logical_lines.is_some()
+            })
             || self.retained_rows_should_reset(
                 snapshot.as_ref(),
                 history,
@@ -862,6 +906,7 @@ impl TerminalSurface {
         {
             return false;
         }
+        self.wrap_layout_pending = false;
         if retained_rows_should_reset {
             self.clear_retained_scroll_state();
         }
@@ -1759,6 +1804,7 @@ impl TerminalSurface {
             minimum_contrast_ratio,
             cell_width,
             cell_height,
+            show_command_blocks,
             show_line_numbers,
             max_line_number_digits,
             show_timestamps,
@@ -1779,6 +1825,7 @@ impl TerminalSurface {
             && self.minimum_contrast_ratio == minimum_contrast_ratio
             && (self.cell_width - cell_width).abs() < f32::EPSILON * 8.0
             && (self.cell_height - cell_height).abs() < f32::EPSILON * 8.0
+            && self.show_command_blocks == show_command_blocks
             && self.show_line_numbers == show_line_numbers
             && self.max_line_number_digits == max_line_number_digits
             && self.wrap_mode == wrap_mode
@@ -1802,6 +1849,7 @@ impl TerminalSurface {
         self.minimum_contrast_ratio = minimum_contrast_ratio;
         self.cell_width = cell_width;
         self.cell_height = cell_height;
+        self.show_command_blocks = show_command_blocks;
         self.show_line_numbers = show_line_numbers;
         self.max_line_number_digits = max_line_number_digits;
         if self.wrap_mode != wrap_mode {
@@ -1936,6 +1984,7 @@ impl TerminalSurface {
         if allow_empty_stale && decorations.is_empty() && !self.decorations.is_empty() {
             let show_cursor = show_cursor && !self.visual_scroll_active();
             let cursor_style = cursor_style.into();
+            let keyword_rules = self.keyword_rules_with_session(&keyword_rules);
             let rules_changed =
                 !terminal_keyword_rule_sets_equal(&self.keyword_rules, &keyword_rules);
             let changed = rules_changed
@@ -1961,6 +2010,7 @@ impl TerminalSurface {
     ) -> bool {
         let show_cursor = show_cursor && !self.visual_scroll_active();
         let cursor_style = cursor_style.into();
+        let keyword_rules = self.keyword_rules_with_session(&keyword_rules);
         let rules_changed = !terminal_keyword_rule_sets_equal(&self.keyword_rules, &keyword_rules);
         let decorations_changed = !Arc::ptr_eq(&self.decorations, &decorations)
             && self.decorations.as_ref() != decorations.as_ref();
@@ -2029,7 +2079,7 @@ impl TerminalSurface {
 
         let rules = self.keyword_rules.clone();
         let config = self.keyword_highlight_config();
-        let rules_key = terminal_keyword_highlight_config_key(rules.as_slice(), config);
+        let rules_key = self.cached_keyword_config_key();
         let visible_ready = self.keyword_highlights.as_ref().is_some_and(|highlights| {
             highlights.rules_key() == rules_key
                 && highlights.matches_snapshot_ranges(
@@ -2250,7 +2300,95 @@ impl TerminalSurface {
         }
     }
 
+    /// True when the terminal background is dark; matches
+    /// `ShellState::terminal_theme_is_dark` so session rules pick the same
+    /// light/dark colour as the globally resolved rules.
+    fn keyword_highlight_theme_is_dark(&self) -> bool {
+        let bg = self.palette.terminal_bg;
+        let r = ((bg >> 16) & 0xff) as f32;
+        let g = ((bg >> 8) & 0xff) as f32;
+        let b = (bg & 0xff) as f32;
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        lum < 0.5
+    }
+
+    /// Overlay this surface's session rules on the globally resolved rules.
+    fn keyword_rules_with_session(
+        &mut self,
+        global: &Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>>,
+    ) -> Arc<Vec<nyaterm_core::ResolvedKeywordHighlightRule>> {
+        if !self.keyword_highlights_enabled {
+            self.global_keyword_rules = Arc::clone(global);
+            return empty_terminal_keyword_rules();
+        }
+        let is_dark = self.keyword_highlight_theme_is_dark();
+        if self.resolved_keyword_theme == Some(is_dark)
+            && terminal_keyword_rule_sets_equal(&self.global_keyword_rules, global)
+        {
+            self.global_keyword_rules = Arc::clone(global);
+            return Arc::clone(&self.keyword_rules);
+        }
+        self.global_keyword_rules = Arc::clone(global);
+        self.resolved_keyword_theme = Some(is_dark);
+        terminal_keyword_rules_with_session(global, &self.session_keyword_rules, is_dark)
+    }
+
+    /// Receive an immutable session projection; the view remains its only owner.
+    pub(in crate::features) fn set_keyword_highlight_source(
+        &mut self,
+        enabled: bool,
+        rules: Arc<Vec<nyaterm_core::models::KeywordHighlightRule>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.keyword_highlights_enabled == enabled
+            && Arc::ptr_eq(&self.session_keyword_rules, &rules)
+        {
+            return false;
+        }
+        self.session_keyword_rules = rules;
+        self.keyword_highlights_enabled = enabled;
+        self.resolved_keyword_theme = None;
+        let global = Arc::clone(&self.global_keyword_rules);
+        let merged = self.keyword_rules_with_session(&global);
+        let changed = !terminal_keyword_rule_sets_equal(&self.keyword_rules, &merged);
+        self.keyword_rules = merged;
+        if !changed {
+            return false;
+        }
+        self.invalidate_keyword_highlight_config();
+        self.schedule_keyword_highlights(true, self.keyword_highlight_output_pressure, cx);
+        cx.notify();
+        true
+    }
+
+    fn cached_keyword_config_key(&mut self) -> u64 {
+        if let Some(key) = self.keyword_config_key {
+            return key;
+        }
+        #[cfg(test)]
+        {
+            self.keyword_config_key_computations += 1;
+        }
+        let key = terminal_keyword_highlight_config_key(
+            &self.keyword_rules,
+            self.keyword_highlight_config(),
+        );
+        self.keyword_config_key = Some(key);
+        key
+    }
+
+    #[cfg(test)]
+    fn set_session_keyword_rules(
+        &mut self,
+        rules: Vec<nyaterm_core::models::KeywordHighlightRule>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_keyword_highlight_source(true, Arc::new(rules), cx);
+        self.schedule_keyword_highlights(true, self.keyword_highlight_output_pressure, cx);
+    }
+
     fn invalidate_keyword_highlight_config(&mut self) {
+        self.keyword_config_key = None;
         self.keyword_highlight_generation = self.keyword_highlight_generation.saturating_add(1);
         self.keyword_highlight_cancel_epoch
             .fetch_add(1, Ordering::AcqRel);
@@ -2286,6 +2424,18 @@ impl TerminalSurface {
         }
         self.selection_visual = selection;
         self.selection_visual_history = self.history;
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub(in crate::features) fn set_local_mode_cursor(
+        &mut self,
+        cursor: Option<TerminalBufferCellPos>,
+    ) -> bool {
+        if self.local_mode_cursor == cursor {
+            return false;
+        }
+        self.local_mode_cursor = cursor;
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -2387,6 +2537,9 @@ impl TerminalSurface {
         &mut self,
         state: TerminalScrollVisualState,
     ) -> bool {
+        if self.wrap_layout_pending {
+            return false;
+        }
         self.advance_history(state.history);
         if state.history.preserves_coordinates_from(self.history)
             && self.has_snapshot_covering_display_offset(
@@ -2455,6 +2608,13 @@ impl TerminalSurface {
             self.wheel_zoom = TerminalWheelZoom::default();
             return;
         }
+        // Settings drafts can change wheel routing before a new frame refreshes
+        // this cache. Read the same effective protocol as the deferred app path,
+        // including when alternate scrolling is re-enabled without terminal output.
+        self.set_protocol_state(
+            app.read(cx)
+                .terminal_protocol_state_for_session(&session_id),
+        );
         if let Some(delta) = self.wheel_zoom.handle_event(
             event,
             app.read(cx)
@@ -2609,8 +2769,12 @@ impl TerminalSurface {
     }
 
     fn can_handle_scroll_wheel_locally(&self) -> bool {
-        !self.protocol_state.mouse_reporting
-            && self.protocol_state.alternate_scroll_payload(1).is_none()
+        if self.wrap_layout_pending {
+            return false;
+        }
+        self.local_mode_cursor.is_some()
+            || (!self.protocol_state.mouse_reporting
+                && self.protocol_state.alternate_scroll_payload(1).is_none())
     }
 
     fn apply_local_scroll_wheel_visual_state(
@@ -3254,7 +3418,8 @@ impl Render for TerminalSurface {
                 "terminal surface geometry"
             );
         }
-        let gutter_enabled = true;
+        let gutter_enabled =
+            self.show_command_blocks || self.show_line_numbers || self.show_timestamps;
         let previous_grid_bounds = self
             .painted_hit_test_geometry
             .and_then(|geometry| geometry.grid_bounds);
@@ -3338,29 +3503,49 @@ impl Render for TerminalSurface {
             .with_unwrapped_layout(self.painted_unwrapped.clone())
             .with_visual_y_offset(visual_y_offset)
             .with_zebra_stripes(zebra_stripes_visible, target_line)
-            .with_zebra_stripes_by_row(self.zebra_stripes_by_row);
+            .with_zebra_stripes_by_row(self.zebra_stripes_by_row)
+            .with_local_mode_cursor(self.local_mode_cursor);
         if let Some(highlights) = self.keyword_highlights.clone() {
             grid = grid.with_keyword_highlights(highlights);
         }
 
         let mut gutter_width = 0.0;
         let gutter = if gutter_enabled {
+            let snapshot_line_number_digits = terminal_line_number_digits(snapshot.as_ref());
+            let line_number_digits = self.max_line_number_digits.max(snapshot_line_number_digits);
             let gutter_metrics = terminal_gutter_metrics(
                 cell_w,
                 self.show_timestamps,
                 terminal_timestamp_format_width_chars(&self.timestamp_format),
                 self.show_line_numbers,
-                self.max_line_number_digits
-                    .max(terminal_line_number_digits(snapshot.as_ref())),
+                line_number_digits,
+                self.show_command_blocks,
             );
             let timestamp_formatter = TerminalTimestampFormatter::new(&self.timestamp_format);
-            let line_number_digits = self
-                .max_line_number_digits
-                .max(terminal_line_number_digits(snapshot.as_ref()));
             let ts_w = gutter_metrics.timestamp_width;
             let ln_w = gutter_metrics.line_number_width;
             let gutter_viewport_width = gutter_metrics.total_width();
             gutter_width = gutter_viewport_width;
+            if terminal_geometry_diagnostics_enabled() {
+                tracing::info!(
+                    diagnostic = "terminal_gutter_geometry",
+                    session_id = %self.session_id,
+                    total_rows = snapshot.total_rows,
+                    snapshot_rows = snapshot.row_count(),
+                    viewport_rows = snapshot.viewport_rows,
+                    display_offset = snapshot.display_offset,
+                    scrollback_len = snapshot.scrollback_len,
+                    snapshot_line_number_digits,
+                    retained_line_number_digits = self.max_line_number_digits,
+                    line_number_digits,
+                    line_number_width = ln_w,
+                    timestamp_width = ts_w,
+                    gutter_width,
+                    cell_width = cell_w,
+                    cols = snapshot.cols,
+                    "terminal gutter geometry"
+                );
+            }
             let abs_start = snapshot
                 .total_rows
                 .saturating_sub(snapshot.display_offset)
@@ -3444,7 +3629,7 @@ impl Render for TerminalSurface {
                         .line_height(px(cell_h))
                         .gap(px(gutter_metrics.gap_width))
                         .flex_none()
-                        .pr(px(19.))
+                        .pr(px(gutter_metrics.trailing_padding_width))
                         .text_color(rgb(palette.text_dimmed))
                         .when_some(zebra_color, |this, color| this.bg(color))
                         .font(surface_font.clone())
@@ -3466,7 +3651,9 @@ impl Render for TerminalSurface {
                     .flex_none()
                     .overflow_hidden()
                     .child(gutter_rows)
-                    .child(self.command_rail(&snapshot, visual_y_offset, cell_h, cx)),
+                    .when(self.show_command_blocks, |this| {
+                        this.child(self.command_rail(&snapshot, visual_y_offset, cell_h, cx))
+                    }),
             )
         } else {
             None
@@ -3525,9 +3712,10 @@ impl Render for TerminalSurface {
             .text_color(rgb(palette.terminal_fg))
             .font(surface_font)
             .text_size(px(self.font_size))
-            .when(!self.protocol_state.mouse_reporting, |this| {
-                this.cursor_text()
-            })
+            .when(
+                self.local_mode_cursor.is_some() || !self.protocol_state.mouse_reporting,
+                |this| this.cursor_text(),
+            )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 this.handle_scroll_wheel(event, cx);
             }))

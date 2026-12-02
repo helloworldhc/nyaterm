@@ -63,6 +63,127 @@ fn frame_color_query_replies(pipeline: &TerminalFramePipeline, session_id: &str)
 }
 
 #[test]
+fn graphics_synchronized_frame_keeps_worker_snapshots_unchanged_until_end() {
+    let pipeline = TerminalFramePipeline::default();
+    let snapshot_after = |bytes: &[u8]| {
+        pipeline.submit_output("sync", bytes.to_vec(), "UTF-8", 1000);
+        pipeline.finish_pending_output().unwrap();
+        pipeline
+            .take_events_for_transfer(&["sync".into()])
+            .into_iter()
+            .filter_map(|event| match event {
+                TerminalFrameEvent::Output(frame) => frame.snapshot,
+                _ => None,
+            })
+            .next_back()
+            .unwrap()
+    };
+    let old = snapshot_after(b"old");
+    let pending =
+        snapshot_after(b"\x1b[?2026h\rnew\x1b_Ga=T,f=24,s=1,v=1,c=2,r=2,C=1,q=2;/wAA\x1b\\");
+    assert_eq!(pending, old);
+    assert_eq!(snapshot_after(b" later"), old);
+    let committed = snapshot_after(b"\x1b[?2026l");
+    assert_eq!(committed.rows()[0].text, "new later");
+    assert_eq!(committed.images.len(), 1);
+    assert_eq!((committed.images[0].row, committed.images[0].col), (0, 3));
+}
+
+#[test]
+fn fallback_submission_publishes_background_without_navigation_and_preserves_output_order() {
+    use nyaterm_core::terminal::input_tracker::TerminalInputState;
+    use nyaterm_terminal::command_navigation::command_submission_evidence;
+
+    let pipeline = TerminalFramePipeline::default();
+    pipeline.submit_output("s1", b"$ echo hi".to_vec(), "UTF-8", 1000);
+    pipeline.finish_pending_output().unwrap();
+    let before = pipeline
+        .take_events_for_transfer(&["s1".into()])
+        .into_iter()
+        .filter_map(|event| match event {
+            TerminalFrameEvent::Output(frame) => frame.snapshot,
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    let evidence = command_submission_evidence(&before, &TerminalInputState::new(), b"\r").unwrap();
+    pipeline.note_command_input("s1".into(), Some(evidence));
+    pipeline.finish_pending_output().unwrap();
+    let events = pipeline.take_events_for_transfer(&["s1".into()]);
+    assert!(events.iter().any(|event| matches!(event,
+        TerminalFrameEvent::Snapshot(frame) if frame.snapshot.row(0).unwrap().inferred_input)));
+    pipeline.submit_output("s1", b"\r\nhi\r\n$ ".to_vec(), "UTF-8", 1000);
+    pipeline.finish_pending_output().unwrap();
+    let events = pipeline.take_events_for_transfer(&["s1".into()]);
+    assert!(events.iter().any(|event| matches!(event,
+        TerminalFrameEvent::Output(frame) if frame.snapshot.as_ref().is_some_and(|snapshot|
+            snapshot.command_blocks[0].complete && snapshot.command_blocks[0].output == (1..2)))));
+}
+
+#[test]
+fn inference_moves_with_the_session_but_reconnect_drops_pending_evidence() {
+    use nyaterm_core::terminal::input_tracker::TerminalInputState;
+    use nyaterm_terminal::command_navigation::command_submission_evidence;
+
+    for reconnect in [false, true] {
+        let source = TerminalFramePipeline::default();
+        let mut session = TerminalFrameSession::new("UTF-8", 1000);
+        session.screen.advance(b"$ echo hi");
+        let evidence = command_submission_evidence(
+            &session.screen.snapshot(),
+            &TerminalInputState::new(),
+            b"\r",
+        )
+        .unwrap();
+        session.screen.note_command_submission(evidence);
+        source
+            .insert_sessions_from_transfer(vec![("s1".into(), session)])
+            .unwrap();
+        let session = source.take_session_for_transfer("s1").unwrap().unwrap();
+        let destination = TerminalFramePipeline::default();
+        destination
+            .insert_sessions_from_transfer(vec![("s1".into(), session)])
+            .unwrap();
+        let id = if reconnect {
+            assert!(destination.rekey_session("s1", "new", "UTF-8", 1000));
+            "new"
+        } else {
+            "s1"
+        };
+        destination.submit_output(id, b"\r\nhi\r\n$ ".to_vec(), "UTF-8", 1000);
+        let session = destination.take_session_for_transfer(id).unwrap().unwrap();
+        assert_eq!(
+            session.screen.snapshot().command_blocks[0].complete,
+            !reconnect
+        );
+    }
+}
+
+#[test]
+fn navigation_reset_does_not_let_program_output_impersonate_local_editing() {
+    use nyaterm_core::terminal::input_tracker::TerminalInputState;
+    use nyaterm_terminal::command_navigation::command_submission_evidence;
+    let pipeline = TerminalFramePipeline::default();
+    let mut session = TerminalFrameSession::new("UTF-8", 1000);
+    session.screen.advance(b"$ echo hi");
+    let evidence = command_submission_evidence(
+        &session.screen.snapshot(),
+        &TerminalInputState::new(),
+        b"\r",
+    )
+    .unwrap();
+    session.screen.note_command_submission(evidence);
+    session.screen.advance(b"\r\nhi\r\n$ ");
+    pipeline
+        .insert_sessions_from_transfer(vec![("s1".into(), session)])
+        .unwrap();
+    pipeline.reset_command_navigation("s1".into());
+    pipeline.submit_output("s1", b"output rather than input".to_vec(), "UTF-8", 1000);
+    let session = pipeline.take_session_for_transfer("s1").unwrap().unwrap();
+    assert!(!session.screen.snapshot().command_blocks[0].complete);
+}
+
+#[test]
 fn frame_color_palette_reaches_existing_background_new_and_seeded_sessions() {
     let pipeline = TerminalFramePipeline::default();
     pipeline.ensure_session("existing", "UTF-8", 100);
@@ -274,6 +395,7 @@ fn output_frame_with_sizes(
     skipped_output_bytes: usize,
 ) -> TerminalFrameOutputEvent {
     TerminalFrameOutputEvent {
+        layout_generation: Default::default(),
         session_id: "s1".to_string(),
         visible_text: "x".to_string(),
         recording_text_bytes: 1,
@@ -911,11 +1033,8 @@ fn terminal_frame_set_snapshot_priority_compacts_to_latest() {
 #[test]
 fn terminal_frame_visible_text_event_keeps_only_tail_for_ui() {
     let mut session = TerminalFrameSession::new("UTF-8", 1000);
-    let mut recording_pipeline =
+    let recording_pipeline =
         RecordingWritePipeline::spawn(nyaterm_recording::recording::DEFAULT_MEMORY_LIMIT_BYTES);
-    let mut recording_events = recording_pipeline
-        .take_event_receiver()
-        .expect("recording events should be available");
     let input = format!(
         "{}tail",
         "x".repeat(TERMINAL_FRAME_VISIBLE_TEXT_TAIL_CAP + 1024)
@@ -935,31 +1054,24 @@ fn terminal_frame_visible_text_event_keeps_only_tail_for_ui() {
         event.recording_text_bytes,
         TERMINAL_FRAME_VISIBLE_TEXT_TAIL_CAP + 1028
     );
-    recording_pipeline.request_history_search(
-        nyaterm_recording::pipeline::RecordingHistorySearchKey {
-            session_id: "s1".to_string(),
-            query: "tail".to_string(),
-            case_sensitive: false,
-            regex: false,
-            whole_word: false,
-            limit: Some(10),
-            context_before: Some(0),
-            context_after: Some(0),
-            max_lines: None,
-        },
+    let dir = nyaterm_core::test_support::TestTempDir::new("nyaterm-frame-tail");
+    let path = dir.path().join("capture.log");
+    recording_pipeline
+        .writer()
+        .save_transcript(
+            "s1".into(),
+            path.to_string_lossy().into_owned(),
+            false,
+            false,
+            1024 * 1024,
+        )
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim_end()
+            .ends_with("tail")
     );
-    recording_pipeline.writer().flush();
-    let recorded = loop {
-        let event = recording_events
-            .try_recv()
-            .expect("recording search result should be available");
-        if let nyaterm_recording::pipeline::RecordingWriteEvent::HistorySearch(event) = event {
-            break event
-                .result
-                .expect("recording history search should succeed");
-        }
-    };
-    assert_eq!(recorded.total, 1);
 }
 
 #[test]
@@ -1267,6 +1379,7 @@ fn the_drain_tasks_frame_interest_mask_covers_every_reply_kind() {
 
     let screen = TerminalScreen::default();
     queue.push(TerminalFrameEvent::Snapshot(TerminalFrameSnapshotEvent {
+        layout_generation: Default::default(),
         session_id: "s1".to_string(),
         offset: 1,
         snapshot: Arc::new(screen.snapshot()),
@@ -1295,6 +1408,7 @@ fn terminal_frame_event_queue_keeps_snapshot_wake_armed_across_output() {
 
     let screen = TerminalScreen::default();
     queue.push(TerminalFrameEvent::Snapshot(TerminalFrameSnapshotEvent {
+        layout_generation: Default::default(),
         session_id: "s1".to_string(),
         offset: 1,
         snapshot: Arc::new(screen.snapshot()),
@@ -2010,19 +2124,55 @@ fn terminal_frame_command_pressure_can_drop_a_find_request() {
 }
 
 #[test]
-fn find_search_cancels_when_output_changes_the_screen_revision() {
+fn find_search_finishes_while_output_rotates_and_rechecks_the_live_tail() {
     let mut session = selected_occurrence_test_session(80, 600, "plain");
+    session.screen.advance(b"needle\r\n");
+    session.screen.advance("plain\r\n".repeat(700).as_bytes());
+    session.screen.advance(b"needle");
     let job = FindSearchJob::new(
-        "s1".to_string(),
-        selected_occurrence_test_key("needle", 1000, 0),
+        "s1".into(),
+        selected_occurrence_test_key("needle", 1000, 1),
         &session,
     );
-    session.revision += 1;
     let mut jobs = VecDeque::from([job]);
-    let sessions = HashMap::from([("s1".to_string(), session)]);
-    let event = process_next_find_search_chunk(&mut jobs, &sessions).unwrap();
-    assert!(event.result.matches.is_err());
-    assert!(jobs.is_empty());
+    let mut sessions = HashMap::from([("s1".into(), session)]);
+    for _ in 0..10 {
+        let session = sessions.get_mut("s1").unwrap();
+        session.screen.advance(b"\r\x1b[2Knew\r\n");
+        session.revision += 1;
+        if let Some(event) = process_next_find_search_chunk(&mut jobs, &sessions) {
+            assert_eq!(event.result.occurrences.len(), 1);
+            assert!(event.result.partial);
+            return;
+        }
+    }
+    panic!("continuous output starved find");
+}
+
+#[test]
+fn dense_find_keeps_the_viewport_match_after_full_scan() {
+    let session = selected_occurrence_test_session(80, 2200, "needle");
+    let anchor = session.screen.total_rows() - 5;
+    let job = FindSearchJob::from_anchor(
+        "s1".into(),
+        selected_occurrence_test_key("needle", 1000, 1),
+        &session,
+        anchor,
+    );
+    let mut jobs = VecDeque::from([job]);
+    let sessions = HashMap::from([("s1".into(), session)]);
+    loop {
+        if let Some(event) = process_next_find_search_chunk(&mut jobs, &sessions) {
+            assert!(event.result.truncated);
+            let hits = event.result.matches.unwrap();
+            assert!(hits.iter().any(|m| m.line_index == anchor));
+            assert!(
+                hits.windows(2)
+                    .all(|pair| pair[0].line_index <= pair[1].line_index)
+            );
+            break;
+        }
+    }
 }
 
 #[test]
@@ -2861,6 +3011,7 @@ fn synthetic_command_blocks_preserve_order_without_recording_or_output_observers
         ExistingFileBehavior, RecordingContext, RecordingMode, RecordingProfile,
         RecordingRotationPolicy,
     };
+    use nyaterm_terminal::local_progress::{LocalProgressCommand, LocalProgressFrame};
     let directory =
         nyaterm_core::test_support::TestTempDir::new("nyaterm-synthetic-frame-recording");
     let path = directory.path().join("session.log");
@@ -2899,6 +3050,22 @@ fn synthetic_command_blocks_preserve_order_without_recording_or_output_observers
         .unwrap();
     let mut pipeline = TerminalFramePipeline::spawn(writer.clone());
     pipeline.submit_output("s1", b"before\r\n".to_vec(), "UTF-8", 1000);
+    let frame = LocalProgressFrame {
+        title: "Local progress fixture".into(),
+        amount: "1 MB".into(),
+        ratio: Some(0.5),
+        elapsed_secs: 1,
+        speed: "1 MB/s".into(),
+        status: String::new(),
+    };
+    pipeline.submit_local_progress(
+        "s1".into(),
+        LocalProgressCommand::Begin {
+            id: 1,
+            frame: frame.clone(),
+        },
+    );
+    pipeline.submit_local_progress("s1".into(), LocalProgressCommand::Finish { id: 1, frame });
     pipeline.submit_synthetic_output(
         "s1".into(),
         "\x1b[35mAI synthetic fixture\x1b[0m\r\n".into(),
@@ -2908,6 +3075,8 @@ fn synthetic_command_blocks_preserve_order_without_recording_or_output_observers
         .unwrap()
         .unwrap();
     assert!(text.find("before").unwrap() < text.find("AI synthetic fixture").unwrap());
+    assert!(text.find("before").unwrap() < text.find("Local progress fixture").unwrap());
+    assert!(text.find("Local progress fixture").unwrap() < text.find("after").unwrap());
     assert!(text.find("AI synthetic fixture").unwrap() < text.find("after").unwrap());
     let mut events = VecDeque::new();
     pipeline.drain_events_into(&mut events, usize::MAX);
@@ -2919,12 +3088,15 @@ fn synthetic_command_blocks_preserve_order_without_recording_or_output_observers
     for event in events {
         if let TerminalFrameEvent::Output(frame) = event {
             assert!(!frame.visible_text.contains("AI synthetic fixture"));
+            assert!(!frame.visible_text.contains("Local progress fixture"));
+            assert!(frame.effects.pty_write.is_empty());
         }
     }
     writer.stop("s1".into()).unwrap();
     let transcript = std::fs::read_to_string(path).unwrap();
     assert!(transcript.contains("before") && transcript.contains("after"));
     assert!(!transcript.contains("AI synthetic fixture"));
+    assert!(!transcript.contains("Local progress fixture"));
     pipeline.shutdown();
     recording.shutdown();
 }
@@ -2946,6 +3118,7 @@ fn terminal_frame_event_queue_delivers_snapshot_reply_after_critical_pressure() 
         let screen = TerminalScreen::default();
         let outcome =
             producer_queue.push(TerminalFrameEvent::Snapshot(TerminalFrameSnapshotEvent {
+                layout_generation: Default::default(),
                 session_id: "s1".to_string(),
                 offset: 0,
                 snapshot: Arc::new(screen.snapshot()),
@@ -2977,4 +3150,156 @@ fn terminal_frame_event_queue_delivers_snapshot_reply_after_critical_pressure() 
         panic!("snapshot reply should arrive after pressure drains");
     };
     assert_eq!(reply.offset, 0);
+}
+
+#[test]
+fn seed_applies_alternate_screen_policy_before_replaying_output() {
+    let pipeline = TerminalFramePipeline::default();
+    pipeline.set_ignore_alternate_screen(true);
+    pipeline.seed_session("review", "\x1b[?1049hrestored output", "UTF-8", 1000);
+    pipeline.submit_output("review", b"more output".to_vec(), "UTF-8", 1000);
+    pipeline.finish_pending_output().unwrap();
+    let protocol = pipeline
+        .take_events_for_transfer(&["review".into()])
+        .into_iter()
+        .find_map(|event| match event {
+            TerminalFrameEvent::Output(frame) => Some(frame.protocol_state),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        !protocol.alternate_screen,
+        "seed replay must honor the policy before entering alternate screen"
+    );
+}
+
+#[test]
+fn alternate_screen_policy_reaches_background_new_and_reconnected_sessions() {
+    let pipeline = TerminalFramePipeline::default();
+    pipeline.ensure_session("existing", "UTF-8", 100);
+    pipeline.set_snapshot_priority(Vec::new());
+    pipeline.set_ignore_alternate_screen(true);
+    pipeline.ensure_session("new", "UTF-8", 100);
+    pipeline.seed_session("seeded", "\x1b[?1049hseed", "UTF-8", 100);
+    pipeline.submit_output("from-output", b"\x1b[?1049hnew".to_vec(), "UTF-8", 100);
+    assert!(pipeline.rekey_session("new", "reconnected", "UTF-8", 100));
+    for id in ["existing", "reconnected", "seeded", "from-output"] {
+        pipeline.submit_output(id, b"\x1b[?1049houtput".to_vec(), "UTF-8", 100);
+        let session = pipeline.take_session_for_transfer(id).unwrap().unwrap();
+        assert!(session.screen.ignores_alternate_screen(), "{id}");
+        assert!(!session.screen.alternate_screen(), "{id}");
+        // Destination policy must replace the source policy in both directions.
+        let target = TerminalFramePipeline::default();
+        target
+            .insert_sessions_from_transfer(vec![(id.into(), session)])
+            .unwrap();
+        target.submit_output(id, b"\x1b[?1049h".to_vec(), "UTF-8", 100);
+        let session = target.take_session_for_transfer(id).unwrap().unwrap();
+        assert!(!session.screen.ignores_alternate_screen());
+        assert!(session.screen.alternate_screen());
+        pipeline
+            .insert_sessions_from_transfer(vec![(id.into(), session)])
+            .unwrap();
+        pipeline.submit_output(id, b"\x1b[?1049l\x1b[?1049h".to_vec(), "UTF-8", 100);
+        let session = pipeline.take_session_for_transfer(id).unwrap().unwrap();
+        assert!(session.screen.ignores_alternate_screen());
+        assert!(!session.screen.alternate_screen());
+    }
+}
+
+#[test]
+fn alternate_screen_policy_changes_are_ordered_with_output() {
+    let pipeline = TerminalFramePipeline::default();
+    pipeline.submit_output("s1", b"\x1b[?1049h\x1b[?1049$p".to_vec(), "UTF-8", 100);
+    pipeline.set_ignore_alternate_screen(true);
+    pipeline.submit_output(
+        "s1",
+        b"\x1b[?1049l\x1b[?1049h\x1b[?1049$p".to_vec(),
+        "UTF-8",
+        100,
+    );
+    pipeline.set_ignore_alternate_screen(false);
+    pipeline.submit_output("s1", b"\x1b[?1049h\x1b[?1049$p".to_vec(), "UTF-8", 100);
+    pipeline.finish_pending_output().unwrap();
+    let replies: Vec<u8> = pipeline
+        .take_events_for_transfer(&["s1".into()])
+        .into_iter()
+        .filter_map(|event| match event {
+            TerminalFrameEvent::Output(frame) => Some(frame.effects.pty_write.concat()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(replies, b"\x1b[?1049;1$y\x1b[?1049;2$y\x1b[?1049;1$y");
+}
+
+#[test]
+fn mosh_frame_publishes_confirmed_text_with_separate_prediction_and_rejects_old_sequence() {
+    use nyaterm_terminal::prediction::{PredictedCell, TerminalPrediction, painted_snapshot};
+    use nyaterm_terminal::{CellStyle, CellText, RenderCell};
+    use nyaterm_transport::mosh::MoshFrame;
+    let pipeline = TerminalFramePipeline::default();
+    let prediction = Arc::new(TerminalPrediction {
+        cols: 20,
+        rows: 3,
+        cells: vec![PredictedCell {
+            row: 0,
+            col: 0,
+            cell: RenderCell {
+                text: CellText::from("X"),
+                style: CellStyle::default(),
+                width: 1,
+                hyperlink: None,
+            },
+        }],
+        cursor: Some((0, 1)),
+    });
+    pipeline.submit_mosh_frame(
+        "mosh".into(),
+        MoshFrame {
+            sequence: 2,
+            cols: 20,
+            rows: 3,
+            data: b"\x1b[?1049hconfirmed".to_vec(),
+            prediction: prediction.clone(),
+        },
+        100,
+    );
+    pipeline.submit_mosh_frame(
+        "mosh".into(),
+        MoshFrame {
+            sequence: 1,
+            cols: 20,
+            rows: 3,
+            data: b"stale".to_vec(),
+            prediction,
+        },
+        100,
+    );
+    pipeline.finish_pending_output().unwrap();
+    let events = pipeline.take_events_for_transfer(&["mosh".into()]);
+    let frames = events
+        .into_iter()
+        .filter_map(|event| match event {
+            TerminalFrameEvent::Output(frame) => frame.snapshot,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 1);
+    let snapshot = &frames[0];
+    assert_eq!(snapshot.cols, 20);
+    assert_eq!(snapshot.viewport_rows, 3);
+    assert!(snapshot.row_data[0].text.starts_with("confirmed"));
+    assert!(snapshot.prediction.is_some());
+    assert!(
+        painted_snapshot(snapshot.clone()).row_data[0]
+            .text
+            .starts_with("Xonfirmed")
+    );
+    let all_text = futures::executor::block_on(pipeline.request_all_text("mosh".into()))
+        .unwrap()
+        .unwrap();
+    assert!(all_text.contains("confirmed"));
+    assert!(!all_text.contains('X'));
+    assert!(!all_text.contains("stale"));
 }

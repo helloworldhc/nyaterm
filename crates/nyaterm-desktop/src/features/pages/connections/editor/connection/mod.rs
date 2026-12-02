@@ -18,12 +18,17 @@ pub(in crate::features::pages::connections) use groups::ordered_connection_group
 use crate::models::ConnectionEditorFocusTarget;
 mod android;
 mod authentication;
+mod browser;
+mod et;
+mod ftp;
 mod layout;
 mod local;
+mod mosh;
 pub(in crate::features) mod options;
 mod rdp;
 mod recording;
 mod serial;
+mod spice;
 mod ssh;
 mod tags;
 mod telnet;
@@ -31,7 +36,6 @@ mod vnc;
 
 use rust_i18n::t;
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
@@ -46,6 +50,8 @@ use nyaterm_ui::{
     NyaInput, NyaPopover, NyaScrollable, NyaSelectOption, NyaSelectState, NyaSwitch, NyaTooltip,
 };
 
+use self::browser::connection_editor_browser_section;
+use self::ftp::connection_editor_ftp_section;
 use self::local::connection_editor_local_section;
 use self::rdp::connection_editor_rdp_section;
 use self::serial::connection_editor_serial_section;
@@ -169,7 +175,8 @@ impl NyaTermApp {
         }
         self.connection_state
             .ensure_editor_forwarding_endpoint_fields(cx);
-        self.connection_state.sync_editor_password_input(cx);
+        self.connection_state
+            .sync_editor_password_input_for_render(cx);
         let password_disabled =
             editor.kind == ConnectionKindTab::Vnc && editor.vnc_security.mode == "none";
         if let Some(input) = self
@@ -259,7 +266,10 @@ impl NyaTermApp {
             .filter(|_| {
                 matches!(
                     editor.kind,
-                    ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                    ConnectionKindTab::Et
+                        | ConnectionKindTab::Mosh
+                        | ConnectionKindTab::Ssh
+                        | ConnectionKindTab::Telnet
                 )
             })
             .or(editor.password_id.as_ref())
@@ -339,7 +349,10 @@ impl NyaTermApp {
             options::ssh_key_choices(self.security.ssh_keys(), editor.key_id.as_deref());
         let password_selected = if matches!(
             editor.kind,
-            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+            ConnectionKindTab::Et
+                | ConnectionKindTab::Mosh
+                | ConnectionKindTab::Ssh
+                | ConnectionKindTab::Telnet
         ) {
             editor.account_id.as_deref()
         } else {
@@ -347,7 +360,10 @@ impl NyaTermApp {
         };
         let password_reference = if matches!(
             editor.kind,
-            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+            ConnectionKindTab::Et
+                | ConnectionKindTab::Mosh
+                | ConnectionKindTab::Ssh
+                | ConnectionKindTab::Telnet
         ) {
             editor.account_id.as_ref()
         } else {
@@ -394,6 +410,7 @@ impl NyaTermApp {
         let rdp_certificate_options =
             options::rdp_certificate_policy_choices(&editor.rdp_security.certificate_policy);
         let rdp_display_options = options::rdp_display_mode_choices(&editor.rdp_display.mode);
+        let rdp_audio_options = options::rdp_audio_choices(&editor.rdp_redirection.audio);
         let vnc_security_options = options::vnc_security_choices(&editor.vnc_security.mode);
         let vnc_scale_options = options::vnc_scale_choices(&editor.vnc_display.scale_mode);
         let recording_mode = editor
@@ -405,6 +422,13 @@ impl NyaTermApp {
         let sftp_cwd_options = options::sftp_cwd_follow_choices(&editor.sftp_cwd_follow_mode);
         let sftp_filename_encoding_options =
             options::sftp_filename_encoding_choices(&editor.sftp_filename_encoding);
+        let ftp_passive_options = options::ftp_passive_mode_choices(&editor.ftp_passive_mode);
+        let ftp_filename_encoding_options =
+            options::ftp_filename_encoding_choices(&editor.ftp_filename_encoding);
+        let ftp_security_options = options::ftp_security_mode_choices(&editor.ftp_security_mode);
+        let ftp_tls_version_options = options::ftp_tls_version_choices(&editor.ftp_tls_version);
+        let browser_open_mode_options =
+            options::browser_open_mode_choices(&editor.browser_open_mode);
         let ssh_algorithm_mode_options =
             options::ssh_algorithm_mode_choices(&editor.ssh_algorithm_mode);
         let serial_port_options = options::editor_serial_port_choices(
@@ -483,6 +507,31 @@ impl NyaTermApp {
                 t!("connection.encodingFollowGlobal").to_string(),
             ),
             (
+                ConnectionEditorSelect::FtpPassiveMode,
+                ftp_passive_options.as_slice(),
+                String::new(),
+            ),
+            (
+                ConnectionEditorSelect::FtpFilenameEncoding,
+                ftp_filename_encoding_options.as_slice(),
+                String::new(),
+            ),
+            (
+                ConnectionEditorSelect::FtpSecurityMode,
+                ftp_security_options.as_slice(),
+                String::new(),
+            ),
+            (
+                ConnectionEditorSelect::FtpTlsVersion,
+                ftp_tls_version_options.as_slice(),
+                String::new(),
+            ),
+            (
+                ConnectionEditorSelect::BrowserOpenMode,
+                browser_open_mode_options.as_slice(),
+                String::new(),
+            ),
+            (
                 ConnectionEditorSelect::SftpCwdFollowMode,
                 sftp_cwd_options.as_slice(),
                 String::new(),
@@ -535,6 +584,11 @@ impl NyaTermApp {
             (
                 ConnectionEditorSelect::RdpDisplayMode,
                 rdp_display_options.as_slice(),
+                String::new(),
+            ),
+            (
+                ConnectionEditorSelect::RdpAudio,
+                rdp_audio_options.as_slice(),
                 String::new(),
             ),
             (
@@ -600,6 +654,8 @@ impl NyaTermApp {
                     | ConnectionEditorSelect::SftpFilenameEncoding
                     | ConnectionEditorSelect::SftpPipelineDepth
             ) && !editor.sftp_enabled
+                || select_key == ConnectionEditorSelect::FtpFilenameEncoding
+                    && editor.ftp_filename_encoding_mode != "custom"
                 || select_key == ConnectionEditorSelect::SavedPassword && password_disabled
                 || select_key == ConnectionEditorSelect::SerialPort
                     && self.connection_state.serial_ports_loading();
@@ -671,7 +727,10 @@ impl NyaTermApp {
             .editor_anchor(ConnectionEditorFocusTarget::Heading);
         let account_id = if matches!(
             editor.kind,
-            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+            ConnectionKindTab::Et
+                | ConnectionKindTab::Mosh
+                | ConnectionKindTab::Ssh
+                | ConnectionKindTab::Telnet
         ) {
             editor.account_id.as_deref()
         } else {
@@ -696,8 +755,13 @@ impl NyaTermApp {
             self.connection_state.editor_agent_identity_picker_is_open();
         let credential_overlay = self.connection_state.editor_credential_overlay();
         let baud_popover_open = self.connection_state.editor_baud_popover_is_open();
-        let validation_error = self.connection_editor_validation_error(&editor);
         let save_enabled = !self.connection_state.editor_save_in_flight();
+        let test_running = self.connection_state.editor_test_in_flight();
+        let test_supported = !editor.defaults_mode
+            && crate::features::connections::connection_kind_supports_test(editor.kind);
+        let test_enabled = test_supported && save_enabled && !test_running;
+        let test_disabled_reason =
+            (!test_supported).then(|| t!("dialog.testConnectionUnavailable").to_string());
         let width = if native_window {
             viewport.0
         } else {
@@ -711,30 +775,27 @@ impl NyaTermApp {
         let wide = width >= 760.;
         let navigation_width = if wide { 180. } else { 128. };
         let narrow = width - navigation_width < 500.;
+        let mut retained = vec![editor.kind];
+        if let Some(original) = editor.id.as_ref().and_then(|id| {
+            self.connection_state
+                .connections()
+                .iter()
+                .find(|connection| &connection.id == id)
+        }) {
+            retained.push(ConnectionKindTab::from_connection_type(&original.config));
+        }
+        let protocol_kinds = ConnectionKindTab::editor_types(
+            &self.settings.summary().connection_type_layout,
+            editor.defaults_mode,
+            &retained,
+        );
         let protocol_select = self.select_entity(
             "connection-editor-kind",
-            [
-                ConnectionKindTab::Ssh,
-                ConnectionKindTab::Local,
-                ConnectionKindTab::Telnet,
-                ConnectionKindTab::Serial,
-                ConnectionKindTab::Rdp,
-                ConnectionKindTab::Vnc,
-                ConnectionKindTab::Adb,
-            ]
-            .into_iter()
-            .map(|kind| {
-                NyaSelectOption::new(
-                    kind.label(),
-                    match kind {
-                        ConnectionKindTab::Local => t!("dialog.localTerminal"),
-                        ConnectionKindTab::Serial => t!("dialog.serial"),
-                        _ => Cow::Borrowed(kind.label()),
-                    },
-                )
-            })
-            .collect(),
-            Some(editor.kind.label().to_string()),
+            protocol_kinds
+                .iter()
+                .map(|kind| NyaSelectOption::new(kind.persistence_id(), kind.display_label()))
+                .collect(),
+            Some(editor.kind.persistence_id().to_string()),
             false,
             cx,
         );
@@ -925,7 +986,7 @@ impl NyaTermApp {
                         })),
                 )
             })
-            .when(editor.kind == ConnectionKindTab::Ssh, |this| {
+            .when(editor.kind.is_ssh_backed(), |this| {
                 this.child(
                     div()
                         .id("connection-editor-icon-auto-detect")
@@ -1080,7 +1141,7 @@ impl NyaTermApp {
                         ),
                 )
             })
-            .when(editor.kind == ConnectionKindTab::Ssh, |this| {
+            .when(editor.kind.is_ssh_backed(), |this| {
                 this.child(connection_editor_ssh_section(
                     section_context,
                     SshConnectionSectionLabels {
@@ -1093,7 +1154,7 @@ impl NyaTermApp {
                 ))
             })
             .when(editor.kind == ConnectionKindTab::Adb, |this| {
-                let snapshot = self.android.tracker.snapshot();
+                let snapshot = self.android.device_snapshot();
                 this.child(android::section(self, section_context, snapshot, cx))
             })
             .when(editor.kind == ConnectionKindTab::Local, |this| {
@@ -1108,8 +1169,17 @@ impl NyaTermApp {
             .when(editor.kind == ConnectionKindTab::Rdp, |this| {
                 this.child(connection_editor_rdp_section(section_context, cx))
             })
+            .when(editor.kind == ConnectionKindTab::Spice, |this| {
+                this.child(spice::section(section_context, cx))
+            })
             .when(editor.kind == ConnectionKindTab::Vnc, |this| {
                 this.child(connection_editor_vnc_section(section_context, cx))
+            })
+            .when(editor.kind == ConnectionKindTab::Ftp, |this| {
+                this.child(connection_editor_ftp_section(section_context, cx))
+            })
+            .when(editor.kind == ConnectionKindTab::Browser, |this| {
+                this.child(connection_editor_browser_section(section_context, cx))
             })
             .when(editor.section == ConnectionEditorSection::Basic, |this| {
                 this.child(tags::connection_tags_field(palette, &editor, &fields, cx))
@@ -1125,7 +1195,14 @@ impl NyaTermApp {
         let card = layout::connection_editor_frame(
             layout::ConnectionEditorFrame {
                 palette,
-                editor: &editor,
+                chrome: layout::EditorChrome {
+                    kind: editor.kind,
+                    section: editor.section,
+                    defaults_mode: editor.defaults_mode,
+                    save_enabled,
+                    test_enabled,
+                    test_running,
+                },
                 title,
                 content: content.into_any_element(),
                 navigation_focus: self.connection_state.editor_navigation_focus(),
@@ -1136,8 +1213,9 @@ impl NyaTermApp {
                 wide,
                 navigation_width,
                 protocol_select,
-                validation_error,
-                save_enabled,
+                protocol_kinds,
+                validation_error: editor.error.clone(),
+                test_disabled_reason,
             },
             cx,
         );
@@ -1221,30 +1299,6 @@ fn connection_description_field(
         )
 }
 
-fn connection_editor_footer_button(
-    _palette: crate::theme::ThemePalette,
-    id: &'static str,
-    label: impl Into<SharedString>,
-    primary: bool,
-    enabled: bool,
-    disabled_tooltip: Option<String>,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let mut button = nyaterm_ui::NyaButton::new(id, label)
-        .height(px(36.))
-        .variant(if primary {
-            nyaterm_ui::NyaButtonVariant::Primary
-        } else {
-            nyaterm_ui::NyaButtonVariant::Secondary
-        })
-        .disabled(!enabled)
-        .on_click(on_click);
-    if !enabled && let Some(tooltip) = disabled_tooltip {
-        button = button.tooltip(tooltip);
-    }
-    div().debug_selector(move || id.to_string()).child(button)
-}
-
 fn connection_proxy_jump_would_cycle(
     connections: &[SavedConnection],
     current_id: Option<&str>,
@@ -1270,3 +1324,92 @@ fn connection_proxy_jump_would_cycle(
 
 #[cfg(test)]
 mod tests;
+
+impl layout::EditorFrameHost for NyaTermApp {
+    fn editor_frame_select_section(
+        &mut self,
+        section: ConnectionEditorSection,
+        focus_navigation: bool,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.set_connection_editor_section(section, cx);
+        if focus_navigation {
+            window.focus(&self.connection_state.editor_navigation_focus(), cx);
+        }
+    }
+
+    fn editor_frame_select_kind(
+        &mut self,
+        kind: ConnectionKindTab,
+        _window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.set_connection_editor_kind(kind, cx);
+    }
+
+    fn editor_frame_navigation_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let Some((kind, section, defaults_mode)) = self
+            .connection_state
+            .active_editor_draft()
+            .map(|editor| (editor.kind, editor.section, editor.defaults_mode))
+        else {
+            return false;
+        };
+        let sections = ConnectionEditorSection::for_kind(kind, defaults_mode);
+        let index = sections
+            .iter()
+            .position(|candidate| *candidate == section)
+            .unwrap_or(0);
+        let next = match event.keystroke.key.as_str() {
+            "up" => Some(index.saturating_sub(1)),
+            "down" => Some((index + 1).min(sections.len() - 1)),
+            "home" => Some(0),
+            "end" => Some(sections.len() - 1),
+            "tab" if !event.keystroke.modifiers.shift => {
+                window.focus(&self.connection_state.editor_section_focus(), cx);
+                window.focus_next(cx);
+                return true;
+            }
+            _ => return false,
+        };
+        let Some(index) = next else {
+            return false;
+        };
+        self.set_connection_editor_section(sections[index], cx);
+        true
+    }
+
+    fn editor_frame_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        if event.keystroke.key != "escape" && self.connection_editor_select_is_focused(window, cx) {
+            return false;
+        }
+        self.handle_connection_editor_key_down(event, window, cx)
+    }
+
+    fn editor_frame_save(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        self.save_connection_editor(window, cx);
+    }
+
+    fn editor_frame_test_connection(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.test_connection_editor(window, cx);
+    }
+
+    fn editor_frame_cancel(&mut self, _window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        self.close_connection_editor(cx);
+    }
+}

@@ -64,6 +64,62 @@ impl NyaTermApp {
         .detach();
     }
 
+    /// Opt-in wake for an idle reconnected console. Competing input invalidates
+    /// the token so this Enter cannot submit a command the user has begun typing.
+    pub(in crate::features) fn schedule_serial_reconnect_enter(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.summary().terminal_serial_reconnect_send_enter
+            || self.session.metadata(&session_id).is_none_or(|metadata| {
+                metadata.disconnected
+                    || !matches!(
+                        metadata.launch_config,
+                        crate::models::SessionLaunchConfig::Serial(_)
+                    )
+            })
+        {
+            return;
+        }
+        let token = self
+            .terminal
+            .begin_serial_reconnect_enter(session_id.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this
+                    .terminal
+                    .take_serial_reconnect_enter(&session_id, token)
+                    || !this.settings.summary().terminal_serial_reconnect_send_enter
+                    || this.session.metadata(&session_id).is_none_or(|metadata| {
+                        metadata.disconnected
+                            || !matches!(
+                                metadata.launch_config,
+                                crate::models::SessionLaunchConfig::Serial(_)
+                            )
+                    })
+                {
+                    return;
+                }
+                // Keep this wake out of command history and synchronized input.
+                if this
+                    .write_session_raw_input_recorded(&session_id, b"\r")
+                    .is_ok()
+                {
+                    this.terminal.view.frame_pipeline.arm_output_event_wake();
+                    this.arm_terminal_input_wake(cx);
+                    this.shell
+                        .set_status("enter sent to serial device".to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::features) fn close_active_session(
         &mut self,
         window: &mut Window,
@@ -95,6 +151,7 @@ impl NyaTermApp {
         session_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.terminal.cancel_serial_reconnect_enter(&session_id);
         if self.hide_referenced_session_tab(&session_id, cx) {
             return;
         }
@@ -102,6 +159,7 @@ impl NyaTermApp {
             self.notify_locked_tab_close_blocked(cx);
             return;
         }
+        self.extension_session_event(&session_id, false, cx);
         let preferred_next = self.shell.terminal_window_tree().and_then(|mut root| {
             let group = root.leaf_for_tab(&session_id).map(str::to_string)?;
             let groups = root.leaf_ids();
@@ -152,7 +210,14 @@ impl NyaTermApp {
             ) {
                 Ok(())
             } else if self.remote_desktop.is_session(close_id) {
-                self.close_remote_desktop_runtime(close_id)
+                self.close_remote_desktop_runtime(close_id, cx)
+            } else if self
+                .session
+                .session_info(close_id)
+                .is_some_and(|info| info.kind == nyaterm_transport::SessionKind::Ftp)
+            {
+                // FTP view sessions own no SessionManager channel.
+                Ok(())
             } else {
                 self.session
                     .manager()
@@ -281,7 +346,7 @@ impl NyaTermApp {
         let was_active = self.session.active_id() == Some(pane_id.as_str());
         let disconnected = self.session.is_disconnected(&pane_id);
         let close_result = if self.remote_desktop.is_session(&pane_id) {
-            self.close_remote_desktop_runtime(&pane_id)
+            self.close_remote_desktop_runtime(&pane_id, cx)
         } else {
             self.session
                 .manager()
@@ -369,6 +434,17 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.update.read(cx).system_install_busy() {
+            self.notify_operation(
+                "update-in-progress",
+                nyaterm_ui::notification::NyaNotificationKind::Warning,
+                rust_i18n::t!("updater.waitForInstall").to_string(),
+                cx,
+            );
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        self.cancel_update_password(cx);
         if self.settings.theme_designer().submitting {
             cx.emit(AppLifecycleEvent::ShutdownCancelled);
             return;
@@ -401,12 +477,13 @@ impl NyaTermApp {
             cx.notify();
             return;
         }
-        if self.has_unconfirmed_editor_changes() {
+        if self.has_unconfirmed_editor_changes(cx) {
             let targets = self
                 .transfer
                 .editor_documents()
                 .iter()
                 .map(|doc| crate::models::WorkspaceTabId::Editor(doc.id.clone()).layout_key())
+                .chain(self.notes.all_editor_keys())
                 .collect();
             self.request_workspace_tabs_close(targets, Some(open_sessions), cx);
             return;
@@ -468,7 +545,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         if self.session.dialog_should_quit_after_close_all() {
-            self.cancel_editor_exit_approval();
+            self.cancel_editor_exit_approval(cx);
             cx.emit(AppLifecycleEvent::ShutdownCancelled);
         }
         self.update

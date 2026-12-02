@@ -5,6 +5,7 @@ use nyaterm_core::uuid;
 use nyaterm_transport::SessionInfo;
 use nyaterm_ui::ChildWindowSlot;
 
+pub(in crate::features) mod tab_state;
 mod window;
 
 use super::NyaTermApp;
@@ -467,7 +468,7 @@ impl SyncInputFeatureState {
         self.broadcast_to_all
     }
 
-    /// True while any session can mirror input, so tabs offer the per-session checkbox.
+    /// True while any session can mirror input, so tabs offer receive controls.
     pub(in crate::features) fn input_selection_active(&self) -> bool {
         self.broadcast_to_all || self.groups.iter().any(|group| group.enabled)
     }
@@ -724,7 +725,7 @@ impl NyaTermApp {
             return;
         }
         self.shell.set_status("sync group deleted".to_string());
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -760,14 +761,14 @@ impl NyaTermApp {
         }
         self.sync_input.ensure_selected_group();
         if self.sync_input.replace_selected_sessions(session_ids) {
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
         }
     }
 
     pub(in crate::features) fn clear_sync_group_sessions(&mut self, cx: &mut Context<Self>) {
         if self.sync_input.clear_selected_sessions() {
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
         }
     }
@@ -786,7 +787,7 @@ impl NyaTermApp {
         }
         self.sync_input.ensure_selected_group();
         if self.sync_input.add_selected_sessions(session_ids) {
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
         }
     }
@@ -804,7 +805,7 @@ impl NyaTermApp {
             .map(|session| session.id)
             .collect::<HashSet<_>>();
         if self.sync_input.remove_selected_sessions(&remove_ids) {
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
         }
     }
@@ -837,7 +838,7 @@ impl NyaTermApp {
             .map(|session| session.id)
             .collect::<Vec<_>>();
         if self.sync_input.replace_selected_sessions(matching_ids) {
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
         }
     }
@@ -881,7 +882,7 @@ impl NyaTermApp {
     ) {
         let Some(enabled) = self.sync_input.toggle_selected_enabled() else {
             self.shell.set_status("no sync group selected".to_string());
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
             return;
         };
@@ -890,7 +891,7 @@ impl NyaTermApp {
         } else {
             "sync group disabled".to_string()
         });
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -903,7 +904,7 @@ impl NyaTermApp {
         let Some(added) = self.sync_input.toggle_selected_session(session_id) else {
             self.shell
                 .set_status("create or select a sync group first".to_string());
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
             return;
         };
@@ -914,7 +915,7 @@ impl NyaTermApp {
             self.shell
                 .set_status("session removed from sync group".to_string());
         }
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -932,7 +933,7 @@ impl NyaTermApp {
             }
             .to_string(),
         );
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -978,11 +979,11 @@ impl NyaTermApp {
             } else {
                 "broadcast to all sessions disabled".to_string()
             });
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
-    /// Tab checkbox: tick or untick every pane under one tab in a single step.
+    /// Change receive eligibility for every terminal pane under a tab in one step.
     pub(in crate::features) fn set_sessions_receive_sync_input(
         &mut self,
         session_ids: &[String],
@@ -1004,12 +1005,14 @@ impl NyaTermApp {
         if !changed {
             return;
         }
-        self.shell.set_status(if receive {
-            "session sync resumed".to_string()
+        let receive_state = if receive {
+            rust_i18n::t!("syncTab.enabled")
         } else {
-            "session sync paused".to_string()
-        });
-        self.reconcile_command_suggestion_availability(cx);
+            rust_i18n::t!("syncTab.disabled")
+        };
+        self.shell
+            .set_status(rust_i18n::t!("syncTab.receive", state = receive_state).to_string());
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -1029,7 +1032,7 @@ impl NyaTermApp {
             }
             .to_string(),
         );
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -1042,12 +1045,12 @@ impl NyaTermApp {
         if !self.sync_input.leave_active_group(&session_id) {
             self.shell
                 .set_status("session is not in an active sync group".to_string());
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
             return;
         }
         self.shell.set_status("left sync group".to_string());
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 
@@ -1060,12 +1063,12 @@ impl NyaTermApp {
         if !self.sync_input.close_active_group(&session_id) {
             self.shell
                 .set_status("session is not in an active sync group".to_string());
-            self.reconcile_command_suggestion_availability(cx);
+            self.align_command_suggestion_sync_revision(cx);
             cx.notify();
             return;
         }
         self.shell.set_status("sync group closed".to_string());
-        self.reconcile_command_suggestion_availability(cx);
+        self.align_command_suggestion_sync_revision(cx);
         cx.notify();
     }
 }

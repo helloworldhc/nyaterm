@@ -97,6 +97,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         match crate::models::WorkspaceTabId::from_layout_key(session) {
+            crate::models::WorkspaceTabId::Browser(_) => return,
             crate::models::WorkspaceTabId::Editor(id) => {
                 if let Some(view) = self.transfer.workspace_editor_view(&id) {
                     view.update(cx, |view, cx| view.focus(window, cx));
@@ -110,7 +111,11 @@ impl NyaTermApp {
                 return;
             }
             // The settings surface owns its own focus targets.
-            crate::models::WorkspaceTabId::Settings => return,
+            crate::models::WorkspaceTabId::Note(_)
+            | crate::models::WorkspaceTabId::Settings
+            | crate::models::WorkspaceTabId::Plugin(_) => {
+                return;
+            }
             crate::models::WorkspaceTabId::Session(_) => {}
         }
         if self.session_is_sftp_only(session) {
@@ -266,6 +271,7 @@ mod tests {
     ) -> PendingSessionStart {
         PendingSessionStart {
             preparing: false,
+            offer_serial_reconnect_selection: false,
             mcp_open_operation_id: None,
             requested_ssh_runtime_mode: None,
             attempt: Default::default(),

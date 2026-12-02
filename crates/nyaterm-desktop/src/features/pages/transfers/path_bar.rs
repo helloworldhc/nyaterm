@@ -1,4 +1,5 @@
 use super::helpers::{normalized_transfer_browser_path, remote_child_path};
+use super::menu_input::menu_input_boundary;
 use super::panel::TransferPanel;
 use super::{TransferPathPart, transfer_menu_position};
 use crate::features::{NyaTermApp, text_inputs::TextInputSetup};
@@ -7,13 +8,13 @@ use crate::models::{
     TransferBrowserPathMenuKind, TransferBrowserPathMenuState,
 };
 use gpui::{
-    Context, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
+    Context, IntoElement, MouseButton, MouseDownEvent, SharedString,
     StatefulInteractiveElement as _, Window, deferred, div, prelude::*, px, rgb, svg,
 };
 use nyaterm_core::truncate_preview;
 use nyaterm_files::file_browser::listing::natural_compare;
 use nyaterm_files::sftp::SftpFileEntry;
-use nyaterm_ui::{NyaInput, NyaScrollable};
+use nyaterm_ui::{NyaInputShell, NyaScrollable};
 use rust_i18n::t;
 
 /// The browser path bar.
@@ -40,10 +41,11 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
     let history_paths = browser
         .visited_history
         .iter()
-        .take(5)
+        .take(if browser.path_completion_edited { 0 } else { 5 })
         .cloned()
         .collect::<Vec<_>>();
     let palette = chrome.palette;
+    let completion_height = (snapshot.panel_height - metrics.row_height() - 48.).clamp(28., 224.);
     // Built by `begin_transfer_browser_path_edit`, which is the only thing that
     // can set `path_editing`. Render only reads it.
     let path_input = browser
@@ -62,6 +64,8 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                 .flex()
                 .items_center()
                 .rounded_sm()
+                .border_1()
+                .border_color(rgb(palette.primary))
                 .bg(rgb(palette.input_surface()))
                 .cursor_text()
                 .on_click(move |_, window, cx| {
@@ -73,15 +77,55 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                         .min_w_0()
                         .flex_1()
                         .text_color(rgb(palette.text))
-                        .child(NyaInput::new(&field).text_size(px(metrics.font_size))),
+                        .child({
+                            let enter = cx.entity();
+                            let tab = cx.entity();
+                            let escape = cx.entity();
+                            NyaInputShell::new("transfer-path-completion-input", &field)
+                                .compact()
+                                .bare()
+                                .height(px(metrics.control_height - 2.))
+                                .on_plain_enter(move |window, cx| {
+                                    enter.update(cx, |panel, cx| {
+                                        panel.with_app(cx, |app, cx| {
+                                            app.submit_transfer_browser_path_edit(window, cx)
+                                        })
+                                    })
+                                })
+                                .on_vertical_navigation(cx.listener(|panel, down, _, cx| {
+                                    panel.with_app(cx, |app, cx| {
+                                        app.transfer.path_completion_mut().move_selection(*down);
+                                        cx.notify();
+                                    })
+                                }))
+                                .on_completion_tab(move |window, cx| {
+                                    tab.update(cx, |panel, cx| {
+                                        panel.with_app(cx, |app, cx| {
+                                            let index = app
+                                                .transfer
+                                                .browser_view()
+                                                .completion
+                                                .presentation
+                                                .selected
+                                                .unwrap_or(0);
+                                            app.accept_transfer_path_candidate(index, window, cx)
+                                        })
+                                    })
+                                })
+                                .on_escape(move |window, cx| {
+                                    escape.update(cx, |panel, cx| {
+                                        panel.with_app(cx, |app, cx| {
+                                            app.escape_transfer_path_completion(window, cx)
+                                        })
+                                    })
+                                })
+                        }),
                 )
                 .into_any_element()
         });
     let breadcrumbs = build_transfer_browser_breadcrumbs(&current_browser_path, &browser.home_dir);
     // Shell padding, gaps, and the edit and favorite buttons.
     let breadcrumb_width = (chrome.panel_width - 32. - metrics.control_height * 2.).max(0.);
-    let (visible_breadcrumbs, overflow_breadcrumbs) =
-        collapse_transfer_browser_breadcrumbs(&breadcrumbs, breadcrumb_width, metrics);
 
     div()
         .relative()
@@ -113,24 +157,6 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                             .flex()
                             .items_center()
                             .font_family(crate::features::shell::gpui_code_font_family())
-                            .capture_key_down(cx.listener(
-                                |panel, event: &KeyDownEvent, window, cx| {
-                                    panel.with_app(cx, |this, cx| {
-                                        this.mark_user_activity();
-                                        match event.keystroke.key.as_str() {
-                                            "enter" => {
-                                                cx.stop_propagation();
-                                                this.submit_transfer_browser_path_edit(window, cx);
-                                            }
-                                            "escape" => {
-                                                cx.stop_propagation();
-                                                this.cancel_transfer_browser_path_edit(window, cx);
-                                            }
-                                            _ => {}
-                                        }
-                                    })
-                                },
-                            ))
                             .children(path_input),
                     )
                 })
@@ -139,11 +165,8 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                         TransferBrowserBreadcrumbRowPresentation {
                             palette,
                             display_path: display_browser_path.clone(),
-                            current_path: current_browser_path.clone(),
                             expanded_children_path: browser.expanded_children_path.clone(),
                             all_segments: breadcrumbs.clone(),
-                            visible_segments: visible_breadcrumbs.clone(),
-                            overflow_segments: overflow_breadcrumbs.clone(),
                             overflow_label: t!("fileExplorer.breadcrumbOverflow").to_string(),
                             available_width: breadcrumb_width,
                             metrics,
@@ -151,88 +174,47 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                         cx,
                     ))
                 })
-                .when(!browser.path_editing, |this| {
-                    this.child(
-                        div()
-                            .id("transfer-browser-path-edit")
-                            .debug_selector(|| "transfer-browser-path-edit".to_string())
-                            .size(px(metrics.control_height))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|this| this.bg(rgb(palette.surface_elevated)))
-                            .tooltip(|window, cx| {
-                                nyaterm_ui::NyaTooltip::new(t!("fileExplorer.editPath"))
-                                    .build(window, cx)
-                            })
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                cx.stop_propagation();
-                                panel.with_app(cx, |this, cx| {
-                                    this.begin_transfer_browser_path_edit(window, cx);
-                                });
-                            }))
-                            .child(
-                                svg()
-                                    .size(px(14.))
-                                    .path("icons/edit.svg")
-                                    .text_color(rgb(palette.text_muted)),
-                            ),
+                .when(!browser.path_editing, |row| {
+                    row.child(
+                        nyaterm_ui::file_navigation::path_icon(
+                            palette,
+                            "transfer-browser-path-edit",
+                            "icons/edit.svg",
+                            t!("fileExplorer.editPath"),
+                            metrics.control_height,
+                            false,
+                        )
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            cx.stop_propagation();
+                            panel.with_app(cx, |app, cx| {
+                                app.begin_transfer_browser_path_edit(window, cx)
+                            });
+                        })),
                     )
                 })
                 .child(
-                    div()
-                        .id(SharedString::from("transfer-browser-path-favorite"))
-                        .ml_1()
-                        .size(px(metrics.control_height))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .text_sm()
-                        .text_color(if is_current_favorite {
-                            rgb(palette.link)
+                    nyaterm_ui::file_navigation::path_icon(
+                        palette,
+                        "transfer-browser-path-favorite",
+                        if is_current_favorite {
+                            "icons/fe/star.svg"
                         } else {
-                            rgb(palette.text_muted)
-                        })
-                        .cursor_pointer()
-                        .hover(|this| {
-                            this.bg(rgb(palette.surface_elevated))
-                                .text_color(rgb(palette.text))
-                        })
-                        .tooltip({
-                            let label = t!("fileExplorer.favorites").to_string();
-                            move |window, cx| {
-                                nyaterm_ui::NyaTooltip::new(label.clone()).build(window, cx)
-                            }
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|panel, event: &MouseDownEvent, window, cx| {
-                                panel.with_app(cx, |this, cx| {
-                                    cx.stop_propagation();
-                                    this.open_transfer_browser_favorites_menu(event, window, cx);
-                                })
-                            }),
-                        )
-                        .child(
-                            svg()
-                                .size(px(14.))
-                                .flex_none()
-                                .path(if is_current_favorite {
-                                    "icons/fe/star.svg"
-                                } else {
-                                    "icons/fe/star-outline.svg"
-                                })
-                                .text_color(if is_current_favorite {
-                                    rgb(palette.link)
-                                } else {
-                                    rgb(palette.text_muted)
-                                }),
-                        ),
+                            "icons/fe/star-outline.svg"
+                        },
+                        t!("fileExplorer.favorites"),
+                        metrics.control_height,
+                        is_current_favorite,
+                    )
+                    .ml_1()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|panel, event: &MouseDownEvent, window, cx| {
+                            panel.with_app(cx, |app, cx| {
+                                cx.stop_propagation();
+                                app.open_transfer_browser_favorites_menu(event, window, cx);
+                            });
+                        }),
+                    ),
                 ),
         )
         .when(browser.path_editing, |this| {
@@ -245,7 +227,9 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                         .right_0()
                         // Include the history popup in the outside-click boundary.
                         .h(px(metrics.row_height()
-                            + if history_paths.is_empty() {
+                            + if browser.path_completion.visible() {
+                                completion_height
+                            } else if history_paths.is_empty() {
                                 0.
                             } else {
                                 metrics.control_height * history_paths.len() as f32 + 3.
@@ -255,6 +239,42 @@ pub(in crate::features::pages::transfers) fn transfer_browser_path_row(
                                 this.cancel_transfer_browser_path_edit(window, cx);
                             });
                         }))
+                        .when(browser.path_completion.visible(), |shell| {
+                            let entity = cx.entity();
+                            shell.child(
+                                div()
+                                    .absolute()
+                                    .top(px(metrics.row_height()))
+                                    .left_0()
+                                    .right_0()
+                                    .child(nyaterm_file_browser_gpui::completion::path_candidates(
+                                        "transfer-path-completion",
+                                        &browser.path_completion,
+                                        palette,
+                                        &browser.path_completion_scroll,
+                                        completion_height,
+                                        move |index, expected_path, window, cx| {
+                                            entity.update(cx, |panel, cx| {
+                                                panel.with_app(cx, |app, cx| {
+                                                    if app
+                                                        .transfer
+                                                        .browser_view()
+                                                        .completion
+                                                        .presentation
+                                                        .candidates
+                                                        .get(index)
+                                                        .is_some_and(|c| &c.path == expected_path)
+                                                    {
+                                                        app.accept_transfer_path_candidate(
+                                                            index, window, cx,
+                                                        );
+                                                    }
+                                                })
+                                            });
+                                        },
+                                    )),
+                            )
+                        })
                         .when(!history_paths.is_empty(), |this| {
                             this.child(
                                 div()
@@ -519,41 +539,35 @@ impl NyaTermApp {
                 this.close_transfer_browser_path_menu(cx);
             }))
             .child(
-                div()
-                    .id(SharedString::from("transfer-browser-path-menu"))
-                    .debug_selector(|| "transfer-browser-path-menu".to_string())
-                    .absolute()
-                    .top(px(menu_y))
-                    .left(px(menu_x))
-                    .w(px(menu_width))
-                    .h(px(menu_height))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(palette.border))
-                    .bg(self.shell_surface_color(palette.bg))
-                    .shadow_lg()
-                    .font(font)
-                    .occlude()
-                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .id("transfer-browser-path-menu-scroll")
-                            .debug_selector(|| "transfer-browser-path-menu-scroll".to_string())
-                            .h_full()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .p(px(padding))
-                            .pr(px(padding + scrollbar_clearance))
-                            .child(content),
-                    )
-                    .vertical_scrollbar(&scroll),
+                menu_input_boundary(
+                    div()
+                        .id(SharedString::from("transfer-browser-path-menu"))
+                        .debug_selector(|| "transfer-browser-path-menu".to_string())
+                        .absolute()
+                        .top(px(menu_y))
+                        .left(px(menu_x))
+                        .w(px(menu_width))
+                        .h(px(menu_height))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .bg(self.shell_surface_color(palette.bg))
+                        .shadow_lg()
+                        .font(font),
+                )
+                .child(
+                    div()
+                        .id("transfer-browser-path-menu-scroll")
+                        .debug_selector(|| "transfer-browser-path-menu-scroll".to_string())
+                        .h_full()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .p(px(padding))
+                        .pr(px(padding + scrollbar_clearance))
+                        .child(content),
+                )
+                .vertical_scrollbar(&scroll),
             )
     }
 
@@ -570,8 +584,8 @@ impl NyaTermApp {
         }
         let path = self.transfer.browser_view().path.to_string();
         let Some(quoted) = self.quoted_transfer_terminal_path(&path, TransferPathPart::Full) else {
-            self.shell
-                .set_status(t!("fileExplorer.directoryTerminalInvalidPath").to_string());
+            let message = self.transfer_terminal_path_error(&path, false);
+            self.shell.set_status(message);
             cx.notify();
             return;
         };
@@ -596,6 +610,12 @@ impl NyaTermApp {
         }
         let path = normalized_transfer_browser_path(self.transfer.browser_view().path);
         self.transfer.begin_browser_path_edit(path);
+        let anchor = nyaterm_files::sftp::RemoteFilePath {
+            mtp_object: None,
+            display_path: self.transfer.browser_view().path.clone(),
+            raw_path_token: self.transfer.browser_view().raw_path_token.clone(),
+        };
+        self.transfer.path_completion_mut().begin(anchor);
         self.forget_text_inputs("transfer.browser.path");
         self.start_transfer_browser_home_dir_job(cx);
         let field = self.text_input(
@@ -604,6 +624,22 @@ impl NyaTermApp {
             TextInputSetup::placeholder(t!("fileExplorer.editPath")),
             cx,
         );
+        field.update(cx, |field, cx| field.enable_position_tracking(cx));
+        self.transfer.path_completion_mut().subscription = Some(cx.subscribe(
+            &field,
+            |app, _, event: &nyaterm_ui::NyaInputPositionChanged, cx| {
+                if !app.transfer.browser_view().path_editing {
+                    return;
+                }
+                if !event.0 {
+                    app.transfer.path_completion_mut().hide();
+                    app.transfer.path_completion_mut().suppressed = false;
+                    app.defer_transfer_panel_snapshot_flush(cx);
+                } else if !app.transfer.browser_view().completion.suppressed {
+                    app.refresh_transfer_path_completion(cx);
+                }
+            },
+        ));
         window.focus(&field.read(cx).focus_handle(), cx);
         // The input is not in the window's dispatch tree until the next paint.
         // Set its selection directly instead of dispatching SelectAll too early.
@@ -653,8 +689,15 @@ impl NyaTermApp {
         if !self.transfer.browser_view().path_editing {
             return;
         }
-        self.mark_user_activity();
-        self.transfer.update_browser_path_draft(text);
+
+        self.transfer.update_browser_path_draft(text.clone());
+        if let Some(field) = self.existing_text_input("transfer.browser.path")
+            && field.read(cx).value(cx) != text
+        {
+            field.update(cx, |field, cx| field.set_content_silent(&text, cx));
+        }
+        self.transfer.path_completion_mut().changed();
+        self.refresh_transfer_path_completion(cx);
         cx.notify();
     }
 
@@ -663,30 +706,7 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transfer.browser_view().path_draft.trim().is_empty() {
-            self.transfer
-                .set_browser_status("enter a remote directory path");
-            cx.notify();
-            return;
-        }
-        let path = expand_transfer_browser_home_path(
-            self.transfer.browser_view().path_draft,
-            self.transfer.browser_view().home_dir,
-        );
-        if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
-            let status = if self.transfer.browser_view().home_dir_pending {
-                "remote home is still resolving".to_string()
-            } else {
-                "remote home is unavailable for this session".to_string()
-            };
-            self.transfer.set_browser_status(status);
-            cx.notify();
-            return;
-        }
-        self.transfer.finish_browser_path_edit();
-        self.forget_text_inputs("transfer.browser.path");
-        self.open_transfer_browser_directory(path, window, cx);
-        self.restore_transfer_browser_focus(window, cx);
+        self.submit_completed_transfer_path(window, cx);
     }
 }
 
@@ -694,268 +714,88 @@ fn transfer_browser_breadcrumb_row(
     presentation: TransferBrowserBreadcrumbRowPresentation,
     cx: &mut Context<TransferPanel>,
 ) -> impl IntoElement {
+    use nyaterm_ui::file_navigation::{Breadcrumb, BreadcrumbMenu, BreadcrumbRow, breadcrumb_row};
     let TransferBrowserBreadcrumbRowPresentation {
         palette,
         display_path,
-        current_path,
         expanded_children_path,
         all_segments,
-        visible_segments,
-        overflow_segments,
         overflow_label,
         available_width,
         metrics,
     } = presentation;
-    let mut row = div()
-        .id(SharedString::from("transfer-browser-path-display"))
-        .debug_selector(|| "transfer-browser-path-display".to_string())
+    let overflow_segments = all_segments.clone();
+    div()
         .min_w_0()
         .flex_1()
         .flex()
-        .items_center()
-        .overflow_hidden()
         .font_family(crate::features::shell::gpui_code_font_family())
-        .text_size(px(metrics.font_size))
-        .line_height(px(metrics.line_height))
-        .cursor_text()
-        .on_click(cx.listener(|panel, _, window, cx| {
-            panel.with_app(cx, |this, cx| {
-                this.begin_transfer_browser_path_edit(window, cx);
-            });
-        }))
-        .tooltip(move |window, cx| {
-            nyaterm_ui::NyaTooltip::new(display_path.clone()).build(window, cx)
-        });
-
-    if !overflow_segments.is_empty() {
-        let open_segments = overflow_segments.clone();
-        row = row.child(
-            div()
-                .id(SharedString::from("transfer-browser-breadcrumb-overflow"))
-                .size(px(metrics.control_height))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .text_color(rgb(palette.text_muted))
-                .cursor_pointer()
-                .hover(|this| {
-                    this.bg(rgb(palette.surface_elevated))
-                        .text_color(rgb(palette.text))
-                })
-                .tooltip(move |window, cx| {
-                    nyaterm_ui::NyaTooltip::new(overflow_label.clone()).build(window, cx)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |panel, event: &MouseDownEvent, window, cx| {
-                        panel.with_app(cx, |this, cx| {
-                            cx.stop_propagation();
-                            window.focus(this.transfer.browser_view().focus, cx);
-                            this.open_transfer_browser_breadcrumb_overflow(
-                                open_segments.clone(),
-                                event,
-                                cx,
-                            );
-                        })
-                    }),
-                )
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    svg()
-                        .size(px(14.))
-                        .path("icons/session/more.svg")
-                        .text_color(rgb(palette.text_muted)),
-                ),
-        );
-    }
-
-    let current_label_width = (available_width
-        - if overflow_segments.is_empty() {
-            0.
-        } else {
-            metrics.control_height
-        }
-        - visible_segments
-            .iter()
-            .filter(|segment| segment.path != current_path)
-            .map(|segment| metrics.segment_width(segment))
-            .sum::<f32>()
-        - metrics.children_width)
-        .clamp(16., metrics.max_label_width);
-    for segment in visible_segments {
-        let is_current = segment.path == current_path;
-        let is_expanded = expanded_children_path.as_deref() == Some(segment.path.as_str());
-        let branch_child_path = all_segments
-            .iter()
-            .position(|candidate| candidate.path == segment.path)
-            .and_then(|index| all_segments.get(index + 1))
-            .map(|candidate| candidate.path.clone());
-        let label_path = segment.path.clone();
-        let children_path = segment.path.clone();
-        let children_branch = branch_child_path.clone();
-        let children_tooltip =
-            t!("fileExplorer.showChildDirectories", path = segment.path).to_string();
-        row = row.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "transfer-browser-breadcrumb-label-{}",
-                            segment.path
-                        )))
-                        .debug_selector({
-                            let path = segment.path.clone();
-                            move || format!("transfer-browser-breadcrumb-label-{path}")
-                        })
-                        .h(px(metrics.control_height))
-                        .max_w(px(if is_current {
-                            current_label_width
-                        } else {
-                            metrics.max_label_width
-                        }))
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .rounded_l_sm()
-                        .text_color(if is_current {
-                            rgb(palette.text)
-                        } else {
-                            rgb(palette.text_muted)
-                        })
-                        .cursor_pointer()
-                        .hover(|this| {
-                            this.bg(rgb(palette.surface_elevated))
-                                .text_color(rgb(palette.text))
-                        })
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            cx.stop_propagation();
-                            panel.with_app(cx, |this, cx| {
-                                if is_current {
-                                    this.begin_transfer_browser_path_edit(window, cx);
-                                } else {
-                                    this.open_transfer_browser_directory(
-                                        label_path.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })
-                        }))
-                        .child(truncate_preview(&segment.label, 18)),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "transfer-browser-breadcrumb-children-{}",
-                            segment.path
-                        )))
-                        .debug_selector({
-                            let path = segment.path.clone();
-                            move || format!("transfer-browser-breadcrumb-children-{path}")
-                        })
-                        .h(px(metrics.control_height))
-                        .w(px(metrics.children_width))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_r_sm()
-                        .text_color(rgb(palette.text_muted))
-                        .when(is_expanded, |this| this.bg(rgb(palette.surface_elevated)))
-                        .cursor_pointer()
-                        .hover(|this| {
-                            this.bg(rgb(palette.surface_elevated))
-                                .text_color(rgb(palette.text))
-                        })
-                        .tooltip(move |window, cx| {
-                            nyaterm_ui::NyaTooltip::new(children_tooltip.clone()).build(window, cx)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |panel, event: &MouseDownEvent, window, cx| {
-                                panel.with_app(cx, |this, cx| {
-                                    cx.stop_propagation();
-                                    window.focus(this.transfer.browser_view().focus, cx);
-                                    this.open_transfer_browser_children_menu(
-                                        children_path.clone(),
-                                        children_branch.clone(),
-                                        event,
-                                        cx,
-                                    );
-                                })
-                            }),
+        .child(breadcrumb_row(
+            BreadcrumbRow {
+                prefix: "transfer-browser".into(),
+                palette,
+                display_path,
+                segments: all_segments
+                    .into_iter()
+                    .map(|segment| Breadcrumb {
+                        children_tooltip: t!(
+                            "fileExplorer.showChildDirectories",
+                            path = segment.path
                         )
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            svg()
-                                .size(px(11.))
-                                .path(if is_expanded {
-                                    "icons/chevron-down.svg"
-                                } else {
-                                    "icons/menu/chevron-right.svg"
-                                })
-                                .text_color(rgb(palette.text_muted)),
-                        ),
-                ),
-        );
-    }
-    row
+                        .to_string(),
+                        id: segment.path.clone(),
+                        key: segment.path,
+                        label: segment.label,
+                    })
+                    .collect(),
+                expanded: expanded_children_path,
+                overflow_label,
+                width: available_width,
+                metrics,
+            },
+            |panel: &mut TransferPanel, _, window, cx| {
+                panel.with_app(cx, |app, cx| {
+                    app.begin_transfer_browser_path_edit(window, cx)
+                });
+            },
+            |panel, path, window, cx| {
+                panel.with_app(cx, |app, cx| {
+                    app.open_transfer_browser_directory(path, window, cx)
+                });
+            },
+            move |panel, action, event, window, cx| {
+                panel.with_app(cx, |app, cx| {
+                    window.focus(app.transfer.browser_view().focus, cx);
+                    match action {
+                        BreadcrumbMenu::Children(path, branch) => {
+                            app.open_transfer_browser_children_menu(path, branch, event, cx)
+                        }
+                        BreadcrumbMenu::Overflow(paths) => {
+                            let segments = overflow_segments
+                                .iter()
+                                .filter(|s| paths.contains(&s.path))
+                                .cloned()
+                                .collect();
+                            app.open_transfer_browser_breadcrumb_overflow(segments, event, cx);
+                        }
+                    }
+                });
+            },
+            cx,
+        ))
 }
 
 struct TransferBrowserBreadcrumbRowPresentation {
     palette: crate::theme::ThemePalette,
     display_path: String,
-    current_path: String,
     expanded_children_path: Option<String>,
     all_segments: Vec<TransferBrowserBreadcrumbSegment>,
-    visible_segments: Vec<TransferBrowserBreadcrumbSegment>,
-    overflow_segments: Vec<TransferBrowserBreadcrumbSegment>,
     overflow_label: String,
     available_width: f32,
     metrics: TransferBrowserPathMetrics,
 }
 
-/// Keep the rendered controls and the collapse budget on the same font scale.
-#[derive(Clone, Copy)]
-struct TransferBrowserPathMetrics {
-    font_size: f32,
-    line_height: f32,
-    control_height: f32,
-    children_width: f32,
-    max_label_width: f32,
-}
-
-impl TransferBrowserPathMetrics {
-    fn new(ui_font_size: f32) -> Self {
-        // Match the 12px file labels at the default 16px UI size while keeping
-        // the path readable at smaller settings and responsive to larger ones.
-        let font_size = (ui_font_size * 0.75).max(10.);
-        let line_height = font_size * 1.5;
-        Self {
-            font_size,
-            line_height,
-            control_height: (line_height + 4.).max(22.),
-            children_width: (font_size * 0.8).max(16.),
-            max_label_width: 128. * font_size / 10.,
-        }
-    }
-
-    fn row_height(self) -> f32 {
-        self.control_height + 5. // Vertical padding and bottom border.
-    }
-
-    fn segment_width(self, segment: &TransferBrowserBreadcrumbSegment) -> f32 {
-        let label = truncate_preview(&segment.label, 18);
-        (label.chars().count() as f32 * self.font_size * 0.6 + 8.).min(self.max_label_width)
-            + self.children_width
-    }
-}
+use nyaterm_ui::file_navigation::PathMetrics as TransferBrowserPathMetrics;
 
 fn transfer_browser_path_menu_label(label: &str) -> String {
     // POSIX names can contain line breaks. Only normalize the presentation;
@@ -1170,6 +1010,7 @@ fn build_transfer_browser_breadcrumbs(
     segments
 }
 
+#[cfg(test)]
 fn collapse_transfer_browser_breadcrumbs(
     segments: &[TransferBrowserBreadcrumbSegment],
     available_width: f32,
@@ -1178,40 +1019,16 @@ fn collapse_transfer_browser_breadcrumbs(
     Vec<TransferBrowserBreadcrumbSegment>,
     Vec<TransferBrowserBreadcrumbSegment>,
 ) {
-    let mut shown = vec![true; segments.len()];
-    loop {
-        let hidden = shown.iter().filter(|shown| !**shown).count();
-        let width = segments
-            .iter()
-            .zip(&shown)
-            .filter(|(_, shown)| **shown)
-            .map(|(segment, _)| metrics.segment_width(segment))
-            .sum::<f32>()
-            + if hidden > 0 {
-                metrics.control_height
-            } else {
-                0.
-            };
-        if width <= available_width.max(0.) {
-            break;
-        }
-        let last = segments.len().saturating_sub(1);
-        let to_hide = (1..last.saturating_sub(1))
-            .find(|&index| shown[index])
-            .or_else(|| (last > 1 && shown[0]).then_some(0))
-            .or_else(|| (last > 0 && shown[last - 1]).then_some(last - 1));
-        let Some(index) = to_hide else { break };
-        shown[index] = false;
-    }
-    let (mut visible, mut overflow) = (Vec::new(), Vec::new());
-    for (segment, shown) in segments.iter().zip(shown) {
-        if shown {
-            visible.push(segment.clone());
-        } else {
-            overflow.push(segment.clone());
-        }
-    }
-    (visible, overflow)
+    let labels = segments
+        .iter()
+        .map(|s| s.label.as_str())
+        .collect::<Vec<_>>();
+    let (visible, hidden) =
+        nyaterm_ui::file_navigation::collapsed_indices(&labels, available_width, metrics);
+    (
+        visible.into_iter().map(|i| segments[i].clone()).collect(),
+        hidden.into_iter().map(|i| segments[i].clone()).collect(),
+    )
 }
 
 fn transfer_browser_path_history_list(
@@ -1298,36 +1115,18 @@ fn display_transfer_browser_home_path(path: &str, home_dir: &str) -> String {
     path
 }
 
-fn expand_transfer_browser_home_path(path: &str, home_dir: &str) -> String {
-    let trimmed = path.trim();
-    let home_dir = normalized_transfer_browser_path(home_dir);
-    if home_dir.is_empty() || home_dir == "." {
-        return normalized_transfer_browser_path(trimmed);
-    }
-    if trimmed == "~" {
-        return home_dir;
-    }
-    if let Some(suffix) = trimmed.strip_prefix("~/") {
-        return normalized_transfer_browser_path(&remote_child_path(&home_dir, suffix));
-    }
-    if let Some(suffix) = trimmed.strip_prefix("~\\") {
-        return normalized_transfer_browser_path(&remote_child_path(&home_dir, suffix));
-    }
-    normalized_transfer_browser_path(trimmed)
-}
-
 #[cfg(test)]
 mod tests {
 
     use super::{
         TransferBrowserPathMetrics, build_transfer_browser_breadcrumbs,
-        collapse_transfer_browser_breadcrumbs, expand_transfer_browser_home_path,
-        transfer_browser_child_directories,
+        collapse_transfer_browser_breadcrumbs, transfer_browser_child_directories,
     };
     use nyaterm_files::sftp::{SftpFileEntry, SftpFileType};
 
     fn entry(name: &str, path: &str, file_type: SftpFileType) -> SftpFileEntry {
         SftpFileEntry {
+            mtp_object: None,
             name: name.to_string(),
             path: path.to_string(),
             file_type,
@@ -1488,44 +1287,6 @@ mod tests {
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
             vec![".hidden", "dir2", "dir10"]
-        );
-    }
-
-    #[test]
-    fn typed_paths_expand_home_and_preserve_unicode_spaces_and_relative_paths() {
-        for (input, expected) in [
-            ("~", "/home/nya"),
-            ("~/中文 folder", "/home/nya/中文 folder"),
-            ("~\\中文 folder", "/home/nya/中文 folder"),
-            (" /var/中文 folder/ ", "/var/中文 folder"),
-            ("../relative dir", "../relative dir"),
-        ] {
-            assert_eq!(
-                expand_transfer_browser_home_path(input, "/home/nya"),
-                expected
-            );
-        }
-        assert_eq!(expand_transfer_browser_home_path("~/dir", ""), "~/dir");
-        assert_eq!(expand_transfer_browser_home_path("~\\dir", ""), "~\\dir");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn typed_windows_paths_preserve_drive_and_unc_roots() {
-        for path in [
-            r"C:\",
-            r"C:\中文 folder",
-            r"\\server\share\",
-            r"\\server\share\中文 folder",
-        ] {
-            assert_eq!(
-                expand_transfer_browser_home_path(path, r"C:\Users\nya"),
-                path
-            );
-        }
-        assert_eq!(
-            expand_transfer_browser_home_path(r"~\中文 folder", r"C:\Users\nya"),
-            r"C:\Users\nya\中文 folder"
         );
     }
 }

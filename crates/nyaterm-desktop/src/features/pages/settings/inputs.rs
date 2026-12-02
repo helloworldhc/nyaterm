@@ -27,12 +27,34 @@ use nyaterm_core::RecordingRotationPolicy;
 
 use crate::models::{
     AiActionEditorField, AiActionListKind, AiInputField, CloudSyncInputField, SettingsTab,
-    TranslateInputField,
 };
 
 impl NyaTermApp {
     /// Rebase existing buffers after a save or rollback without creating inactive inputs.
     pub(in crate::features) fn reset_ai_settings_inputs(&mut self, cx: &mut Context<Self>) {
+        let settings = self.ai.settings_config().external_mcp.clone();
+        for (id, value) in [
+            ("ai.mcp.http-port", settings.http_port.to_string()),
+            (
+                "ai.mcp.http-origins",
+                settings.http_allowed_origins.join("\n"),
+            ),
+        ] {
+            if let Some(input) = self.existing_text_input(id) {
+                input.update(cx, |state, cx| state.set_content_silent(&value, cx));
+            }
+        }
+
+        for (id, value, _) in acp_input_values(self.ai.settings_config()) {
+            if let Some(input) = self.existing_text_input(&id) {
+                input.update(cx, |state, cx| state.set_content_silent(&value, cx));
+            }
+        }
+        let valid = acp_input_values(self.ai.settings_config())
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        self.retain_acp_inputs(&valid);
         let config = self.ai.settings_config().clone();
         for (field, value) in [
             (AiInputField::RequestUserAgent, config.request_user_agent),
@@ -123,14 +145,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         match tab {
-            SettingsTab::General => {
-                self.ensure_text_input(
-                    "settings.android.adb-path",
-                    &self.settings.summary().android_adb_path.clone(),
-                    TextInputSetup::placeholder(rust_i18n::t!("android.bundledAdb")),
-                    cx,
-                );
-            }
+            SettingsTab::General => {}
             SettingsTab::Appearance => self.ensure_appearance_inputs(cx),
             SettingsTab::Interaction => self.ensure_interaction_inputs(cx),
             SettingsTab::Keybindings => self.ensure_keybinding_inputs(cx),
@@ -171,39 +186,29 @@ impl NyaTermApp {
 
     /// The AI Agents tab owns the external-agent registry inputs.
     pub(in crate::features) fn ensure_ai_agent_inputs(&mut self, cx: &mut Context<Self>) {
-        let settings = self.ai.settings_config().clone();
-        for (field, value) in [
-            (
-                AiInputField::CodexExecutable,
-                settings.codex.executable_path.unwrap_or_default(),
-            ),
-            (
-                AiInputField::CodexDefaultModel,
-                settings.codex.default_model.unwrap_or_default(),
-            ),
-            (
-                AiInputField::CodexConfigDirectory,
-                settings.codex.config_directory.unwrap_or_default(),
-            ),
-            (
-                AiInputField::ClaudeExecutable,
-                settings.claude_code.executable_path.unwrap_or_default(),
-            ),
-            (
-                AiInputField::ClaudeDefaultModel,
-                settings.claude_code.default_model.unwrap_or_default(),
-            ),
-            (
-                AiInputField::ClaudeConfigDirectory,
-                settings.claude_code.config_directory.unwrap_or_default(),
-            ),
-        ] {
-            self.ensure_text_input(
-                format!("ai.input.{}", field.input_key()),
-                &value,
-                TextInputSetup::default(),
-                cx,
-            );
+        let settings = self.ai.pending_settings().external_mcp;
+        self.ensure_text_input(
+            "ai.mcp.http-port",
+            &settings.http_port.to_string(),
+            TextInputSetup::default(),
+            cx,
+        );
+        self.ensure_text_input(
+            "ai.mcp.http-origins",
+            &settings.http_allowed_origins.join("\n"),
+            TextInputSetup::multi_line("https://client.example"),
+            cx,
+        );
+
+        let values = acp_input_values(&self.ai.pending_settings());
+        self.retain_acp_inputs(&values.iter().map(|(id, _, _)| id.clone()).collect());
+        for (id, value, secret) in values {
+            let setup = if id.ends_with(".model") {
+                TextInputSetup::placeholder(t!("ai.acp.defaultModel"))
+            } else {
+                secret_input_setup(secret)
+            };
+            self.ensure_text_input(id, &value, setup, cx);
         }
     }
 
@@ -211,40 +216,26 @@ impl NyaTermApp {
     /// here, so a new `*-api-key` or `*-app-key` variant cannot be added to the enum and
     /// silently seed an unmasked input.
     pub(in crate::features) fn ensure_translation_inputs(&mut self, cx: &mut Context<Self>) {
-        let (settings, secret_draft) = self.translation.settings_draft_snapshot();
-        for (field, value) in [
-            (
-                TranslateInputField::DeeplApiKey,
-                secret_draft.deepl_api_key.expose_secret().to_owned(),
-            ),
-            (
-                TranslateInputField::BaiduAppId,
-                settings.baidu_app_id.clone(),
-            ),
-            (
-                TranslateInputField::BaiduAppKey,
-                secret_draft.baidu_app_key.expose_secret().to_owned(),
-            ),
-            (TranslateInputField::AliAppId, settings.ali_app_id.clone()),
-            (
-                TranslateInputField::AliAppKey,
-                secret_draft.ali_app_key.expose_secret().to_owned(),
-            ),
-            (
-                TranslateInputField::YoudaoAppId,
-                settings.youdao_app_id.clone(),
-            ),
-            (
-                TranslateInputField::YoudaoAppKey,
-                secret_draft.youdao_app_key.expose_secret().to_owned(),
-            ),
-        ] {
+        for (field, value) in self.translation.settings_input_values() {
             self.ensure_text_input(
                 format!("translation.input.{}", field.input_key()),
                 &value,
                 secret_input_setup(field.is_secret()),
                 cx,
             );
+        }
+    }
+
+    pub(in crate::features) fn reset_translation_settings_inputs(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        for (field, value) in self.translation.settings_input_values() {
+            if let Some(input) =
+                self.existing_text_input(format!("translation.input.{}", field.input_key()))
+            {
+                input.update(cx, |input, cx| input.set_content_silent(&value, cx));
+            }
         }
     }
 
@@ -819,6 +810,42 @@ impl NyaTermApp {
     }
 }
 
+fn acp_input_values(settings: &nyaterm_core::AiSettings) -> Vec<(String, String, bool)> {
+    let mut values = Vec::new();
+    for profile in nyaterm_core::ai::external_agents::profiles(settings) {
+        for (field, value) in [
+            ("name", profile.name.clone()),
+            ("strategy", profile.strategy.0.clone()),
+            ("executable", profile.executable.clone()),
+            (
+                "args",
+                serde_json::to_string(&profile.args).unwrap_or_else(|_| "[]".into()),
+            ),
+            ("cwd", profile.working_directory.clone().unwrap_or_default()),
+            (
+                "config",
+                profile.config_directory.clone().unwrap_or_default(),
+            ),
+            ("model", profile.default_model.clone().unwrap_or_default()),
+        ] {
+            values.push((format!("ai.agent.{}.{field}", profile.id), value, false));
+        }
+        for env in &profile.environment {
+            values.push((
+                format!("ai.agent.{}.env.{}.name", profile.id, env.id),
+                env.name.clone(),
+                false,
+            ));
+            values.push((
+                format!("ai.agent.{}.env.{}.value", profile.id, env.id),
+                env.value.expose_secret().to_owned(),
+                true,
+            ));
+        }
+    }
+    values
+}
+
 /// Every tab, so the tests below cannot silently miss one that gets added.
 #[cfg(test)]
 pub(in crate::features::pages::settings) const ALL_SETTINGS_TABS: [SettingsTab; 15] = [
@@ -852,7 +879,9 @@ mod tests {
     use crate::entities::{OverlayStore, StartupRestoreStore, UiStoreHandles};
     use crate::features::NyaTermApp;
     use crate::features::sync::CloudSyncLiveState;
-    use crate::models::{AiActionEditorField, AiActionListKind, NavItem, SettingsTab};
+    use crate::models::{
+        AiActionEditorField, AiActionListKind, KeywordHighlightEditorField, NavItem, SettingsTab,
+    };
     use crate::test_support::TestConfigDir;
 
     use super::ALL_SETTINGS_TABS;
@@ -934,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_monitoring_inputs_reset_only_the_five_intervals_and_cancel_restores_them() {
+    fn remote_monitoring_reset_restores_defaults_and_cancel_reverts_draft() {
         let test_dir = TestConfigDir::new("nyaterm-monitor-settings");
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
@@ -945,6 +974,8 @@ mod tests {
             app.settings.set_ascend_npu_monitor_interval(19);
             app.settings.set_process_manager_interval(20);
             app.settings.set_docker_manager_interval(21);
+            app.settings.toggle_remote_stats_show_users();
+            assert!(app.settings.summary().ui_remote_stats_show_users);
             let original = app.settings.summary().clone();
             app.begin_settings_draft(cx);
             app.ensure_settings_tab_inputs(SettingsTab::TerminalGeneral, cx);
@@ -965,7 +996,7 @@ mod tests {
                 assert_eq!(inputs[id].read(cx).value(cx), original_value);
                 assert_ne!(original_value, default_value);
             }
-            app.reset_remote_monitoring_intervals(cx);
+            app.reset_remote_monitoring(cx);
             assert!(app.settings_draft_dirty());
             let mut expected = original.clone();
             expected.ui_remote_stats_interval = 3;
@@ -973,6 +1004,7 @@ mod tests {
             expected.ui_ascend_npu_monitor_interval = 3;
             expected.ui_process_manager_interval = 5;
             expected.ui_docker_manager_interval = 10;
+            expected.ui_remote_stats_show_users = false;
             assert_eq!(*app.settings.summary(), expected);
             for (id, value) in [
                 ("remote-stats", "3"),
@@ -1031,26 +1063,33 @@ mod tests {
             app.ensure_settings_tab_inputs(SettingsTab::AiAgents, cx);
             let baseline = app.ai.settings_config().clone();
             app.reset_text_input("ai.input.request-user-agent", "edited-agent", cx);
-            app.reset_text_input("ai.input.codex-executable", "edited-codex", cx);
+            app.reset_text_input("ai.agent.builtin-codex.executable", "edited-codex", cx);
             app.reset_number_input("ai.number.timeout-ms", "9000", cx);
             app.apply_ai_input(
                 crate::models::AiInputField::RequestUserAgent,
                 "edited-agent".into(),
                 cx,
             );
-            app.apply_ai_input(
-                crate::models::AiInputField::CodexExecutable,
-                "edited-codex".into(),
-                cx,
+            app.apply_acp_profile_input("builtin-codex.executable", "edited-codex".into(), cx);
+            assert_eq!(
+                app.ai.settings_config().external_agents,
+                baseline.external_agents
             );
+            assert_eq!(
+                app.ai.pending_settings().external_agents.as_ref().unwrap()[0].executable,
+                "edited-codex"
+            );
+            assert!(app.settings_draft_dirty());
             app.set_ai_timeout_ms(9000, cx);
             app.cancel_settings(cx);
             assert_eq!(app.ai.settings_config(), &baseline);
             for (id, expected) in [
                 ("ai.input.request-user-agent", baseline.request_user_agent),
                 (
-                    "ai.input.codex-executable",
-                    baseline.codex.executable_path.unwrap_or_default(),
+                    "ai.agent.builtin-codex.executable",
+                    baseline.external_agents.as_ref().unwrap()[0]
+                        .executable
+                        .clone(),
                 ),
             ] {
                 assert_eq!(
@@ -1206,6 +1245,50 @@ mod tests {
             });
         });
         assert_released(&app, vcx, &engine_ids);
+
+        // Adding a keyword rule opens its row, which immediately draws four
+        // inputs. Building only the focused name input causes a debug panic.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.focus_settings_tab(SettingsTab::TerminalGeneral, cx)
+            });
+        });
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.add_keyword_highlight_rule(window, cx))
+        });
+        let rule_id = vcx.update(|_, cx| {
+            app.read(cx)
+                .settings
+                .keyword_config()
+                .rules
+                .last()
+                .expect("the keyword highlight rule was added")
+                .id
+                .clone()
+        });
+        assert_built(
+            &app,
+            vcx,
+            &[
+                &NyaTermApp::keyword_highlight_text_input_id(
+                    &rule_id,
+                    KeywordHighlightEditorField::Name,
+                ),
+                &NyaTermApp::keyword_highlight_text_input_id(
+                    &rule_id,
+                    KeywordHighlightEditorField::Patterns,
+                ),
+                &NyaTermApp::keyword_highlight_text_input_id(
+                    &rule_id,
+                    KeywordHighlightEditorField::ColorDark,
+                ),
+                &NyaTermApp::keyword_highlight_text_input_id(
+                    &rule_id,
+                    KeywordHighlightEditorField::ColorLight,
+                ),
+            ],
+            &[],
+        );
 
         // A freshly added provider credential draws three fields.
         vcx.update(|_, cx| {

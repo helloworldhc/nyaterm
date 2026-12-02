@@ -8,9 +8,7 @@ use super::NyaTermApp;
 use super::ai::AiFullAccessSetting;
 use crate::features::shell::TabMouseActionTarget;
 use crate::models::{ConnectionEditorSelect, HeaderStatusMode};
-use crate::send_command::{
-    SendCommandDataType, SendCommandLineEnding, SendCommandMode, SendCommandTarget,
-};
+use crate::send_command::{SendCommandLineEnding, SendCommandMode};
 use crate::temporary_ssh_link::TemporaryLinkProtocol;
 use gpui::{
     App, AppContext, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -62,6 +60,24 @@ impl SelectRegistry {
 }
 
 impl NyaTermApp {
+    pub(in crate::features) fn dismiss_send_command_selects(
+        &mut self,
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for (id, field) in &self.selects.fields {
+            if id.starts_with(prefix) {
+                field.update(cx, |field, cx| field.dismiss_menu(cx));
+            }
+        }
+    }
+    pub(in crate::features) fn forget_send_command_selects(&mut self, prefix: &str) {
+        self.selects.fields.retain(|id, _| !id.starts_with(prefix));
+        self.selects
+            .subscriptions
+            .retain(|id, _| !id.starts_with(prefix));
+    }
+
     pub(in crate::features) fn dismiss_connection_editor_menus(&mut self, cx: &mut Context<Self>) {
         let fields = self
             .selects
@@ -230,6 +246,12 @@ impl NyaTermApp {
             return;
         };
 
+        if id.starts_with("networktools.") && id.ends_with(".bind") {
+            self.networktools.tftp_draft_mut().bind_address = value.to_string();
+            cx.notify();
+            return;
+        }
+
         if id == "remote.process.sort" {
             use crate::models::RemoteProcessSortKey;
             if let Some(key) = [
@@ -245,6 +267,9 @@ impl NyaTermApp {
             {
                 self.toggle_process_sort(key, cx);
             }
+            return;
+        }
+        if self.change_credential_auth_select(id, value, cx) {
             return;
         }
         if id == "security-otp-algorithm" {
@@ -266,6 +291,10 @@ impl NyaTermApp {
             return;
         }
 
+        if let Some(profile_id) = id.strip_prefix("ai-agent-strategy-") {
+            self.edit_acp_profile(profile_id, "strategy", value.to_owned(), cx);
+            return;
+        }
         if let Some(index) = id.strip_prefix("settings.startup.target.") {
             if let Ok(index) = index.parse::<usize>() {
                 self.set_startup_target(index, value, cx);
@@ -273,16 +302,9 @@ impl NyaTermApp {
             return;
         }
         if id == "connection-editor-kind" {
-            if let Some(kind) = [
-                crate::models::ConnectionKindTab::Ssh,
-                crate::models::ConnectionKindTab::Local,
-                crate::models::ConnectionKindTab::Telnet,
-                crate::models::ConnectionKindTab::Serial,
-                crate::models::ConnectionKindTab::Rdp,
-                crate::models::ConnectionKindTab::Vnc,
-            ]
-            .into_iter()
-            .find(|kind| kind.label() == value)
+            if let Some(kind) = crate::models::ConnectionKindTab::ALL
+                .into_iter()
+                .find(|kind| kind.persistence_id() == value)
             {
                 self.set_connection_editor_kind(kind, cx);
             }
@@ -301,9 +323,47 @@ impl NyaTermApp {
             self.set_ai_provider_protocol(credential_id.to_string(), value.to_string(), cx);
             return;
         }
+        if let Some((tab_id, control)) = crate::features::panels::SendCommandTabId::parse_input(id)
+        {
+            if self.send_command.active_id() != tab_id {
+                return;
+            }
+            match control {
+                "mode-select" => self.set_send_command_mode(
+                    match value {
+                        "byte" => SendCommandMode::Byte,
+                        "packet" => SendCommandMode::Packet,
+                        "character" => SendCommandMode::Character,
+                        _ => SendCommandMode::Line,
+                    },
+                    cx,
+                ),
+                "eol-select" => self.set_send_command_line_ending(
+                    match value {
+                        "none" => SendCommandLineEnding::None,
+                        "cr" => SendCommandLineEnding::Cr,
+                        "lf" => SendCommandLineEnding::Lf,
+                        _ => SendCommandLineEnding::Crlf,
+                    },
+                    cx,
+                ),
+                _ => {}
+            }
+            return;
+        }
         match id {
             "remote.stats.network" => self.select_stats_network_interface(value, cx),
             "appearance-ui-theme" => self.update_appearance_theme(value, cx),
+            "appearance-light-theme" => self.update_system_theme(
+                nyaterm_core::themes::appearance::SystemAppearance::Light,
+                value,
+                cx,
+            ),
+            "appearance-dark-theme" => self.update_system_theme(
+                nyaterm_core::themes::appearance::SystemAppearance::Dark,
+                value,
+                cx,
+            ),
             "appearance-terminal-theme" => {
                 self.set_terminal_theme((value != FOLLOW_UI_THEME_VALUE).then_some(value), cx)
             }
@@ -355,6 +415,9 @@ impl NyaTermApp {
                 nyaterm_core::models::settings::TerminalWrapMode::from_compat_value(value),
                 cx,
             ),
+            "settings.terminal.x11-mode" => {
+                self.set_x11_mode(nyaterm_core::x11::X11Mode::parse(value), cx)
+            }
             "settings.terminal.keep-alive-mode" => match value {
                 "strict" => self.set_terminal_keep_alive_mode("strict", cx),
                 "disabled" => self.set_terminal_keep_alive_mode("disabled", cx),
@@ -450,45 +513,12 @@ impl NyaTermApp {
                 (value != NO_SELECTION_VALUE).then(|| value.to_string()),
                 cx,
             ),
-            "bottom-command-data-select" => {
-                let data_type = match value {
-                    "hex" => SendCommandDataType::Hex,
-                    _ => SendCommandDataType::Text,
-                };
-                self.set_send_command_data_type(data_type, cx);
-            }
-            "bottom-command-mode-select" => {
-                let mode = match value {
-                    "byte" => SendCommandMode::Byte,
-                    "packet" => SendCommandMode::Packet,
-                    "character" => SendCommandMode::Character,
-                    _ => SendCommandMode::Line,
-                };
-                self.set_send_command_mode(mode, cx);
-            }
-            "bottom-command-target-select" => {
-                let target = match value {
-                    "all" => SendCommandTarget::AllCompatible,
-                    value if value.starts_with("group:") => {
-                        SendCommandTarget::Group(value[6..].to_string())
-                    }
-                    _ => SendCommandTarget::Current,
-                };
-                self.set_send_command_target(target, cx);
-            }
-            "bottom-command-eol-select" => {
-                let line_ending = match value {
-                    "none" => SendCommandLineEnding::None,
-                    "cr" => SendCommandLineEnding::Cr,
-                    "lf" => SendCommandLineEnding::Lf,
-                    _ => SendCommandLineEnding::Crlf,
-                };
-                self.set_send_command_line_ending(line_ending, cx);
-            }
             "temporary-link-protocol" => {
                 let protocol = match value {
                     "telnet" => TemporaryLinkProtocol::Telnet,
                     "serial" => TemporaryLinkProtocol::Serial,
+                    "et" => TemporaryLinkProtocol::Et,
+                    "mosh" => TemporaryLinkProtocol::Mosh,
                     _ => TemporaryLinkProtocol::Ssh,
                 };
                 self.set_temporary_link_protocol(protocol, cx);
@@ -525,7 +555,8 @@ impl NyaTermApp {
                 let kind = match value {
                     "codex" => AiAgentKind::Codex,
                     "claude_code" => AiAgentKind::ClaudeCode,
-                    _ => AiAgentKind::Nyaterm,
+                    "nyaterm" => AiAgentKind::Nyaterm,
+                    id => AiAgentKind::Acp(id.to_owned()),
                 };
                 self.set_ai_default_agent(kind, cx);
             }
@@ -554,6 +585,11 @@ impl NyaTermApp {
                     self.request_ai_permission_mode(AiFullAccessSetting::ClaudeCode, mode, cx);
                 }
             }
+            "ai-mcp-activity-client" => self.set_mcp_activity_filter("client", value, cx),
+            "ai-mcp-activity-target" => self.set_mcp_activity_filter("target", value, cx),
+            "ai-mcp-activity-outcome" => self.set_mcp_activity_filter("outcome", value, cx),
+            "ai-mcp-client" => self.set_mcp_config_client(value, cx),
+            "ai-mcp-transport" => self.set_ai_mcp_transport(value, cx),
             "ai-mcp-permission" => {
                 if let Some(mode) = ai_permission_mode(value) {
                     self.request_ai_permission_mode(AiFullAccessSetting::McpHost, mode, cx);
@@ -594,6 +630,22 @@ impl NyaTermApp {
                 }
                 _ => {}
             },
+            "quick-command-editor-execution-mode" => {
+                let mode = match value {
+                    "append" => "append",
+                    "segmented" => "segmented",
+                    _ => "execute",
+                };
+                self.set_quick_command_editor_execution_mode(mode, cx);
+            }
+            "quick-command-editor-segmented-mode" => {
+                let mode = if value == "character" {
+                    nyaterm_core::QuickCommandSegmentedSendMode::Character
+                } else {
+                    nyaterm_core::QuickCommandSegmentedSendMode::Line
+                };
+                self.set_quick_command_editor_segmented_mode(mode, cx);
+            }
             id if id.starts_with("quick-command.variable.") => {
                 if let Some(index) = id
                     .strip_prefix("quick-command.variable.")
@@ -640,6 +692,7 @@ impl NyaTermApp {
                         ConnectionEditorSelect::RdpCertificatePolicy
                     }
                     "connection-editor-rdp-display-mode" => ConnectionEditorSelect::RdpDisplayMode,
+                    "connection-editor-rdp-audio" => ConnectionEditorSelect::RdpAudio,
                     "connection-editor-vnc-security-mode" => {
                         ConnectionEditorSelect::VncSecurityMode
                     }
@@ -655,6 +708,20 @@ impl NyaTermApp {
                     "connection-editor-parity" => ConnectionEditorSelect::Parity,
                     "connection-editor-flow-control" => ConnectionEditorSelect::FlowControl,
                     "connection-editor-stop-bits" => ConnectionEditorSelect::StopBits,
+                    "connection-editor-ftp-passive-mode" => ConnectionEditorSelect::FtpPassiveMode,
+                    "connection-editor-ftp-filename-encoding-mode" => {
+                        ConnectionEditorSelect::FtpFilenameEncodingMode
+                    }
+                    "connection-editor-ftp-filename-encoding" => {
+                        ConnectionEditorSelect::FtpFilenameEncoding
+                    }
+                    "connection-editor-ftp-security-mode" => {
+                        ConnectionEditorSelect::FtpSecurityMode
+                    }
+                    "connection-editor-ftp-tls-version" => ConnectionEditorSelect::FtpTlsVersion,
+                    "connection-editor-browser-open-mode" => {
+                        ConnectionEditorSelect::BrowserOpenMode
+                    }
                     _ => return,
                 };
                 if select == ConnectionEditorSelect::Group

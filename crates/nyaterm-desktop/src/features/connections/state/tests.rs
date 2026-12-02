@@ -922,6 +922,9 @@ fn connection_editor_owner(cx: &TestAppContext) -> ConnectionEditorFeatureState 
         group_select_trigger_bounds: None,
         save_generation: 0,
         save_in_flight: None,
+        test_generation: 0,
+        test_in_flight: None,
+        test_attempt: None,
     };
     owner.begin_edit(connection_editor_state_with_secret_draft());
     owner
@@ -981,6 +984,8 @@ fn connection_editor_new_group_commit_closes_select_and_keeps_pending_parent() {
 fn editing_a_field_clears_a_stale_validation_error() {
     let mut draft = ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         error: Some("SSH host is required".to_string()),
         ..connection_editor_state_with_secret_draft()
@@ -1000,6 +1005,8 @@ fn editing_a_field_clears_a_stale_validation_error() {
 fn set_connection_editor_icon_trims_empty_values_and_clears_error() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         error: Some("stale validation".to_string()),
         ..connection_editor_state_with_secret_draft()
@@ -1026,6 +1033,8 @@ fn set_connection_editor_icon_trims_empty_values_and_clears_error() {
 fn switching_to_no_authentication_preserves_password_and_key_drafts() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         password_id: Some("saved-password".to_string()),
         key_id: Some("key-a".to_string()),
@@ -1074,6 +1083,8 @@ fn set_connection_editor_agent_endpoint_updates_the_authentication_endpoint() {
 fn enabling_allow_all_agent_forwarding_requires_fresh_confirmation() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         agent_allow_all_confirmed: true,
         agent_forwarding_config: nyaterm_core::SshAgentForwardingConfig {
@@ -1098,6 +1109,8 @@ fn enabling_allow_all_agent_forwarding_requires_fresh_confirmation() {
 fn set_connection_editor_group_select_value_clears_group_draft() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         new_group_name: "scratch".to_string(),
         pending_group_name: Some("pending".to_string()),
@@ -1126,6 +1139,8 @@ fn set_connection_editor_group_select_value_clears_group_draft() {
 fn ssh_profile_selection_preserves_explicit_terminal_type() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         terminal_type: Some(SshTerminalType::Ansi),
         ..connection_editor_state_with_secret_draft()
@@ -1158,6 +1173,8 @@ fn ssh_profile_selection_preserves_explicit_terminal_type() {
 fn ssh_algorithm_mode_fills_only_empty_custom_lists_and_clears_presets() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         ssh_algorithm_kex: vec!["future-kex".to_string()],
         ..connection_editor_state_with_secret_draft()
@@ -1195,6 +1212,8 @@ fn ssh_algorithm_custom_edits_preserve_unknown_values_and_order() {
     let second = defaults.kex[1].clone();
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         ssh_algorithm_mode: "custom".to_string(),
         ssh_algorithm_kex: vec!["future-kex".to_string(), first.clone(), second.clone()],
@@ -1258,6 +1277,8 @@ fn recording_edits_preserve_advanced_compatibility_fields() {
     let expected_rotation = RecordingRotationPolicy::Size { max_bytes: 8192 };
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         recording: Some(ConnectionRecordingSettings {
             auto_start: Some(true),
@@ -1322,6 +1343,8 @@ fn editor_tags_trim_deduplicate_remove_and_keep_draft_fields_independent() {
 fn switching_password_sources_preserves_the_direct_password_and_saved_reference() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         password_id: Some("saved-password".to_string()),
         ..connection_editor_state_with_secret_draft()
@@ -1346,6 +1369,8 @@ fn switching_password_sources_preserves_the_direct_password_and_saved_reference(
 fn set_connection_editor_kind_updates_default_ports_and_clears_error() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         port: "22".to_string(),
         error: Some("stale validation".to_string()),
@@ -1362,12 +1387,21 @@ fn set_connection_editor_kind_updates_default_ports_and_clears_error() {
     assert_eq!(editor.port, "23");
     assert_eq!(editor.focused_field, ConnectionEditorField::Name);
     assert_eq!(editor.error, None);
+
+    let mut draft = Some(editor);
+    assert!(set_connection_editor_kind(
+        &mut draft,
+        ConnectionKindTab::Ftp
+    ));
+    assert_eq!(draft.as_ref().unwrap().port, "21");
 }
 
 #[test]
 fn commit_connection_editor_new_group_requires_non_empty_name() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         new_group_name: "  ".to_string(),
         error: None,
@@ -1388,6 +1422,8 @@ fn commit_connection_editor_new_group_requires_non_empty_name() {
 fn commit_connection_editor_new_group_captures_parent_and_clears_draft() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         group_id: Some("parent".to_string()),
         new_group_name: "  staging  ".to_string(),
@@ -1415,6 +1451,8 @@ fn toggle_connection_editor_raw_tcp_preserves_enter_mode() {
     for enter_mode in ["cr", "lf", "crlf"] {
         let mut draft = Some(ConnectionEditorState {
             android_usb: false,
+            android_mtp: false,
+            android_unsupported: false,
             android_screen: Default::default(),
             raw_tcp_cli: false,
             telnet_enter_mode: enter_mode.to_string(),
@@ -1484,6 +1522,8 @@ fn connection_editor_credential_overlay_closes_competing_popups() {
 fn insert_connection_editor_description_newline_only_when_description_focused() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         focused_field: ConnectionEditorField::Description,
         description: "first".to_string(),
@@ -1520,6 +1560,8 @@ fn set_connection_editor_error_updates_active_draft() {
 fn apply_connection_editor_paths_update_field_and_clear_error() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         error: Some("stale validation".to_string()),
         ..connection_editor_state_with_secret_draft()
@@ -1609,6 +1651,8 @@ fn connection_password_input_replaces_or_removes_the_existing_secret_without_tri
     ] {
         let mut draft = ConnectionEditorState {
             android_usb: false,
+            android_mtp: false,
+            android_unsupported: false,
             android_screen: Default::default(),
             kind,
             password_edit: ConnectionPasswordEdit::Keep,
@@ -1653,6 +1697,8 @@ fn stored_password_placeholder_is_fixed_and_disappears_when_deleted_or_replaced(
             for stored in ["short", "a much longer stored ciphertext"] {
                 let draft = ConnectionEditorState {
                     android_usb: false,
+                    android_mtp: false,
+                    android_unsupported: false,
                     android_screen: Default::default(),
                     kind,
                     password_source: ConnectionEditorPasswordSource::Direct,
@@ -1912,6 +1958,11 @@ fn connection_path_pickers_update_existing_inputs_and_preserve_them_on_cancel() 
             true,
             NyaTermApp::prompt_connection_editor_working_dir as PathPicker,
         ),
+        (
+            ConnectionEditorField::RdpCustomDrivePath,
+            true,
+            NyaTermApp::prompt_connection_editor_custom_drive_path as PathPicker,
+        ),
     ] {
         let input = cx.update_entity(&app, |app, _| {
             app.connection_state.editor_fields()[&field].clone()
@@ -1932,6 +1983,9 @@ fn connection_path_pickers_update_existing_inputs_and_preserve_them_on_cancel() 
                 let value = match field {
                     ConnectionEditorField::ShellPath => draft.shell_path,
                     ConnectionEditorField::WorkingDir => draft.working_dir,
+                    ConnectionEditorField::RdpCustomDrivePath => {
+                        draft.rdp_redirection.custom_drive_path.clone()
+                    }
                     _ => unreachable!(),
                 };
                 assert_eq!(value, selected.display().to_string());
@@ -2386,6 +2440,7 @@ fn saved_connection(
         auth: None,
         recording: None,
         ssh_algorithms: None,
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         ssh_profile: Default::default(),
         terminal_type: None,
@@ -2413,8 +2468,12 @@ fn group(id: &str, name: &str, parent_id: Option<&str>, sort_order: i32) -> Grou
 
 fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
     ConnectionEditorState {
+        et: Default::default(),
+        mosh: Default::default(),
         defaults_mode: false,
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         id: Some("conn".to_string()),
         kind: ConnectionKindTab::Ssh,
@@ -2430,13 +2489,26 @@ fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
         pending_group_parent_id: None,
         host: "example.test".to_string(),
         port: "22".to_string(),
+        browser_url: String::new(),
+        browser_open_mode: "auto".to_string(),
+        browser_allow_invalid_certificates: false,
         username: "root".to_string(),
         domain: String::new(),
         auth_mode: "password".to_string(),
+        ftp_initial_directory: String::new(),
+        ftp_local_initial_directory: String::new(),
+        ftp_passive_mode: "auto".to_string(),
+        ftp_filename_encoding_mode: "auto".to_string(),
+        ftp_filename_encoding: "UTF-8".to_string(),
+        ftp_ascii_mode: false,
+        ftp_security_mode: "none".to_string(),
+        ftp_tls_version: "auto".to_string(),
+        ftp_connect_timeout_ms: "15000".to_string(),
         rdp_backend: "builtin".to_string(),
         rdp_security: Default::default(),
         rdp_display: Default::default(),
         rdp_clipboard: Default::default(),
+        rdp_redirection: Default::default(),
         rdp_reconnect: Default::default(),
 
         vnc_security: Default::default(),
@@ -2445,6 +2517,7 @@ fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
         vnc_reconnect: Default::default(),
         vnc_shared: true,
         vnc_view_only: false,
+        spice: Default::default(),
         password_source: ConnectionEditorPasswordSource::Direct,
         password_id: None,
         account_id: None,
@@ -2468,10 +2541,13 @@ fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
         agent_forwarding_config: Default::default(),
         agent_allow_all_confirmed: false,
         agent_forwarding_endpoint_index: 0,
+        agent_auth_policy: Default::default(),
+        agent_picker_purpose: Default::default(),
         agent_preview: None,
         agent_preview_loading: false,
         backspace_mode: "del".to_string(),
         encoding: "global".to_string(),
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         ssh_profile: Default::default(),
         terminal_type: None,
@@ -2570,6 +2646,8 @@ fn network_proxy_editor(id: &str) -> NetworkProxyEditorState {
 fn raw_tcp_toggle_retains_telnet_keepalive_configuration() {
     let mut draft = Some(ConnectionEditorState {
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         raw_tcp_cli: false,
         telnet_keep_alive_interval_secs: "45".into(),
@@ -2751,6 +2829,91 @@ fn mstsc_backend_selection_and_switching_preserve_other_rdp_settings() {
     assert_eq!(draft.rdp_display, display);
     assert_eq!(draft.rdp_reconnect, reconnect);
     assert!(draft.password == password);
+}
+
+#[test]
+fn rdp_graphics_switch_preserves_display_settings_and_saved_request() {
+    let mut editor = connection_editor_state_with_secret_draft();
+    editor.kind = ConnectionKindTab::Rdp;
+    assert!(!editor.rdp_display.graphics_pipeline);
+    let original = editor.rdp_display.clone();
+    let mut draft = Some(editor);
+    assert!(toggle_connection_editor_flag(
+        &mut draft,
+        ConnectionEditorToggle::RdpGraphicsPipeline
+    ));
+    let enabled = draft.as_ref().unwrap().rdp_display.clone();
+    assert!(enabled.graphics_pipeline);
+    let saved = serde_json::to_value(&enabled).unwrap();
+    let loaded: nyaterm_core::RdpDisplaySettings = serde_json::from_value(saved).unwrap();
+    assert_eq!(loaded, enabled);
+    assert!(toggle_connection_editor_flag(
+        &mut draft,
+        ConnectionEditorToggle::RdpGraphicsPipeline
+    ));
+    assert_eq!(draft.unwrap().rdp_display, original);
+}
+
+#[test]
+fn rdp_local_resource_switches_update_draft_and_clipboard_mode() {
+    let mut editor = connection_editor_state_with_secret_draft();
+    editor.kind = ConnectionKindTab::Rdp;
+    let mut draft = Some(editor);
+
+    for flag in [
+        ConnectionEditorToggle::RdpRedirectDrives,
+        ConnectionEditorToggle::RdpRedirectPrinters,
+        ConnectionEditorToggle::RdpRedirectPorts,
+        ConnectionEditorToggle::RdpRedirectSmartcards,
+        ConnectionEditorToggle::RdpRedirectMicrophone,
+    ] {
+        assert!(toggle_connection_editor_flag(&mut draft, flag));
+    }
+    let editor = draft.as_ref().expect("draft remains open");
+    assert!(editor.rdp_redirection.drives);
+    assert!(editor.rdp_redirection.printers);
+    assert!(editor.rdp_redirection.ports);
+    assert!(editor.rdp_redirection.smartcards);
+    assert!(editor.rdp_redirection.microphone);
+    assert!(
+        editor.rdp_redirection.clipboard,
+        "clipboard stays on by default"
+    );
+
+    assert!(toggle_connection_editor_flag(
+        &mut draft,
+        ConnectionEditorToggle::RdpRedirectClipboard
+    ));
+    let editor = draft.as_ref().expect("draft remains open");
+    assert!(!editor.rdp_redirection.clipboard);
+    assert_eq!(editor.rdp_clipboard.mode, "disabled");
+
+    assert!(toggle_connection_editor_flag(
+        &mut draft,
+        ConnectionEditorToggle::RdpRedirectClipboard
+    ));
+    let editor = draft.as_ref().expect("draft remains open");
+    assert!(editor.rdp_redirection.clipboard);
+    assert_eq!(editor.rdp_clipboard.mode, "text-and-files");
+
+    // The custom-directory checkbox clears a configured path on toggle-off.
+    draft
+        .as_mut()
+        .expect("draft remains open")
+        .rdp_redirection
+        .custom_drive_path = "a custom directory".into();
+    assert!(toggle_connection_editor_flag(
+        &mut draft,
+        ConnectionEditorToggle::RdpCustomDriveToggled
+    ));
+    assert!(
+        draft
+            .as_ref()
+            .expect("draft remains open")
+            .rdp_redirection
+            .custom_drive_path
+            .is_empty()
+    );
 }
 
 #[test]
@@ -3391,4 +3554,26 @@ fn a_new_rate_preserves_a_new_serial_connection_name() {
     editor.name = "Stepper bench".to_string();
     set_connection_editor_field_text(editor, ConnectionEditorField::BaudRate, "57600".into());
     assert_eq!(editor.name, "Stepper bench");
+}
+
+#[test]
+fn gm_preset_replaces_lists_and_uses_existing_custom_mode() {
+    let mut draft = Some(connection_editor_state_with_secret_draft());
+    assert!(set_connection_editor_select_value(
+        &mut draft,
+        ConnectionEditorSelect::SshAlgorithmMode,
+        Some("gm".into()),
+    ));
+    let editor = draft.as_ref().unwrap();
+    assert_eq!(editor.ssh_algorithm_mode, "custom");
+    assert_eq!(editor.ssh_algorithm_kex, ["sm2-sm3"]);
+    assert_eq!(editor.ssh_algorithm_ciphers, ["sm4-ctr"]);
+    assert_eq!(editor.ssh_algorithm_macs, ["hmac-sm3"]);
+    assert_eq!(editor.ssh_algorithm_host_keys, ["sm2"]);
+    assert!(set_connection_editor_select_value(
+        &mut draft,
+        ConnectionEditorSelect::SshAlgorithmMode,
+        Some("custom".into()),
+    ));
+    assert_eq!(draft.unwrap().ssh_algorithm_kex, ["sm2-sm3"]);
 }

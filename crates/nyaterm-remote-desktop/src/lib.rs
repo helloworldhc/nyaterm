@@ -1,15 +1,20 @@
 pub mod activex;
 mod certificate;
-mod clipboard;
+pub mod clipboard;
 mod frame;
 mod heartbeat;
 mod helper_process;
 mod input;
 mod ipc;
 pub mod pixel_memory;
+pub mod presentation;
+pub mod probe;
 mod protocol;
+pub mod rdp_probe;
 mod session;
+pub mod spice;
 mod vnc;
+pub mod vnc_helper_probe;
 pub mod vnc_trust;
 
 pub use certificate::{
@@ -35,19 +40,23 @@ pub use ipc::{
 pub use protocol::{
     CommittedTextError, CursorPosition, CursorShape, CursorVisibility, MAX_COMMITTED_TEXT_BYTES,
     MAX_VNC_CLIPBOARD_TEXT_BYTES, MAX_VNC_FRAMEBUFFER_HEIGHT, MAX_VNC_FRAMEBUFFER_WIDTH,
-    MAX_VNC_INPUT_BATCH, PROTOCOL_VERSION, PixelFormat, QueueWaker, RdpBackend, RdpCapability,
-    RdpCertificatePolicy, RdpCertificateRequest, RdpCertificateResponse, RdpClipboardConfig,
-    RdpClipboardMode, RdpClipboardTransferProgress, RdpClipboardTransferStatus, RdpControlMessage,
-    RdpDisplayConfig, RdpDisplayMetrics, RdpDisplayMode, RdpError, RdpErrorKind, RdpFrameEvent,
-    RdpInputEvent, RdpPointerButton, RdpReconnectConfig, RdpRuntimeEvent, RdpServerCapabilities,
+    MAX_VNC_INPUT_BATCH, PROTOCOL_VERSION, PixelFormat, QueueWaker, RDP_ALL_DRIVES, RdpAudioMode,
+    RdpBackend, RdpCapability, RdpCertificatePolicy, RdpCertificateRequest, RdpCertificateResponse,
+    RdpClipboardConfig, RdpClipboardMode, RdpClipboardTransferProgress, RdpClipboardTransferStatus,
+    RdpControlMessage, RdpDisplayConfig, RdpDisplayMetrics, RdpDisplayMode, RdpError, RdpErrorKind,
+    RdpFrameEvent, RdpInputEvent, RdpPointerButton, RdpReconnectConfig, RdpRedirectRequest,
+    RdpRedirectResponse, RdpRedirectionConfig, RdpRuntimeEvent, RdpServerCapabilities,
     RdpSessionConfig, RdpSessionDrain, RdpSessionState, RemoteCursorEvent, RemoteDesktopError,
     RemoteDesktopErrorCategory, RemoteDesktopViewState, RemoteFrameEvent, RemotePoint,
-    RemotePointerButton, RemotePointerEvent, RemoteWheelAxis, VncClipboardConfig,
-    VncControlMessage, VncDisplayConfig, VncError, VncErrorKind, VncInputEvent, VncReconnectConfig,
-    VncRuntimeEvent, VncScaleMode, VncSecurityConfig, VncSecurityMode, VncServerCapabilities,
-    VncServerKeyRequest, VncSessionConfig, VncSessionDrain, VncSessionState, parse_rdp_backend,
-    parse_rdp_certificate_policy, parse_rdp_clipboard_mode, parse_rdp_display_mode,
-    parse_vnc_scale_mode, parse_vnc_security_mode, validate_committed_text,
+    RemotePointerButton, RemotePointerEvent, RemoteWheelAxis, VNC_PROTOCOL_VERSION,
+    VncClipboardConfig, VncControlMessage, VncDisplayConfig, VncError, VncErrorKind, VncInputEvent,
+    VncReconnectConfig, VncRuntimeEvent, VncScaleMode, VncSecurityConfig, VncSecurityMode,
+    VncServerCapabilities, VncServerKeyRequest, VncSessionConfig, VncSessionDrain, VncSessionState,
+    parse_rdp_audio_mode, parse_rdp_backend, parse_rdp_certificate_policy,
+    parse_rdp_clipboard_mode, parse_rdp_display_mode, parse_rdp_drive_letters,
+    parse_vnc_scale_mode, parse_vnc_security_mode, toggle_rdp_drive_letter,
+    validate_committed_text,
 };
 pub use session::{RdpSessionManager, resolve_helper_path};
-pub use vnc::{VncSessionManager, validate_vnc_config};
+pub use spice::probe::probe_spice_connection;
+pub use vnc::{VncSessionManager, resolve_vnc_helper_path, validate_vnc_config};

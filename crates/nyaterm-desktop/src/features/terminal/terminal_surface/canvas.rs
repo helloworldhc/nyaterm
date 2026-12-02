@@ -1,3 +1,7 @@
+use nyaterm_terminal_gpui::gutter::{
+    TerminalTimestampFormatter, terminal_gutter_labels, terminal_gutter_row_count,
+    terminal_timestamp_format_width_chars,
+};
 use rust_i18n::t;
 
 use std::collections::HashMap;
@@ -11,19 +15,13 @@ use nyaterm_terminal::{TerminalScreen, TerminalSnapshot};
 use nyaterm_ui::{NyaContextMenu, NyaCopy, NyaPaste, NyaSelectAll};
 
 use crate::features::NyaTermApp;
-use crate::features::formatting::{
-    TerminalTimestampFormatter, terminal_gutter_labels, terminal_gutter_row_count,
-    terminal_timestamp_format_width_chars,
-};
 use crate::features::terminal::terminal_runtime::TerminalMouseReportRequest;
 use crate::features::terminal::terminal_selection_runtime::{
     terminal_bounds_tracker, terminal_gutter_metrics,
 };
-use crate::features::terminal::{
-    TERMINAL_KEY_CONTEXT, TerminalControlC, TerminalShiftTab, TerminalTab,
-};
+use crate::features::terminal::{TERMINAL_KEY_CONTEXT, TerminalShiftTab, TerminalTab};
 use crate::models::{
-    SessionLaunchConfig, TerminalPerformanceMode, TerminalPerformanceOverlay, TerminalSearchMode,
+    SessionLaunchConfig, TerminalPerformanceMode, TerminalPerformanceOverlay,
     terminal_action_link_matcher_key, terminal_expensive_interactions_enabled,
 };
 use crate::terminal::{NyaTerminalElement, TerminalGridSelection, TerminalLineDecorations};
@@ -36,6 +34,9 @@ use nyaterm_terminal_gpui::decorations::{
     terminal_action_links_have_ranges_for_snapshot, terminal_line_decorations_cache_key,
     terminal_line_decorations_needed, terminal_snapshot_absolute_range,
 };
+
+#[cfg(test)]
+mod character_input_tests;
 
 fn terminal_shell_placeholder_snapshot() -> std::sync::Arc<TerminalSnapshot> {
     static SNAPSHOT: std::sync::OnceLock<std::sync::Arc<TerminalSnapshot>> =
@@ -70,21 +71,6 @@ impl NyaTermApp {
         }
     }
 
-    fn terminal_control_c_key_event() -> KeyDownEvent {
-        KeyDownEvent {
-            keystroke: gpui::Keystroke {
-                modifiers: gpui::Modifiers {
-                    control: true,
-                    ..gpui::Modifiers::default()
-                },
-                key: "c".to_string(),
-                key_char: Some("c".to_string()),
-            },
-            is_held: false,
-            prefer_character_input: false,
-        }
-    }
-
     fn handle_terminal_surface_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -94,7 +80,40 @@ impl NyaTermApp {
         if !self.terminal.input.focus.is_focused(window) {
             return;
         }
-        self.mark_user_activity();
+
+        if self.handle_terminal_local_mode_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.prefer_character_input
+            && event
+                .keystroke
+                .key_char
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+        {
+            if self
+                .terminal
+                .local_mode
+                .is_active_for(self.session.active_id())
+            {
+                cx.stop_propagation();
+                return;
+            }
+            // Windows must translate this key into text (including AltGr/dead keys).
+            // Consuming it here prevents WM_CHAR; encoding key_char here would
+            // bypass composition. Text commits have no physical Kitty key release.
+            if let Some(id) = self.session.active_id_owned() {
+                let mut targets = self.sync_peer_session_ids(&id);
+                targets.push(id);
+                for id in targets {
+                    if let Some(view) = self.terminal.view.views.get_mut(&id) {
+                        view.pressed_keys.remove(&event.keystroke.key);
+                    }
+                }
+            }
+            return;
+        }
         let smart_input_selection = self
             .terminal
             .selection
@@ -124,6 +143,23 @@ impl NyaTermApp {
             return;
         }
         if self.handle_global_shortcut(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && event.keystroke.key.eq_ignore_ascii_case("c")
+            && self.cancel_active_terminal_zmodem(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if self
+            .terminal
+            .local_mode
+            .is_active_for(self.session.active_id())
+        {
             cx.stop_propagation();
             return;
         }
@@ -314,7 +350,8 @@ impl NyaTermApp {
         let timestamp_format = self.settings.summary().terminal_timestamp_format.clone();
         let timestamp_width_chars = terminal_timestamp_format_width_chars(&timestamp_format);
         let timestamp_formatter = TerminalTimestampFormatter::new(&timestamp_format);
-        let gutter_enabled = show_line_numbers || show_timestamps;
+        let show_command_blocks = self.settings.summary().terminal_show_command_blocks;
+        let gutter_enabled = show_command_blocks || show_line_numbers || show_timestamps;
         // Prefer remote cursor visibility/shape from the terminal model; settings
         // supply the default paint style when the model reports a block cursor.
         let remote_cursor_visible = snapshot.cursor.visible
@@ -338,6 +375,12 @@ impl NyaTermApp {
         let terminal_selection = is_active
             .then_some(self.terminal.selection.selection)
             .flatten();
+        let local_mode_cursor = self
+            .terminal
+            .local_mode
+            .is_active_for(Some(session_id.as_str()))
+            .then_some(self.terminal.local_mode.cursor);
+        let local_mode_active = local_mode_cursor.is_some();
         let (
             line_decorations,
             search_mapping_duration,
@@ -369,7 +412,6 @@ impl NyaTermApp {
             let search_matches = if render_profile.enhanced_decorations_enabled()
                 && is_active
                 && self.terminal.search.open
-                && self.terminal.search.mode == TerminalSearchMode::Buffer
             {
                 self.terminal_buffer_matches().unwrap_or_default()
             } else {
@@ -404,25 +446,22 @@ impl NyaTermApp {
                         .push((search_match.start_col, search_match.end_col));
                 }
             }
-            for (match_index, search_match) in search_matches.iter().enumerate() {
-                let abs = search_match.line_index;
-                if abs < abs_start || abs >= abs_end {
-                    continue;
-                }
-                let view_row = abs - abs_start;
-                let range = (search_match.start_col, search_match.end_col);
-                search_ranges_by_line
-                    .entry(view_row)
-                    .or_default()
-                    .push(range);
-                if active_range
-                    .as_ref()
-                    .is_some_and(|range| range.contains(&match_index))
-                {
-                    active_search_ranges_by_line
-                        .entry(view_row)
-                        .or_default()
-                        .push(range);
+            if is_active
+                && self.terminal.search.open
+                && render_profile.enhanced_decorations_enabled()
+            {
+                let highlights = self.terminal_find_highlights();
+                for hit in crate::features::terminal::terminal_search_runtime::terminal_matches_in_absolute_range(&highlights,abs_start..abs_end) {search_ranges_by_line.entry(hit.line_index-abs_start).or_default().push((hit.start_col,hit.end_col));}
+                if let Some(active) = active_range.and_then(|range| search_matches.get(range)) {
+                    for hit in active
+                        .iter()
+                        .filter(|hit| (abs_start..abs_end).contains(&hit.line_index))
+                    {
+                        active_search_ranges_by_line
+                            .entry(hit.line_index - abs_start)
+                            .or_default()
+                            .push((hit.start_col, hit.end_col));
+                    }
                 }
             }
             let search_mapping_duration = search_stage_started_at.elapsed();
@@ -494,16 +533,27 @@ impl NyaTermApp {
                 timestamp_width_chars,
                 show_line_numbers,
                 line_number_digits,
+                show_command_blocks,
             );
             let ts_w = gutter_metrics.timestamp_width;
             let ln_w = gutter_metrics.line_number_width;
             let mut gutter = div()
+                .relative()
+                .w(px(gutter_metrics.total_width()))
                 .flex()
                 .flex_col()
                 .flex_none()
-                .mr(px(10.))
-                .border_r_1()
-                .border_color(rgb(palette.border));
+                .when(show_command_blocks, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .right(px(10.0))
+                            .top_0()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(rgb(palette.border)),
+                    )
+                });
             let gutter_row_count = terminal_gutter_row_count(snapshot.as_ref());
             for line_index in 0..line_count.min(gutter_row_count) {
                 let snapshot_row = snapshot.row(line_index);
@@ -524,13 +574,13 @@ impl NyaTermApp {
                         .line_height(px(cell_h))
                         .gap(px(gutter_metrics.gap_width))
                         .flex_none()
-                        .pr(px(8.))
+                        .pr(px(gutter_metrics.trailing_padding_width))
                         .text_color(rgb(palette.text_dimmed))
                         .font(terminal_gpui_font.clone())
                         .font_weight(FontWeight(
                             self.settings.summary().terminal_font_weight as f32,
                         ))
-                        .text_size(px(self.settings.summary().terminal_font_size as f32))
+                        .text_size(px(self.effective_terminal_font_size() as f32))
                         .when(show_timestamps, |this| {
                             this.child(div().w(px(ts_w)).flex_none().child(labels.timestamp))
                         })
@@ -585,7 +635,7 @@ impl NyaTermApp {
                 cell_h,
                 palette,
                 terminal_font_family.clone(),
-                self.settings.summary().terminal_font_size as f32,
+                self.effective_terminal_font_size() as f32,
                 self.settings.summary().terminal_font_weight as f32,
                 self.settings.summary().terminal_font_weight_bold as f32,
             );
@@ -593,6 +643,7 @@ impl NyaTermApp {
                 .with_bold_default_foreground(self.settings.summary().bold_default_foreground)
                 .with_minimum_contrast_ratio(self.settings.terminal_minimum_contrast_ratio())
                 .with_selection(terminal_selection.map(TerminalGridSelection::from_selection))
+                .with_local_mode_cursor(local_mode_cursor)
                 .with_font_fallbacks(terminal_font_fallbacks.clone());
             if let Some(cache) = layout_cache {
                 grid = grid.with_layout_cache(cache);
@@ -613,7 +664,7 @@ impl NyaTermApp {
                 cell_h,
                 palette,
                 terminal_font_family.clone(),
-                self.settings.summary().terminal_font_size as f32,
+                self.effective_terminal_font_size() as f32,
                 self.settings.summary().terminal_font_weight as f32,
                 self.settings.summary().terminal_font_weight_bold as f32,
             );
@@ -621,6 +672,7 @@ impl NyaTermApp {
                 .with_bold_default_foreground(self.settings.summary().bold_default_foreground)
                 .with_minimum_contrast_ratio(self.settings.terminal_minimum_contrast_ratio())
                 .with_selection(terminal_selection.map(TerminalGridSelection::from_selection))
+                .with_local_mode_cursor(local_mode_cursor)
                 .with_font_fallbacks(terminal_font_fallbacks.clone());
             if let Some(cache) = layout_cache {
                 grid = grid.with_layout_cache(cache);
@@ -691,14 +743,26 @@ impl NyaTermApp {
             .metadata(&session_id)
             .map(|metadata| terminal_canvas_session_kind_label(&metadata.launch_config))
             .unwrap_or("Local");
-        let (drop_title, drop_hint) = nyaterm_core::terminal_drop_overlay_copy(drop_session_kind);
+        let (drop_title, drop_hint) = if matches!(drop_session_kind, "Local" | "local" | "LocalPty")
+        {
+            (
+                t!("terminal.dropOverlayTitleLocal"),
+                t!("terminal.dropOverlayHintLocal"),
+            )
+        } else {
+            (
+                t!("terminal.dropOverlayTitleUpload"),
+                t!("terminal.dropOverlayHintZmodem"),
+            )
+        };
         let context_menu_enabled = !session_id.is_empty()
             && self
                 .settings
                 .summary()
                 .interaction_terminal_right_click_action
                 == nyaterm_core::TerminalRightClickAction::Menu
-            && (!terminal_mouse_reporting
+            && (local_mode_active
+                || !terminal_mouse_reporting
                 || self.settings.summary().interaction_mouse_events_require_alt);
         let context_menu_app = cx.entity().downgrade();
         let context_menu_session_id = session_id.clone();
@@ -706,6 +770,7 @@ impl NyaTermApp {
         // Menus and terminal chrome inherit the UI typography. Terminal text
         // surfaces set their own font so it cannot leak into popup labels.
         let canvas = div()
+            .debug_selector(|| format!("terminal-canvas-{session_id}"))
             .flex_1()
             .h_full()
             .min_h_0()
@@ -725,10 +790,6 @@ impl NyaTermApp {
                     }))
                     .on_action(cx.listener(|this, _: &TerminalShiftTab, window, cx| {
                         let event = this.terminal_tab_key_event(true);
-                        this.handle_terminal_surface_key_down(&event, window, cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &TerminalControlC, window, cx| {
-                        let event = NyaTermApp::terminal_control_c_key_event();
                         this.handle_terminal_surface_key_down(&event, window, cx);
                     }))
                     .on_action(cx.listener(|this, _: &NyaCopy, window, cx| {
@@ -757,7 +818,6 @@ impl NyaTermApp {
                             && this.send_terminal_key_release_event(event, cx)
                         {
                             cx.stop_propagation();
-                            this.mark_user_activity();
                         }
                     }))
                     // Empty-workspace bootstrap actions stay available when no session is selected.
@@ -866,6 +926,14 @@ impl NyaTermApp {
                                             this.activate_workspace_pane(session_id.clone(), cx);
                                             window.focus(&this.terminal.input.focus, cx);
                                             this.close_action_link_menu(cx);
+                                            if this.handle_terminal_local_mode_mouse_down(
+                                                Some(session_id.as_str()),
+                                                event,
+                                                cx,
+                                            ) {
+                                                cx.stop_propagation();
+                                                return;
+                                            }
                                             this.terminal.selection.block_gesture = None;
                                             this.terminal.selection.suppress_action_link_click = false;
                                             let mods = event.modifiers;
@@ -894,6 +962,7 @@ impl NyaTermApp {
                                     cx.listener(
                                         move |this, event: &gpui::MouseDownEvent, window, cx| {
                                             this.activate_workspace_pane(session_id.clone(), cx);
+                                            this.clear_terminal_context_word();
                                             window.focus(&this.terminal.input.focus, cx);
                                             if let Some(cell) = this
                                                 .point_to_terminal_cell_for_session(
@@ -927,7 +996,11 @@ impl NyaTermApp {
                                                     this.clear_terminal_selection(cx);
                                                 }
                                                 nyaterm_core::TerminalRightClickAction::Menu => {
-                                                    this.prepare_terminal_context_menu(cx);
+                                                    this.prepare_terminal_context_menu(
+                                                        &session_id,
+                                                        event.position,
+                                                        cx,
+                                                    );
                                                 }
                                                 nyaterm_core::TerminalRightClickAction::None => {}
                                             }
@@ -982,6 +1055,10 @@ impl NyaTermApp {
                                         window.focus(&this.terminal.input.focus, cx);
                                         let modifiers = event.modifiers();
                                         if let ClickEvent::Mouse(mouse) = event
+                                            && !this
+                                                .terminal
+                                                .local_mode
+                                                .is_active_for(Some(session_id.as_str()))
                                             && !this.terminal.selection.confirm_block_drag(mouse.up.position)
                                         {
                                             this.clear_terminal_selection(cx);
@@ -1009,6 +1086,10 @@ impl NyaTermApp {
                                             }
                                         }
                                         if this.terminal.selection.selection.is_none()
+                                            && !this
+                                                .terminal
+                                                .local_mode
+                                                .is_active_for(Some(session_id.as_str()))
                                             && this.shell.status() != "terminal focused"
                                         {
                                             this.shell.set_status("terminal focused".to_string());
@@ -1097,6 +1178,31 @@ impl NyaTermApp {
                                             ),
                                     )
                                 })
+                                .when(local_mode_active, |this| {
+                                    this.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "terminal-local-mode-{session_id}"
+                                            )))
+                                            .absolute()
+                                            .right(px(8.))
+                                            .top(px(4.))
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(|this, _, _, cx| this.exit_terminal_local_mode(cx)))
+                                            .rounded_md()
+                                            .bg(rgba((palette.link << 8) | 0xd9))
+                                            .px_2()
+                                            .py(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight(700.))
+                                                    .text_color(rgb(palette.terminal_bg))
+                                                    .child(t!("terminalCtx.localModeBadge")),
+                                            ),
+                                    )
+                                })
                                 .when(show_sync_action_overlay, |this| {
                                     let pause_session_id = output_session_id.clone();
                                     let leave_session_id = output_session_id.clone();
@@ -1108,7 +1214,7 @@ impl NyaTermApp {
                                         )))
                                         .absolute()
                                         .right(px(8.))
-                                        .top(px(4.))
+                                        .top(if local_mode_active { px(32.) } else { px(4.) })
                                         .flex()
                                         .items_center()
                                         .gap_1()
@@ -1354,11 +1460,15 @@ fn terminal_canvas_session_kind_label(config: &SessionLaunchConfig) -> &'static 
     match config {
         SessionLaunchConfig::Local(_) => "Local",
         SessionLaunchConfig::Ssh(_) => "SSH",
+        SessionLaunchConfig::Et(_) => "ET",
+        SessionLaunchConfig::Mosh(_) => "Mosh",
         SessionLaunchConfig::Telnet(config) if config.raw_tcp => "Raw TCP",
         SessionLaunchConfig::Telnet(_) => "Telnet",
         SessionLaunchConfig::Serial(_) => "Serial",
         SessionLaunchConfig::Rdp(_) => "RDP",
         SessionLaunchConfig::Vnc(_) => "VNC",
+        SessionLaunchConfig::Spice(_) => "SPICE",
+        SessionLaunchConfig::Ftp(_) => "FTP",
         SessionLaunchConfig::AdbShell(_)
         | SessionLaunchConfig::AdbFiles(_)
         | SessionLaunchConfig::AdbScreen(_) => "Android",
@@ -1488,8 +1598,200 @@ mod tests {
         assert_terminal_shortcut_dispatch(&HashMap::new(), chord, TestShortcutEffect::Navigation);
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct ClipboardDispatchCase {
+        selection: Option<crate::models::TerminalSelection>,
+        foreign_selection: bool,
+        pending_selection: bool,
+        ime: bool,
+        protocol: &'static str,
+        clipboard: Option<&'static str>,
+        copied: Option<&'static str>,
+        expected: &'static [u8],
+        repeat: bool,
+        reset: bool,
+        review: bool,
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_defaults_and_reset_preserve_native_bytes() {
+        for (chord, expected) in [
+            ("ctrl-c", b"\x03".as_slice()),
+            ("ctrl-v", b"\x16".as_slice()),
+        ] {
+            for reset in [false, true] {
+                let overrides = if reset {
+                    clipboard_overrides()
+                } else {
+                    HashMap::new()
+                };
+                assert_terminal_shortcut_dispatch(
+                    &overrides,
+                    chord,
+                    TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                        expected,
+                        reset,
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+    }
+
+    fn clipboard_overrides() -> HashMap<String, String> {
+        HashMap::from([
+            ("terminal.copy".into(), "ctrl+c".into()),
+            ("terminal.paste".into(), "ctrl+v".into()),
+        ])
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_c_copies_linear_multiline_and_block_selections() {
+        use crate::models::{TerminalBufferCellPos, TerminalSelection};
+        use nyaterm_terminal::selection::TerminalSelectionMode;
+        let linear = TerminalSelection::from_range(
+            TerminalBufferCellPos::new(0, 0),
+            TerminalBufferCellPos::new(0, 8),
+        );
+        let multiline = TerminalSelection::from_range(
+            TerminalBufferCellPos::new(0, 0),
+            TerminalBufferCellPos::new(1, 3),
+        );
+        let block = TerminalSelection {
+            mode: TerminalSelectionMode::Block,
+            ..multiline
+        };
+        for (selection, copied) in [
+            (linear, "root@host"),
+            (multiline, "root@host:~# ls\nnext"),
+            (block, "root\nnext"),
+        ] {
+            for protocol in ["", "\x1b[?1049h", "\x1b[>3u"] {
+                assert_terminal_shortcut_dispatch(
+                    &clipboard_overrides(),
+                    "ctrl-c",
+                    TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                        selection: Some(selection),
+                        copied: Some(copied),
+                        protocol,
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_c_empty_or_other_session_selection_falls_back() {
+        use crate::models::{TerminalBufferCellPos, TerminalSelection};
+        use nyaterm_terminal::selection::TerminalSelectionMode;
+        let anchor = TerminalSelection::with_anchor(TerminalBufferCellPos::new(0, 0));
+        let mut block = TerminalSelection {
+            mode: TerminalSelectionMode::Block,
+            ..anchor
+        };
+        block.head.position.line = 1;
+        let selected = TerminalSelection::from_range(
+            TerminalBufferCellPos::new(0, 0),
+            TerminalBufferCellPos::new(0, 8),
+        );
+        for (selection, foreign_selection) in [
+            (None, false),
+            (Some(anchor), false),
+            (Some(block), false),
+            (Some(selected), true),
+        ] {
+            assert_terminal_shortcut_dispatch(
+                &clipboard_overrides(),
+                "ctrl-c",
+                TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                    selection,
+                    foreign_selection,
+                    expected: b"\x03",
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_c_pending_selection_is_consumed_without_native_input() {
+        use crate::models::{TerminalBufferCellPos, TerminalSelection};
+        assert_terminal_shortcut_dispatch(
+            &clipboard_overrides(),
+            "ctrl-c",
+            TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                selection: Some(TerminalSelection::from_range(
+                    TerminalBufferCellPos::new(0, 0),
+                    TerminalBufferCellPos::new(0, 8),
+                )),
+                pending_selection: true,
+                protocol: "\x1b[>3u",
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_c_fallback_preserves_ime_composition() {
+        assert_terminal_shortcut_dispatch(
+            &clipboard_overrides(),
+            "ctrl-c",
+            TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                ime: true,
+                expected: b"\x03",
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_c_fallback_preserves_kitty_repeat_and_release() {
+        for overrides in [HashMap::new(), clipboard_overrides()] {
+            assert_terminal_shortcut_dispatch(
+                &overrides,
+                "ctrl-c",
+                TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                    protocol: "\x1b[>3u",
+                    repeat: true,
+                    expected: b"\x1b[99;5:1u\x1b[99;5:2u\x1b[99;5:3u",
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_clipboard_ctrl_v_consumes_empty_clipboard_and_preserves_paste_pipeline() {
+        for (clipboard, protocol, expected, review) in [
+            (None, "", b"".as_slice(), false),
+            (Some(""), "\x1b[>3u", b"", false),
+            (Some("payload"), "", b"payload", false),
+            (
+                Some("payload"),
+                "\x1b[?2004h\x1b[>3u",
+                b"\x1b[200~payload\x1b[201~",
+                false,
+            ),
+            (Some("one\ntwo"), "", b"", true),
+        ] {
+            assert_terminal_shortcut_dispatch(
+                &clipboard_overrides(),
+                "ctrl-v",
+                TestShortcutEffect::Clipboard(ClipboardDispatchCase {
+                    clipboard,
+                    protocol,
+                    expected,
+                    review,
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum TestShortcutEffect {
+        Clipboard(ClipboardDispatchCase),
         Navigation,
         Copy,
         Paste,
@@ -1546,6 +1848,13 @@ mod tests {
                                 app.handle_terminal_surface_key_down(event, window, cx);
                             },
                         ))
+                        .on_key_up(cx.listener(
+                            |app: &mut NyaTermApp, event: &gpui::KeyUpEvent, window, cx| {
+                                if app.terminal.input.focus.is_focused(window) {
+                                    app.send_terminal_key_release_event(event, cx);
+                                }
+                            },
+                        ))
                         .when_some(input, |terminal, input| {
                             terminal.child(
                                 gpui::div()
@@ -1596,7 +1905,9 @@ mod tests {
                     height: px(600.0),
                 },
             });
-            let text = if matches!(effect, TestShortcutEffect::Navigation) {
+            let text = if let TestShortcutEffect::Clipboard(case) = effect {
+                format!("{}root@host:~# ls\r\nnext line", case.protocol)
+            } else if matches!(effect, TestShortcutEffect::Navigation) {
                 "\x1b]133;A\x07$ \x1b]133;B\x07echo same\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07"
                     .repeat(5)
             } else {
@@ -1621,7 +1932,38 @@ mod tests {
                 app.drain_terminal_frame_events(cx);
             }
         });
+        if let TestShortcutEffect::Clipboard(case) = effect {
+            cx.update_entity(&app, |app, _| {
+                app.terminal.selection.selection = case.selection;
+                app.terminal.selection.session_id = Some(if case.foreign_selection {
+                    "s1".into()
+                } else {
+                    info.id.clone()
+                });
+                let mut settings = app.settings.summary().clone();
+                if case.pending_selection {
+                    app.terminal.selection.text.key =
+                        Some((info.id.clone(), case.selection.unwrap()));
+                    app.terminal.selection.text.status =
+                        crate::features::terminal::state::TerminalSelectionTextStatus::Pending;
+                }
+                if case.ime {
+                    app.terminal
+                        .input
+                        .ime
+                        .replace(&info.id, None, "composing", None);
+                }
+                settings.terminal_show_multi_line_paste_dialog = true;
+                app.settings.replace_summary(settings);
+            });
+        }
         cx.update(|cx| rebuild_keymap(overrides, cx));
+        if matches!(
+            effect,
+            TestShortcutEffect::Clipboard(ClipboardDispatchCase { reset: true, .. })
+        ) {
+            cx.update(|cx| rebuild_keymap(&HashMap::new(), cx));
+        }
         #[cfg(not(target_os = "macos"))]
         let input = matches!(effect, TestShortcutEffect::InputCopy)
             .then(|| cx.new(|cx| NyaInputState::new(cx, "search input text")));
@@ -1650,11 +1992,41 @@ mod tests {
                     input.select_all_with_cursor_at_end(window, cx)
                 });
             }
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("paste payload".into()));
+            if let TestShortcutEffect::Clipboard(case) = effect {
+                if let Some(text) = case.clipboard {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into()));
+                }
+            } else {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("paste payload".into()));
+            }
         });
         vcx.run_until_parked();
         let selection_before = vcx.update(|_, cx| app.read(cx).terminal.selection.selection);
-        vcx.simulate_keystrokes(chord);
+        if matches!(
+            effect,
+            TestShortcutEffect::Clipboard(ClipboardDispatchCase { repeat: true, .. })
+        ) {
+            vcx.update(|window, cx| {
+                for is_held in [false, true] {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(chord).unwrap(),
+                            is_held,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                }
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                        keystroke: gpui::Keystroke::parse(chord).unwrap(),
+                    }),
+                    cx,
+                );
+            });
+        } else {
+            vcx.simulate_keystrokes(chord);
+        }
         vcx.run_until_parked();
 
         #[cfg(not(target_os = "macos"))]
@@ -1672,6 +2044,35 @@ mod tests {
 
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         match effect {
+            TestShortcutEffect::Clipboard(case) => {
+                assert_eq!(
+                    copied.as_deref(),
+                    case.copied
+                        .or(case.clipboard)
+                        .filter(|text| !text.is_empty())
+                );
+                assert_eq!(
+                    vcx.update(|_, cx| app.read(cx).terminal.paste.editor.is_some()),
+                    case.review
+                );
+                if case.pending_selection {
+                    assert!(vcx.update(|_, cx| {
+                        app.read(cx).terminal.selection.text.pending_copy.is_some()
+                    }));
+                }
+                if case.ime {
+                    assert_eq!(
+                        vcx.update(|_, cx| app.read(cx).terminal.input.ime.text().to_string()),
+                        "composing"
+                    );
+                }
+                if case.copied.is_some() {
+                    assert_eq!(
+                        vcx.update(|_, cx| app.read(cx).terminal.selection.selection),
+                        selection_before
+                    );
+                }
+            }
             TestShortcutEffect::Navigation => {
                 let target = |app: &mut NyaTermApp, cx: &mut gpui::Context<NyaTermApp>| {
                     app.terminal.view.frame_pipeline.flush_for_test();
@@ -1763,11 +2164,12 @@ mod tests {
             app.write_session_protocol_response(&info.id, b"CLICK")
                 .unwrap();
         });
-        let expected = if matches!(effect, TestShortcutEffect::Paste) {
-            b"paste payloadCLICK".as_slice()
-        } else {
-            b"CLICK".as_slice()
+        let mut expected = match effect {
+            TestShortcutEffect::Clipboard(case) => case.expected.to_vec(),
+            TestShortcutEffect::Paste => b"paste payload".to_vec(),
+            _ => Vec::new(),
         };
+        expected.extend_from_slice(b"CLICK");
         let mut received = vec![0u8; expected.len()];
         peer.read_exact(&mut received)
             .unwrap_or_else(|error| panic!("session received no sentinel bytes: {error}"));

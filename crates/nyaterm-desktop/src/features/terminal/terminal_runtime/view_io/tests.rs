@@ -1885,6 +1885,18 @@ fn sync_paste_encodes_each_live_target_and_stops_when_primary_cannot_encode() {
 
 #[test]
 fn recording_sensitive_prompts_are_session_local_for_sync_keyboard_paste_and_raw_input() {
+    assert_recording_prompt_isolation("Password: ", "$ ");
+}
+
+#[test]
+fn localized_prompts_filter_recording_without_hiding_ordinary_multilingual_input() {
+    assert_recording_prompt_isolation(
+        "[sudo] Mot\u{a0}de\u{202f}passe de alice : ",
+        "Parola da cercare: ",
+    );
+}
+
+fn assert_recording_prompt_isolation(sensitive_prompt: &str, ordinary_prompt: &str) {
     use crate::models::SessionLaunchConfig;
     use nyaterm_recording::recording::{
         ExistingFileBehavior, RecordingContext, RecordingMode, RecordingProfile,
@@ -1967,8 +1979,8 @@ fn recording_sensitive_prompts_are_session_local_for_sync_keyboard_paste_and_raw
             .unwrap();
     }
     cx.update_entity(&app, |app, cx| {
-        app.observe_recording_prompt_output(&ids[0], "Password: ");
-        app.observe_recording_prompt_output(&ids[1], "$ ");
+        app.observe_recording_prompt_output(&ids[0], sensitive_prompt);
+        app.observe_recording_prompt_output(&ids[1], ordinary_prompt);
         assert!(app.send_terminal_input_without_suggestion_track(b"a".to_vec(), cx));
         app.send_terminal_paste_input("测试", cx);
         app.write_session_raw_input_recorded(&ids[0], b"r").unwrap();
@@ -2277,4 +2289,186 @@ fn in_place_output_keeps_retained_immutable_history_available() {
         terminal_paint_window_snapshot_for_view(Some(&view), 20, 6, Some(retained.clone()))
             .unwrap();
     assert!(Arc::ptr_eq(&painted, &retained));
+}
+
+#[test]
+fn alternate_scroll_setting_gates_wheel_arrow_keys_without_losing_remote_mode() {
+    let root = TestConfigDir::new("nyaterm-alternate-scroll-setting");
+    let mut cx = TestAppContext::single();
+    let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let session_id = "alt-scroll";
+    let app = app_with_visible_local_session(&mut cx, root.path(), session_id);
+    cx.update_entity(&app, |app, _| {
+        // tmux/screen with mouse off: alternate screen, DECSET 1007 left on.
+        app.terminal.view.views.insert(
+            session_id.to_string(),
+            TerminalViewState::from_output("\x1b[?1049h".to_string()),
+        );
+        let view = app.terminal.view.views.get_mut(session_id).unwrap();
+        view.protocol_state.alternate_screen = true;
+        view.protocol_state.alternate_scroll = true;
+
+        assert!(app.settings.summary().interaction_alternate_scroll);
+        assert_eq!(
+            app.terminal_protocol_state_for_session(session_id)
+                .alternate_scroll_payload(1),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert!(!app.terminal_local_scroll_enabled_for_session(session_id));
+
+        let mut settings = app.settings.summary().clone();
+        settings.interaction_alternate_scroll = false;
+        app.settings.replace_summary(settings);
+
+        assert_eq!(
+            app.terminal_protocol_state_for_session(session_id)
+                .alternate_scroll_payload(1),
+            None
+        );
+        assert_eq!(
+            app.terminal_protocol_state_for_session(session_id)
+                .alternate_scroll_payload(-3),
+            None
+        );
+        assert!(app.terminal_local_scroll_enabled_for_session(session_id));
+        // The remote's negotiated mode is preserved for when the user re-enables.
+        assert!(
+            app.terminal
+                .view
+                .views
+                .get(session_id)
+                .unwrap()
+                .protocol_state
+                .alternate_scroll
+        );
+    });
+}
+
+fn assert_worker_alternate_screen_policy(
+    cx: &mut TestAppContext,
+    app: &gpui::Entity<crate::features::NyaTermApp>,
+    disabled: bool,
+) {
+    use nyaterm_terminal_runtime::frame::TerminalFrameEvent;
+
+    let pipeline = cx.read_entity(app, |app, _| app.terminal.view.frame_pipeline.clone());
+    // No surface or render call: output must already observe the changed policy.
+    pipeline.submit_output(
+        "policy-probe",
+        b"\x1b[?1049l\x1b[?1049h".to_vec(),
+        "UTF-8",
+        100,
+    );
+    pipeline.finish_pending_output().unwrap();
+    let alternate = pipeline
+        .take_events_for_transfer(&["policy-probe".into()])
+        .into_iter()
+        .filter_map(|event| match event {
+            TerminalFrameEvent::Output(frame) => Some(frame.protocol_state.alternate_screen),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(alternate, !disabled);
+}
+
+#[test]
+fn alternate_screen_policy_updates_without_paint_and_draft_cancel_restores_it() {
+    let root = TestConfigDir::new("nyaterm-alternate-screen-policy-draft");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "policy");
+    assert_worker_alternate_screen_policy(&mut cx, &app, false);
+    cx.update_entity(&app, |app, cx| {
+        app.begin_settings_draft(cx);
+        app.toggle_interaction_alternate_scroll(cx);
+        assert!(!app.settings.summary().interaction_alternate_scroll);
+    });
+    assert_worker_alternate_screen_policy(&mut cx, &app, false);
+    cx.update_entity(&app, |app, cx| app.toggle_disable_alternate_screen(cx));
+    assert_worker_alternate_screen_policy(&mut cx, &app, true);
+    cx.update_entity(&app, |app, cx| {
+        app.toggle_interaction_alternate_scroll(cx);
+        assert!(app.settings.summary().interaction_alternate_scroll);
+    });
+    assert_worker_alternate_screen_policy(&mut cx, &app, true);
+    cx.update_entity(&app, |app, cx| app.cancel_settings(cx));
+    assert_worker_alternate_screen_policy(&mut cx, &app, false);
+
+    cx.update_entity(&app, |app, cx| {
+        let mut settings = app.settings.summary().clone();
+        settings.interaction_disable_alternate_screen = true;
+        app.apply_gpui_settings(settings, cx);
+    });
+    assert_worker_alternate_screen_policy(&mut cx, &app, true);
+}
+
+#[test]
+fn alternate_screen_policy_is_loaded_before_first_output_and_saved_independently() {
+    let root = TestConfigDir::new("nyaterm-alternate-screen-policy-startup");
+    {
+        let store = nyaterm_store::ConnectionStore::open(root.path().join("config")).unwrap();
+        let mut settings = store.load_app_settings_summary().unwrap();
+        settings.interaction_disable_alternate_screen = true;
+        settings.interaction_alternate_scroll = false;
+        store.save_interaction_settings(&settings).unwrap();
+    }
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "policy");
+    assert_worker_alternate_screen_policy(&mut cx, &app, true);
+    cx.update_entity(&app, |app, cx| {
+        app.begin_settings_draft(cx);
+        app.toggle_disable_alternate_screen(cx);
+        app.apply_settings_draft(false, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if cx.read_entity(&app, |app, _| !app.settings_draft_dirty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "alternate screen policy save did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_worker_alternate_screen_policy(&mut cx, &app, false);
+    cx.read_entity(&app, |app, _| {
+        let saved = app
+            .store_blocking_client()
+            .request_fn(nyaterm_store::StoreDomain::Settings, |store| {
+                store.load_app_settings_summary()
+            })
+            .unwrap();
+        assert!(!saved.interaction_disable_alternate_screen);
+        assert!(!saved.interaction_alternate_scroll);
+    });
+}
+
+#[test]
+fn wrap_changes_invalidate_retained_and_cached_history_even_when_text_is_identical() {
+    for enabled in [true, false] {
+        let mut view = TerminalViewState::new();
+        view.screen = TerminalScreen::new(10, 4);
+        view.screen.set_logical_line_snapshots(!enabled);
+        view.screen
+            .advance("一二三四五六七八abcdef\r\n".repeat(100).as_bytes());
+        let offset = 80;
+        let old = Arc::new(view.screen.viewport_snapshot_with_window(offset, 100, 100));
+        view.scrollback_snapshots.insert(offset, old.clone());
+        view.screen.set_logical_line_snapshots(enabled);
+        view.frame_snapshot = Some(Arc::new(view.screen.snapshot()));
+        assert!(!super::terminal_cached_snapshot_is_current(&view, &old));
+        assert!(
+            terminal_paint_window_snapshot_for_view(Some(&view), offset, 4, Some(old)).is_none()
+        );
+        let new = Arc::new(view.screen.viewport_snapshot_with_window(offset, 100, 100));
+        view.scrollback_snapshots.insert(offset, new.clone());
+        assert!(Arc::ptr_eq(
+            &terminal_paint_window_snapshot_for_view(Some(&view), offset, 4, None).unwrap(),
+            &new
+        ));
+    }
 }

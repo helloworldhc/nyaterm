@@ -4,7 +4,9 @@
 //! `credentials` table and the same encrypt-on-write / decrypt-on-read shape.
 //! Table name, key prefixes and record layout are unchanged.
 
-use nyaterm_core::models::credentials::PasswordUpdate;
+use nyaterm_core::models::credentials::{
+    CredentialAuthSource, CredentialCandidateKey, CredentialResolveError, PasswordUpdate,
+};
 use redb::ReadableTable;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +27,10 @@ pub(crate) fn bump_ssh_key_revision() {
 }
 
 impl ConnectionStore {
+    pub(crate) fn invalidate_credential_inputs(&self) {
+        self.credential_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn ssh_key_revision(&self) -> u64 {
         SSH_KEY_REVISION.load(Ordering::Acquire)
     }
@@ -113,6 +119,7 @@ impl ConnectionStore {
             otp_type: entry.otp_type,
             issuer: entry.issuer,
             username: entry.username,
+            prompt_regex: entry.prompt_regex,
             secret: decrypt_optional_secret(&crypto, master_key_token.as_deref(), &entry.secret)?,
             algorithm: entry.algorithm,
             digits: entry.digits,
@@ -168,9 +175,15 @@ impl ConnectionStore {
             .map(str::trim)
             .filter(|path| !path.is_empty())
         {
-            let content = read_limited_ssh_key_file(path, "key material")?;
+            let bytes = read_limited_ssh_key_bytes(path, "key material")?;
+            let content = nyaterm_core::ssh_keys::normalize_private_key_import(&bytes)
+                .map_err(|error| StorageError::InvalidData(error.to_string()))?;
             let token = self.get_or_create_master_key_token(&crypto)?;
-            Some(crypto.encrypt_secret(&token, &content)?.into())
+            Some(
+                crypto
+                    .encrypt_secret(&token, content.expose_secret())?
+                    .into(),
+            )
         } else if let Some(plain) = key
             .key
             .as_ref()
@@ -421,6 +434,7 @@ impl ConnectionStore {
             &entry,
         )?;
         txn.commit()?;
+        self.invalidate_credential_inputs();
         Ok(target_id)
     }
 
@@ -506,6 +520,7 @@ impl ConnectionStore {
             .remove("has_password");
         write_json_in_txn(&txn, CREDENTIALS_TABLE, &key, &raw)?;
         txn.commit()?;
+        self.invalidate_credential_inputs();
         Ok(entry.id)
     }
 
@@ -519,6 +534,7 @@ impl ConnectionStore {
         txn.open_table(CREDENTIALS_TABLE)?
             .remove(entity_key(PASSWORD_PREFIX, password_id).as_str())?;
         txn.commit()?;
+        self.invalidate_credential_inputs();
         Ok(())
     }
 
@@ -550,6 +566,48 @@ impl ConnectionStore {
         Ok(Some(entry))
     }
 
+    /// Revalidate the offered metadata before resolving an authorized input value.
+    /// Username requests never decrypt a password.
+    pub fn resolve_credential_input(
+        &self,
+        expected: &nyaterm_core::models::credentials::CredentialPromptMetadata,
+        kind: nyaterm_core::CredentialPromptKind,
+    ) -> Result<Option<SecretString>, StorageError> {
+        let Some(entry) = self.load_credential_by_id(&expected.id)? else {
+            return Ok(None);
+        };
+        let accounts = expected
+            .account_id
+            .as_deref()
+            .filter(|id| entry.references_account(id))
+            .map(|id| self.load_password_by_id(id))
+            .transpose()?
+            .flatten()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let metadata = entry
+            .prompt_candidates(&accounts)
+            .into_iter()
+            .find(|candidate| candidate.candidate_key() == expected.candidate_key())
+            .ok_or(CredentialResolveError::Changed)?;
+        if &metadata != expected || !metadata.enabled {
+            return Err(CredentialResolveError::Changed.into());
+        }
+        match kind {
+            nyaterm_core::CredentialPromptKind::Username => {
+                Ok((!metadata.username.is_empty()).then(|| metadata.username.into()))
+            }
+            nyaterm_core::CredentialPromptKind::Password => {
+                let password = self
+                    .load_decrypted_credential_candidate(&expected.candidate_key())?
+                    .and_then(|entry| entry.password)
+                    .filter(|value| !value.is_empty())
+                    .ok_or(CredentialResolveError::MissingPassword)?;
+                Ok(Some(password))
+            }
+        }
+    }
+
     pub fn load_decrypted_credential_by_id(
         &self,
         credential_id: &str,
@@ -557,18 +615,52 @@ impl ConnectionStore {
         let Some(entry) = self.load_credential_by_id(credential_id)? else {
             return Ok(None);
         };
+        if entry.auth_source == CredentialAuthSource::AccountGroup {
+            return Err(CredentialResolveError::AccountSelectionRequired.into());
+        }
+        self.load_decrypted_credential_candidate(&entry.prompt_metadata(&[]).candidate_key())
+    }
+
+    /// Resolve exactly one selected member. No group-wide decryption or fallback.
+    pub fn load_decrypted_credential_candidate(
+        &self,
+        candidate: &CredentialCandidateKey,
+    ) -> Result<Option<DecryptedSavedCredential>, StorageError> {
+        let Some(entry) = self.load_credential_by_id(&candidate.credential_id)? else {
+            return Ok(None);
+        };
+        let (username, password) = match &entry.auth_source {
+            CredentialAuthSource::Direct => {
+                if candidate.account_id.is_some() {
+                    return Err(CredentialResolveError::Changed.into());
+                }
+                (entry.username.clone(), entry.password.clone())
+            }
+            CredentialAuthSource::Account | CredentialAuthSource::AccountGroup => {
+                let id = candidate
+                    .account_id
+                    .as_deref()
+                    .ok_or(CredentialResolveError::AccountSelectionRequired)?;
+                if !entry.references_account(id) {
+                    return Err(CredentialResolveError::Changed.into());
+                }
+                let account = self
+                    .load_password_by_id(id)?
+                    .ok_or(CredentialResolveError::MissingAccount)?;
+                (account.username, account.password)
+            }
+            CredentialAuthSource::Unsupported(_) => {
+                return Err(CredentialResolveError::UnsupportedSource.into());
+            }
+        };
         let master_key_token = self.load_master_key_token()?;
         let crypto = self.credential_crypto()?;
         Ok(Some(DecryptedSavedCredential {
             id: entry.id,
             sort_order: entry.sort_order,
             name: entry.name,
-            username: entry.username,
-            password: decrypt_optional_secret(
-                &crypto,
-                master_key_token.as_deref(),
-                &entry.password,
-            )?,
+            username,
+            password: decrypt_optional_secret(&crypto, master_key_token.as_deref(), &password)?,
             username_prompt_regex: entry.username_prompt_regex,
             password_prompt_regex: entry.password_prompt_regex,
             enabled: entry.enabled,
@@ -576,47 +668,145 @@ impl ConnectionStore {
     }
 
     pub fn save_credential(&self, mut entry: SavedCredential) -> Result<String, StorageError> {
+        let update = match entry.password.take().filter(|value| !value.is_empty()) {
+            Some(value) => PasswordUpdate::Replace(value),
+            None => PasswordUpdate::Keep,
+        };
+        self.save_credential_with_update(entry, update)
+    }
+
+    pub fn save_credential_with_update(
+        &self,
+        mut entry: SavedCredential,
+        update: PasswordUpdate,
+    ) -> Result<String, StorageError> {
+        if matches!(entry.auth_source, CredentialAuthSource::Unsupported(_)) {
+            return Err(CredentialResolveError::UnsupportedSource.into());
+        }
+        if entry.name.trim().is_empty() {
+            return Err(StorageError::InvalidData(
+                "credential name is required".into(),
+            ));
+        }
         let is_new = entry.id.trim().is_empty();
         if is_new {
             entry.id = uuid::Uuid::new_v4().to_string();
         }
-        let target_id = entry.id.clone();
-        let existing = self.load_credential_by_id(&target_id)?;
-        entry.sort_order = if let Some(existing) = existing.as_ref() {
-            existing.sort_order
-        } else if is_new {
+        let key = entity_key(CREDENTIAL_PREFIX, &entry.id);
+        let replacement = if entry.auth_source.is_direct() {
+            match &update {
+                PasswordUpdate::Replace(value) if !value.is_empty() => {
+                    let crypto = self.credential_crypto()?;
+                    let token = self.get_or_create_master_key_token(&crypto)?;
+                    Some(SecretString::from(
+                        crypto.encrypt_secret(&token, value.expose_secret())?,
+                    ))
+                }
+                PasswordUpdate::Replace(_) => {
+                    return Err(CredentialResolveError::MissingPassword.into());
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let next_order = if is_new {
             self.list_credentials()?
-                .into_iter()
-                .map(|credential| credential.sort_order)
+                .iter()
+                .map(|entry| entry.sort_order)
                 .max()
                 .unwrap_or(-1)
                 .saturating_add(1)
         } else {
             entry.sort_order
         };
-        let crypto = self.credential_crypto()?;
-        entry.password = match entry
-            .password
-            .as_ref()
-            .map(SecretString::expose_secret)
-            .map(str::trim)
-        {
-            Some(plain) if !plain.is_empty() => {
-                let token = self.get_or_create_master_key_token(&crypto)?;
-                Some(crypto.encrypt_secret(&token, plain)?.into())
-            }
-            _ => existing.as_ref().and_then(|entry| entry.password.clone()),
-        };
-        entry.has_password = entry.password.is_some();
         let txn = self.db.begin_write()?;
-        write_json_in_txn(
-            &txn,
-            CREDENTIALS_TABLE,
-            &entity_key(CREDENTIAL_PREFIX, &target_id),
-            &entry,
-        )?;
+        let mut raw: serde_json::Value = {
+            let table = txn.open_table(CREDENTIALS_TABLE)?;
+            table
+                .get(key.as_str())?
+                .map(|value| deserialize_json(value.value()))
+                .transpose()?
+                .unwrap_or(serde_json::json!({}))
+        };
+        let existing = if raw.get("id").is_some() {
+            Some(serde_json::from_value::<SavedCredential>(raw.clone())?)
+        } else {
+            None
+        };
+        if existing
+            .as_ref()
+            .is_some_and(|entry| matches!(entry.auth_source, CredentialAuthSource::Unsupported(_)))
+        {
+            return Err(CredentialResolveError::UnsupportedSource.into());
+        }
+        entry.sort_order = existing
+            .as_ref()
+            .map(|entry| entry.sort_order)
+            .unwrap_or(next_order);
+        if entry.auth_source == CredentialAuthSource::AccountGroup {
+            if entry.account_ids.is_empty()
+                || entry.account_ids.iter().any(|id| id.trim().is_empty())
+            {
+                return Err(CredentialResolveError::MissingAccount.into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            entry.account_ids.retain(|id| seen.insert(id.clone()));
+            entry.account_id = None;
+            if entry.account_ids.len() == 1 {
+                entry.auth_source = CredentialAuthSource::Account;
+                entry.account_id = entry.account_ids.pop();
+            }
+        } else {
+            entry.account_ids.clear();
+        }
+        if matches!(
+            entry.auth_source,
+            CredentialAuthSource::Account | CredentialAuthSource::AccountGroup
+        ) {
+            let ids = entry.referenced_account_ids();
+            if ids.is_empty() {
+                return Err(CredentialResolveError::MissingAccount.into());
+            }
+            for id in ids {
+                let preserved_reference = existing
+                    .as_ref()
+                    .is_some_and(|old| old.references_account(id));
+                if !preserved_reference
+                    && txn
+                        .open_table(CREDENTIALS_TABLE)?
+                        .get(entity_key(PASSWORD_PREFIX, id).as_str())?
+                        .is_none()
+                {
+                    return Err(CredentialResolveError::MissingAccount.into());
+                }
+            }
+            entry.username.clear();
+            entry.password = None;
+        } else {
+            entry.account_id = None;
+            entry.password = match update {
+                PasswordUpdate::Replace(_) => replacement,
+                PasswordUpdate::Remove => None,
+                PasswordUpdate::Keep => existing
+                    .as_ref()
+                    .filter(|old| old.auth_source.is_direct())
+                    .and_then(|old| old.password.clone()),
+            };
+        }
+        // Overlay known fields so forward-compatible extension fields survive edits.
+        let fields = raw
+            .as_object_mut()
+            .ok_or_else(|| StorageError::InvalidData("invalid credential record".into()))?;
+        fields.remove("auth_source");
+        fields.remove("account_id");
+        fields.remove("account_ids");
+        fields.remove("has_password");
+        fields.extend(serde_json::to_value(&entry)?.as_object().unwrap().clone());
+        write_json_in_txn(&txn, CREDENTIALS_TABLE, &key, &raw)?;
         txn.commit()?;
-        Ok(target_id)
+        self.invalidate_credential_inputs();
+        Ok(entry.id)
     }
 
     pub fn reorder_credentials(&self, updates: &[(String, i32)]) -> Result<(), StorageError> {
@@ -671,6 +861,7 @@ impl ConnectionStore {
         txn.open_table(CREDENTIALS_TABLE)?
             .remove(entity_key(CREDENTIAL_PREFIX, credential_id).as_str())?;
         txn.commit()?;
+        self.invalidate_credential_inputs();
         Ok(())
     }
 }
@@ -681,20 +872,30 @@ fn apply_ssh_key_status_flags(key: &mut SshKey) {
 }
 
 fn read_limited_ssh_key_file(path: &str, label: &str) -> Result<String, StorageError> {
-    let metadata = std::fs::metadata(path).map_err(|source| {
+    let bytes = read_limited_ssh_key_bytes(path, label)?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| StorageError::InvalidData(format!("{label} must be a UTF-8 text file")))
+}
+
+fn read_limited_ssh_key_bytes(
+    path: &str,
+    label: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|source| {
         StorageError::InvalidData(format!("failed to read {label} from {path}: {source}"))
     })?;
-    if metadata.len() > SSH_KEY_FILE_IMPORT_MAX_BYTES {
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(SSH_KEY_FILE_IMPORT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| StorageError::InvalidData(format!("failed to read {label}: {source}")))?;
+    if bytes.len() as u64 > SSH_KEY_FILE_IMPORT_MAX_BYTES {
         return Err(StorageError::InvalidData(format!(
-            "{label} file is too large to import ({} bytes > {} bytes)",
-            metadata.len(),
+            "{label} file is too large to import (maximum {} bytes)",
             SSH_KEY_FILE_IMPORT_MAX_BYTES
         )));
     }
-
-    std::fs::read_to_string(path).map_err(|source| {
-        StorageError::InvalidData(format!("failed to read {label} from {path}: {source}"))
-    })
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -766,6 +967,85 @@ mod tests {
         assert_eq!(
             decrypted.passphrase.as_deref(),
             Some("synthetic-passphrase")
+        );
+    }
+
+    #[test]
+    fn pkcs8_der_import_survives_backup_and_rejects_invalid_replacement() {
+        use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument};
+        let dir = TestTempDir::new("nyaterm-pkcs8-import");
+        let store = ConnectionStore::open(&dir).unwrap();
+        let scalar = [9u8; 32];
+        let document = SecretDocument::try_from(PrivateKeyInfoRef::new(
+            AlgorithmIdentifierRef {
+                oid: ObjectIdentifier::new_unwrap("1.3.101.112"),
+                parameters: None,
+            },
+            pkcs8::der::asn1::OctetStringRef::new(&scalar).unwrap(),
+        ))
+        .unwrap();
+        let path = dir.join("fixture.der");
+        std::fs::write(&path, document.as_bytes()).unwrap();
+        let draft = || {
+            serde_json::from_value::<SshKey>(json!({
+                "id":"pkcs8", "name":"fixture", "key_file_path":path.to_str().unwrap(),
+            }))
+            .unwrap()
+        };
+        store.save_ssh_key(draft()).unwrap();
+        let expected =
+            nyaterm_core::ssh_keys::normalize_private_key_import(document.as_bytes()).unwrap();
+        assert_eq!(
+            store
+                .load_decrypted_ssh_key_by_id("pkcs8")
+                .unwrap()
+                .unwrap()
+                .key_data
+                .as_ref(),
+            Some(&expected)
+        );
+        let before = raw_entry(&store, SSH_KEY_PREFIX, "pkcs8");
+        assert!(!before.to_string().contains("BEGIN PRIVATE KEY"));
+        std::fs::write(&path, [0x30, 0x00]).unwrap();
+        assert!(store.save_ssh_key(draft()).is_err());
+        assert_eq!(raw_entry(&store, SSH_KEY_PREFIX, "pkcs8"), before);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(super::SSH_KEY_FILE_IMPORT_MAX_BYTES + 1)
+            .unwrap();
+        assert!(store.save_ssh_key(draft()).is_err());
+        assert_eq!(raw_entry(&store, SSH_KEY_PREFIX, "pkcs8"), before);
+        for kind in [PortableSnapshotKind::Backup, PortableSnapshotKind::Sync] {
+            let target_dir = TestTempDir::new("nyaterm-pkcs8-restored");
+            let target = ConnectionStore::open(&target_dir).unwrap();
+            let mut snapshot = store
+                .build_raw_portable_snapshot(kind, "device", "test")
+                .unwrap();
+            snapshot.recalculate_hash().unwrap();
+            target.apply_raw_portable_snapshot(&snapshot).unwrap();
+            assert_eq!(
+                target
+                    .load_decrypted_ssh_key_by_id("pkcs8")
+                    .unwrap()
+                    .unwrap()
+                    .key_data
+                    .as_ref(),
+                Some(&expected)
+            );
+        }
+        drop(store);
+        let archive = dir.join("fixture.nya");
+        ConnectionStore::export_config_database(&dir, None, &archive).unwrap();
+        let target_dir = TestTempDir::new("nyaterm-pkcs8-nya");
+        ConnectionStore::import_config_database(&target_dir, None, &archive).unwrap();
+        let target = ConnectionStore::open(&target_dir).unwrap();
+        assert_eq!(
+            target
+                .load_decrypted_ssh_key_by_id("pkcs8")
+                .unwrap()
+                .unwrap()
+                .key_data
+                .as_ref(),
+            Some(&expected)
         );
     }
 
@@ -1051,3 +1331,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod credential_tests;

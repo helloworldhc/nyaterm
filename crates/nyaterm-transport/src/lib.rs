@@ -30,9 +30,11 @@ pub use transport_io::SerialTransport;
 pub use transport_io::SshChannelTransport;
 #[cfg(test)]
 use transport_io::TelnetAutoLoginAction;
+pub use transport_io::TelnetProbeOutcome;
 pub use transport_io::TelnetTransport;
 pub use transport_io::TmuxPaneTransport;
 use transport_io::TransportWriterCommand;
+pub use transport_io::probe_telnet_connection;
 #[cfg(test)]
 use transport_io::spawn_reader_thread;
 mod proxy_command;
@@ -60,10 +62,14 @@ mod ssh_worker;
 use ssh_worker::drain_deferred_ssh_open_commands;
 pub mod adb_shell;
 pub mod connection_attempt;
+pub mod et;
 #[cfg(windows)]
 pub mod local_conpty;
+pub mod mosh;
 pub mod network_route;
+pub mod networktools;
 pub mod protocol_transfer;
+pub mod security_key;
 pub mod ssh_channel;
 pub mod ssh_services;
 #[cfg(test)]
@@ -81,11 +87,13 @@ pub mod session_notice;
 mod session_types;
 mod ssh_agent;
 mod ssh_agent_broker;
+pub mod ssh_agent_preview;
 mod ssh_algorithms;
 mod ssh_auth;
 #[cfg(test)]
 mod ssh_auth_tests;
 pub mod ssh_authentication;
+pub mod ssh_keys;
 mod ssh_mailbox;
 mod telnet_codec;
 mod telnet_input;
@@ -136,6 +144,16 @@ pub use session_config::{
     SshSessionConfig, SshSessionProfile, TelnetAutoLoginConfig, TelnetEnterMode,
     TelnetSessionConfig,
 };
+
+/// Open a serial port with the saved framing and close it immediately.
+///
+/// The connection editor uses this to verify a draft without creating a
+/// session. It never registers a reader or writer.
+pub fn probe_serial_connection(config: &SerialSessionConfig) -> Result<(), String> {
+    transport_io::open_serial_port(config)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
 use session_event_queue::SessionEventQueue;
 #[cfg(test)]
 use session_event_queue::{

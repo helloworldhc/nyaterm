@@ -25,6 +25,11 @@ pub enum NyaInputEvent {
     Blurred(String),
 }
 
+/// Selection changes are separate from text edits, so ordinary form subscribers
+/// do not receive synthetic Changed events when the caret moves.
+#[derive(Clone, Copy)]
+pub struct NyaInputPositionChanged(pub bool);
+
 /// Semantic purpose stays stable while the user reveals or hides the value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NyaInputKind {
@@ -52,6 +57,7 @@ impl NyaInputKind {
 }
 
 type MaskToggleHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type EnterHandler = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 
 /// Application-owned text shared by all input presentations.
 pub struct NyaInputLabels {
@@ -89,6 +95,10 @@ impl gpui::Global for InputLabelsProvider {}
 /// element: `input_py` padding above and below plus the 1px border on each
 /// side (8 + 8 + 1 + 1).
 const MULTI_LINE_FRAME_HEIGHT: f32 = 18.;
+
+/// The strip a bottom-right control floats in, measured from the bottom
+/// edge of the field: the control's own height plus its offset.
+const CORNER_CONTROL_STRIP_PX: f32 = 24.;
 
 /// Resolve labels at render time so existing inputs follow language changes.
 pub fn set_nya_input_label_provider(provider: impl Fn() -> NyaInputLabels + 'static, cx: &mut App) {
@@ -306,6 +316,8 @@ impl ComponentState {
 pub struct NyaInputState {
     state: Option<ComponentState>,
     seed: SharedString,
+    /// Last committed text, excluding any uncommitted IME preedit.
+    last_committed: SharedString,
     pending_value: Option<SharedString>,
     silent_value: Option<SharedString>,
     placeholder: SharedString,
@@ -326,7 +338,13 @@ pub struct NyaInputState {
     max_chars: Option<usize>,
     focus: FocusHandle,
     focused: bool,
+    /// Authoritative value a model sync skipped while the field was focused.
+    /// Applied on blur unless the user commits an edit first.
+    pending_external: Option<SharedString>,
     subscription: Option<Subscription>,
+    track_position: bool,
+    position_observation: Option<Subscription>,
+    position_at_end: Option<bool>,
 }
 
 impl NyaInputState {
@@ -338,9 +356,11 @@ impl NyaInputState {
                 gpui::KeyBinding::new("space", ToggleMask, Some("NyaSecretToggle")),
             ]);
         }
+        let seed = seed.into();
         Self {
             state: None,
-            seed: seed.into(),
+            seed: seed.clone(),
+            last_committed: seed,
             pending_value: None,
             silent_value: None,
             placeholder: SharedString::default(),
@@ -361,8 +381,47 @@ impl NyaInputState {
             max_chars: None,
             focus: cx.focus_handle(),
             focused: false,
+            pending_external: None,
             subscription: None,
+            track_position: false,
+            position_observation: None,
+            position_at_end: None,
         }
+    }
+
+    pub fn track_position(mut self) -> Self {
+        self.track_position = true;
+        self
+    }
+
+    pub fn enable_position_tracking(&mut self, cx: &mut Context<Self>) {
+        self.track_position = true;
+        self.install_position_observation(cx);
+    }
+
+    pub fn selection_at_end(&self, cx: &App) -> bool {
+        let Some(ComponentState::Input(input)) = &self.state else {
+            return false;
+        };
+        let input = input.read(cx);
+        let range = input.selected_range();
+        range.start == range.end && range.end == input.value().len()
+    }
+
+    fn install_position_observation(&mut self, cx: &mut Context<Self>) {
+        if !self.track_position || self.position_observation.is_some() {
+            return;
+        }
+        let Some(ComponentState::Input(input)) = &self.state else {
+            return;
+        };
+        self.position_observation = Some(cx.observe(input, |this, _, cx| {
+            let at_end = this.selection_at_end(cx);
+            if this.position_at_end != Some(at_end) {
+                this.position_at_end = Some(at_end);
+                cx.emit(NyaInputPositionChanged(at_end));
+            }
+        }));
     }
 
     pub fn single_line(cx: &mut Context<Self>, seed: impl Into<SharedString>) -> Self {
@@ -474,6 +533,10 @@ impl NyaInputState {
         self
     }
 
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;
@@ -520,14 +583,53 @@ impl NyaInputState {
             .is_some_and(|state| state.is_composing(window, cx))
     }
 
+    /// Apply an authoritative value, or defer it while the field is focused.
+    ///
+    /// A focused field owns its text, caret, selection and any IME preedit, so
+    /// replacing it from model state would discard the user's edit. The latest
+    /// skipped value is applied on blur unless a committed edit arrives first.
+    /// Call sites without a `Window` can therefore synchronize safely.
+    pub fn sync_external_content(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.focused {
+            // Compare with the committed text, not only `value()`: the visible
+            // text may be an uncommitted preedit. Keep the latest authoritative
+            // value even when it equals the preedit, replace an older deferred
+            // value when the model reverts, and keep a value that cancels a
+            // preedit on blur.
+            if self.pending_external.is_some()
+                || self.last_committed.as_ref() != text
+                || self.value(cx) != text
+            {
+                self.pending_external = Some(SharedString::from(text.to_string()));
+            }
+            return;
+        }
+        // A mounted component still exposes its old text until the next render.
+        // Compare queued writes first so a model revert supersedes a stale write.
+        let matches = match &self.pending_value {
+            Some(pending) => pending.as_ref() == text,
+            None => self.value(cx) == text,
+        };
+        if matches {
+            self.pending_external = None;
+            return;
+        }
+        self.pending_external = None;
+        self.set_content_silent(text, cx);
+    }
+
     pub fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.pending_value = Some(SharedString::from(text.to_string()));
+        self.pending_external = None;
+        self.last_committed = SharedString::from(text.to_string());
+        self.pending_value = Some(self.last_committed.clone());
         cx.notify();
     }
 
     /// Queue a programmatic replacement without reporting it as a user edit.
     pub fn set_content_silent(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.pending_external = None;
         let value = SharedString::from(text.to_string());
+        self.last_committed = value.clone();
         self.silent_value = Some(value.clone());
         self.pending_value = Some(value);
         cx.notify();
@@ -541,11 +643,15 @@ impl NyaInputState {
     /// renders again. `clear` queues a replacement for the next render instead.
     pub fn discard_content(&mut self, cx: &mut Context<Self>) {
         self.subscription = None;
+        self.position_observation = None;
+        self.position_at_end = None;
         self.state = None;
         self.seed = SharedString::default();
+        self.last_committed = SharedString::default();
         self.pending_value = None;
         self.silent_value = None;
         self.focused = false;
+        self.pending_external = None;
         self.hide_secret(cx);
         cx.notify();
     }
@@ -724,6 +830,7 @@ impl NyaInputState {
         register_nya_input_focus(&state.focus_handle(cx), cx);
         self.subscription = Some(subscription);
         self.state = Some(state.clone());
+        self.install_position_observation(cx);
         self.applied_masked = masked;
         state
     }
@@ -737,6 +844,8 @@ fn forward_input_event(
 ) {
     match event {
         InputEvent::Change => {
+            state.pending_external = None;
+            state.last_committed = SharedString::from(value.clone());
             if state
                 .silent_value
                 .take()
@@ -759,6 +868,11 @@ fn forward_input_event(
         }
         InputEvent::Blur => {
             state.focused = false;
+            if let Some(text) = state.pending_external.take()
+                && (state.last_committed != text || state.value(cx) != text)
+            {
+                state.set_content_silent(&text, cx);
+            }
             cx.emit(NyaInputEvent::Blurred(value));
             cx.notify();
         }
@@ -788,6 +902,7 @@ fn component_placeholder(placeholder: SharedString, multi_line: bool, code: bool
 }
 
 impl EventEmitter<NyaInputEvent> for NyaInputState {}
+impl EventEmitter<NyaInputPositionChanged> for NyaInputState {}
 
 impl Focusable for NyaInputState {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -847,6 +962,7 @@ pub struct NyaInput {
     state: Entity<NyaInputState>,
     font_size: Option<gpui::Pixels>,
     on_mask_toggle: Option<MaskToggleHandler>,
+    on_enter: Option<EnterHandler>,
 }
 
 impl NyaInput {
@@ -855,12 +971,20 @@ impl NyaInput {
             state: state.clone(),
             font_size: None,
             on_mask_toggle: None,
+            on_enter: None,
         }
     }
 
     /// Override the compact component size for fields that follow the UI font.
     pub fn text_size(mut self, font_size: gpui::Pixels) -> Self {
         self.font_size = Some(font_size);
+        self
+    }
+
+    /// Handle Enter and Shift+Enter instead of submitting. The flag is true for
+    /// Shift+Enter; IME confirmation retains priority over this callback.
+    pub fn on_enter(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_enter = Some(Box::new(handler));
         self
     }
 
@@ -890,7 +1014,11 @@ fn protect_input_composition<E: gpui::InteractiveElement>(
                 // Marked-text updates need not emit Change. Publish the confirmed
                 // value so a surrounding search list can refresh before another key.
                 let value = enter_state.value(cx);
-                enter_owner.update(cx, |_, cx| cx.emit(NyaInputEvent::Changed(value)));
+                enter_owner.update(cx, |owner, cx| {
+                    owner.pending_external = None;
+                    owner.last_committed = SharedString::from(value.clone());
+                    cx.emit(NyaInputEvent::Changed(value));
+                });
                 cx.stop_propagation();
             }
         })
@@ -898,7 +1026,11 @@ fn protect_input_composition<E: gpui::InteractiveElement>(
             if escape_state.is_composing(window, cx) {
                 escape_state.finish_composition(window, cx);
                 let value = escape_state.value(cx);
-                owner.update(cx, |_, cx| cx.emit(NyaInputEvent::Changed(value)));
+                owner.update(cx, |owner, cx| {
+                    owner.pending_external = None;
+                    owner.last_committed = SharedString::from(value.clone());
+                    cx.emit(NyaInputEvent::Changed(value));
+                });
                 cx.stop_propagation();
             }
         })
@@ -963,7 +1095,7 @@ impl RenderOnce for NyaInput {
                 .when_some(self.font_size, |this, font_size| this.text_size(font_size))
                 .into_any_element(),
         };
-        protect_input_composition(
+        let container = protect_input_composition(
             div()
                 .size_full()
                 .bg(input_surface_color(cx))
@@ -979,13 +1111,31 @@ impl RenderOnce for NyaInput {
                 .child(input),
             composition_state,
             self.state,
-        )
+        );
+        if let Some(handler) = self.on_enter {
+            container.capture_action(move |action: &Enter, window, cx| {
+                let modifiers = window.modifiers();
+                if !action.secondary
+                    && !modifiers.platform
+                    && !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.function
+                {
+                    cx.stop_propagation();
+                    handler(action.shift || modifiers.shift, window, cx);
+                }
+            })
+        } else {
+            container
+        }
     }
 }
 
+type PasteHandler = Box<dyn Fn(&mut Window, &mut App) -> bool + 'static>;
 type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
 type VerticalNavigationHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 type SecondaryEnterHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+type CompletionTabHandler = Box<dyn Fn(&mut Window, &mut App) -> bool + 'static>;
 
 fn prepare_input_component(
     input_state: &Entity<NyaInputState>,
@@ -1016,6 +1166,15 @@ fn prepare_input_component(
         let component_focus = state.focus_handle(cx);
         input_state.focused =
             input_state.focus.is_focused(window) || component_focus.is_focused(window);
+        // Focus can leave through the outer handle too, without the component
+        // emitting Blur. Reconcile a deferred model value on the first render
+        // after the field stops being edited.
+        if !input_state.focused
+            && let Some(text) = input_state.pending_external.take()
+            && (input_state.last_committed != text || input_state.value(cx) != text)
+        {
+            input_state.set_content_silent(&text, cx);
+        }
     });
     (state, disabled, readonly, multi_line)
 }
@@ -1033,9 +1192,18 @@ pub struct NyaInputShell {
     fill_height: bool,
     trailing: Vec<AnyElement>,
     footer: Option<AnyElement>,
+    /// A control that floats in the bottom left corner of the field, for
+    /// example a validation hint for the pattern box.
+    bottom_left: Option<AnyElement>,
+    /// A control that floats in the bottom right corner of the field, for
+    /// example the matching options of a pattern box.
+    bottom_right: Option<AnyElement>,
+    on_paste: Option<PasteHandler>,
     on_key_down: Option<KeyDownHandler>,
     on_vertical_navigation: Option<VerticalNavigationHandler>,
     on_plain_enter: Option<SecondaryEnterHandler>,
+    on_completion_tab: Option<CompletionTabHandler>,
+    on_escape: Option<SecondaryEnterHandler>,
     on_secondary_enter: Option<SecondaryEnterHandler>,
     tab_navigation: bool,
     context_menu_labels: Option<[SharedString; 4]>,
@@ -1056,9 +1224,14 @@ impl NyaInputShell {
             fill_height: false,
             trailing: Vec::new(),
             footer: None,
+            bottom_left: None,
+            bottom_right: None,
+            on_paste: None,
             on_key_down: None,
             on_vertical_navigation: None,
             on_plain_enter: None,
+            on_completion_tab: None,
+            on_escape: None,
             on_secondary_enter: None,
             tab_navigation: false,
             context_menu_labels: None,
@@ -1069,6 +1242,12 @@ impl NyaInputShell {
     /// Use the 24px input size for controls embedded in compact rows.
     pub fn compact(mut self) -> Self {
         self.size = Size::Small;
+        self
+    }
+
+    /// Intercept non-text clipboard content; false delegates to the ordinary editor.
+    pub fn on_paste(mut self, handler: impl Fn(&mut Window, &mut App) -> bool + 'static) -> Self {
+        self.on_paste = Some(Box::new(handler));
         self
     }
 
@@ -1140,6 +1319,25 @@ impl NyaInputShell {
         self
     }
 
+    /// Float a control in the bottom left corner of the field.
+    ///
+    /// It shares the free strip below the text with `bottom_right`, so a hint
+    /// on the left can sit beside a control on the right without covering the
+    /// typed text.
+    pub fn bottom_left(mut self, child: impl IntoElement) -> Self {
+        self.bottom_left = Some(child.into_any_element());
+        self
+    }
+
+    /// Float a control in the bottom right corner of the field.
+    ///
+    /// The field keeps a free strip below its text, so the control never
+    /// covers what the user typed.
+    pub fn bottom_right(mut self, child: impl IntoElement) -> Self {
+        self.bottom_right = Some(child.into_any_element());
+        self
+    }
+
     /// Route Up/Down actions to a choice list while retaining IME ownership.
     /// The callback receives true for Down and false for Up.
     pub fn on_vertical_navigation(
@@ -1162,6 +1360,20 @@ impl NyaInputShell {
     /// IME confirmation is handled first, without emitting Submitted to subscribers.
     pub fn on_plain_enter(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_plain_enter = Some(Box::new(handler));
+        self
+    }
+
+    /// Return true when Tab accepted a completion; otherwise move focus forward.
+    pub fn on_completion_tab(
+        mut self,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.on_completion_tab = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_escape(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_escape = Some(Box::new(handler));
         self
     }
 
@@ -1194,9 +1406,14 @@ impl RenderOnce for NyaInputShell {
             fill_height,
             trailing,
             footer,
+            bottom_left,
+            bottom_right,
+            on_paste,
             on_key_down,
             on_vertical_navigation,
             on_plain_enter,
+            on_completion_tab,
+            on_escape,
             on_secondary_enter,
             tab_navigation,
             context_menu_labels,
@@ -1237,6 +1454,8 @@ impl RenderOnce for NyaInputShell {
         let debug_selector = id.to_string();
         let prefix_debug_selector = format!("{}-prefix", id);
         let has_footer = footer.is_some();
+        let has_bottom_left = bottom_left.is_some();
+        let has_bottom_strip = has_bottom_left || bottom_right.is_some();
         let input_surface = input_surface_color(cx);
         let input = match state {
             ComponentState::Input(state) => {
@@ -1250,6 +1469,10 @@ impl RenderOnce for NyaInputShell {
                     .when(framed, |this| this.bg(input_surface));
                 if multi_line || state_multi_line {
                     input = input.h(px(88.));
+                } else if let Some(height) = height {
+                    // Input::h only sizes multiline inputs. Override the single-line
+                    // frame through Styled and let flex centering position the text.
+                    input = gpui::Styled::h(input, height).py_0();
                 }
                 if search {
                     input = input.prefix(
@@ -1307,6 +1530,46 @@ impl RenderOnce for NyaInputShell {
                     .child(footer.unwrap())
                     .into_any_element()
             }
+            // A corner control belongs to the frame, so the frame moves from
+            // the text area onto a wrapper that also carries the free strip
+            // the control floats in.
+            ComponentState::Textarea(state) if has_bottom_strip => {
+                let theme = cx.theme();
+                let focused = state.read(cx).focus_handle(cx).is_focused(window);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .h(if fill_height {
+                        gpui::relative(1.)
+                    } else {
+                        height.unwrap_or(px(88.)).into()
+                    })
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(if focused { theme.ring } else { theme.input })
+                    .bg(input_surface)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            // The strip keeps the text clear of the control.
+                            .pb(px(CORNER_CONTROL_STRIP_PX))
+                            .child(
+                                Textarea::new(&state)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .disabled(disabled)
+                                    .readonly(readonly)
+                                    .h_full(),
+                            ),
+                    )
+                    .into_any_element()
+            }
             ComponentState::Textarea(state) if content_height => Textarea::new(&state)
                 .appearance(framed)
                 .bordered(framed)
@@ -1362,6 +1625,13 @@ impl RenderOnce for NyaInputShell {
                     }
                 })
             });
+        if let Some(handler) = on_paste {
+            container = container.capture_action(move |_: &Paste, window, cx| {
+                if !disabled && !readonly && handler(window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        }
         container = protect_input_composition(container, composition_state, owner.clone());
         if let Some(handler) = on_plain_enter {
             container = container.capture_action(move |action: &Enter, window, cx| {
@@ -1412,7 +1682,34 @@ impl RenderOnce for NyaInputShell {
                 }
             });
         }
-        if tab_navigation {
+        if let Some(handler) = on_escape {
+            let state = owner.clone();
+            container = container.capture_action(move |_: &Escape, window, cx| {
+                if !state.update(cx, |state, cx| state.is_composing(window, cx)) {
+                    cx.stop_propagation();
+                    handler(window, cx);
+                }
+            });
+        }
+        if let Some(handler) = on_completion_tab {
+            let state = owner.clone();
+            let reverse = owner.clone();
+            container = container
+                .capture_action(move |_: &IndentInline, window, cx| {
+                    cx.stop_propagation();
+                    if !state.update(cx, |state, cx| state.is_composing(window, cx))
+                        && !handler(window, cx)
+                    {
+                        window.focus_next(cx);
+                    }
+                })
+                .capture_action(move |_: &OutdentInline, window, cx| {
+                    cx.stop_propagation();
+                    if !reverse.update(cx, |state, cx| state.is_composing(window, cx)) {
+                        window.focus_prev(cx);
+                    }
+                });
+        } else if tab_navigation {
             container = container
                 .capture_action(move |_: &IndentInline, window, cx| {
                     cx.stop_propagation();
@@ -1429,6 +1726,24 @@ impl RenderOnce for NyaInputShell {
         }
         let container = container
             .child(input)
+            .when(has_bottom_strip, |this| {
+                let strip = div()
+                    .absolute()
+                    .bottom_1()
+                    .left_1()
+                    .right_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when_some(bottom_left, |strip, hint| {
+                        strip.child(div().flex_1().min_w_0().child(hint))
+                    })
+                    .when(!has_bottom_left, |strip| strip.child(div().flex_1()))
+                    .when_some(bottom_right, |strip, corner| {
+                        strip.child(div().flex_none().child(corner))
+                    });
+                this.child(strip)
+            })
             .when_some(height_limits, |this, (lower, upper)| {
                 let measured_owner = owner.clone();
                 this.child(
@@ -1623,6 +1938,29 @@ mod tests {
                 _ => self.field.clone().into_any_element(),
             };
             div().w(px(320.)).h(px(36.)).child(input)
+        }
+    }
+
+    #[gpui::test]
+    fn unfocused_external_sync_keeps_latest_value_before_render(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (fixture, cx) = cx.add_window_view(|_, cx| SecretInputFixture::new(0, cx));
+        let field = fixture.read_with(cx, |fixture, _| fixture.field.clone());
+        for latest in ["fixture secret", "external C"] {
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+                assert!(!field.read(cx).has_focus());
+                field.update(cx, |field, cx| {
+                    field.sync_external_content("external B", cx);
+                    field.sync_external_content(latest, cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+                assert_eq!(field.read(cx).value(cx), latest);
+                assert_eq!(fixture.read(cx).changes.get(), 0);
+            });
         }
     }
 
@@ -2337,6 +2675,200 @@ mod tests {
     }
 
     #[gpui::test]
+    fn bare_input_enter_handler_preserves_ime_and_shift_navigation(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        struct EnterFixture {
+            field: gpui::Entity<NyaInputState>,
+            position: Rc<Cell<isize>>,
+        }
+
+        impl Render for EnterFixture {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let position = self.position.clone();
+                div()
+                    .w(px(300.))
+                    .h(px(24.))
+                    .child(
+                        super::NyaInput::new(&self.field).on_enter(move |shift, _, _| {
+                            position.set(position.get() + if shift { -1 } else { 1 });
+                        }),
+                    )
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let position = Rc::new(Cell::new(0));
+        let (fixture, cx) = cx.add_window_view({
+            let position = position.clone();
+            move |_, cx| EnterFixture {
+                field: cx.new(|cx| NyaInputState::new(cx, "")),
+                position,
+            }
+        });
+        let field = fixture.read_with(cx, |fixture, _| fixture.field.clone());
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+            window.focus(&field.read(cx).component_focus_handle(cx), cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(position.get(), 1);
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(position.get(), 0);
+        cx.update(|window, cx| {
+            field
+                .read(cx)
+                .component_state()
+                .unwrap()
+                .update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "拼", Some(0..1), window, cx);
+                });
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(position.get(), 0, "Enter must confirm composition first");
+        assert_eq!(field.read_with(cx, |field, cx| field.value(cx)), "拼");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(position.get(), 1);
+    }
+
+    #[gpui::test]
+    fn single_line_explicit_height_stays_stable_when_focused(cx: &mut TestAppContext) {
+        struct Fixture {
+            field: gpui::Entity<NyaInputState>,
+            height: f32,
+        }
+        impl Render for Fixture {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div().w(px(300.)).child(
+                    NyaInputShell::new("compact-path-input", &self.field)
+                        .compact()
+                        .bare()
+                        .height(px(self.height)),
+                )
+            }
+        }
+        cx.update(gpui_kit::init);
+        let (fixture, cx) = cx.add_window_view(|_, cx| Fixture {
+            field: cx.new(|cx| NyaInputState::new(cx, "/root")),
+            height: 20.,
+        });
+        for height in [20., 24., 32.] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.height = height;
+                cx.notify();
+            });
+            let field = fixture.read_with(cx, |fixture, _| fixture.field.clone());
+            for focused in [false, true] {
+                cx.update(|window, cx| {
+                    _ = window.draw(cx);
+                    if focused {
+                        field.update(cx, |field, cx| field.focus_with_cursor_at_end(window, cx));
+                    } else {
+                        window.blur(cx);
+                    }
+                    _ = window.draw(cx);
+                });
+                assert_eq!(
+                    cx.debug_bounds("compact-path-input").unwrap().size.height,
+                    px(height),
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn completion_keys_preserve_composition_and_report_caret_position(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        struct Fixture {
+            field: gpui::Entity<NyaInputState>,
+            tabs: Rc<Cell<usize>>,
+            escapes: Rc<Cell<usize>>,
+        }
+        impl Render for Fixture {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let tabs = self.tabs.clone();
+                let escapes = self.escapes.clone();
+                div().w(px(300.)).child(
+                    super::NyaInputShell::new("completion-test", &self.field)
+                        .height(px(32.))
+                        .on_completion_tab(move |_, _| {
+                            tabs.set(tabs.get() + 1);
+                            true
+                        })
+                        .on_escape(move |_, _| escapes.set(escapes.get() + 1)),
+                )
+            }
+        }
+        cx.update(gpui_kit::init);
+        let tabs = Rc::new(Cell::new(0));
+        let escapes = Rc::new(Cell::new(0));
+        let (fixture, cx) = cx.add_window_view({
+            let tabs = tabs.clone();
+            let escapes = escapes.clone();
+            move |_, cx| Fixture {
+                field: cx.new(|cx| NyaInputState::new(cx, "目录").track_position()),
+                tabs,
+                escapes,
+            }
+        });
+        let field = fixture.read_with(cx, |fixture, _| fixture.field.clone());
+        let positions = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|window, cx| {
+            _ = window.draw(cx);
+            field.update(cx, |field, cx| field.focus_with_cursor_at_end(window, cx));
+            let positions = positions.clone();
+            cx.subscribe(
+                &field,
+                move |_, event: &super::NyaInputPositionChanged, _| {
+                    positions.borrow_mut().push(event.0)
+                },
+            )
+        });
+        cx.run_until_parked();
+        assert!(field.read_with(cx, |field, cx| field.selection_at_end(cx)));
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(!field.read_with(cx, |field, cx| field.selection_at_end(cx)));
+        cx.simulate_keystrokes("right tab escape");
+        cx.run_until_parked();
+        assert_eq!(tabs.get(), 1);
+        assert_eq!(escapes.get(), 1);
+        assert!(positions.borrow().contains(&false));
+        assert_eq!(positions.borrow().last(), Some(&true));
+        cx.update(|window, cx| {
+            field
+                .read(cx)
+                .component_state()
+                .unwrap()
+                .update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "拼", Some(0..1), window, cx);
+                });
+        });
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(tabs.get(), 1, "Tab must not fill during composition");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(escapes.get(), 1, "Escape belongs to the input method");
+    }
+
+    #[gpui::test]
     fn composing_text_does_not_submit_or_dismiss_the_form(cx: &mut TestAppContext) {
         use gpui::EntityInputHandler as _;
         cx.update(gpui_kit::init);
@@ -2714,5 +3246,80 @@ mod tests {
             placeholder.as_ref(),
             "例如：ls -la 使用 {{变量名}} 注入动态参数。"
         );
+    }
+    #[gpui::test]
+    fn attachment_paste_interceptor_preserves_text_paste_and_undo(cx: &mut TestAppContext) {
+        struct Fixture {
+            field: gpui::Entity<NyaInputState>,
+            images: Rc<Cell<usize>>,
+        }
+        impl Render for Fixture {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let images = self.images.clone();
+                div().w(px(320.)).h(px(80.)).child(
+                    NyaInputShell::new("paste-field", &self.field)
+                        .multi_line()
+                        .on_paste(move |_, cx| {
+                            let image = cx.read_from_clipboard().is_some_and(|item| {
+                                item.entries()
+                                    .iter()
+                                    .any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)))
+                            });
+                            if image {
+                                images.set(images.get() + 1);
+                            }
+                            image
+                        }),
+                )
+            }
+        }
+        cx.update(gpui_kit::init);
+        let (fixture, cx) = cx.add_window_view(|_, cx| Fixture {
+            field: cx.new(|cx| NyaInputState::new(cx, "").multi_line(Some(2))),
+            images: Rc::new(Cell::new(0)),
+        });
+        let field = fixture.read_with(cx, |fixture, _| fixture.field.clone());
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+            field.update(cx, |field, cx| field.focus_with_cursor_at_end(window, cx));
+            cx.write_to_clipboard(ClipboardItem::new_string("plain text".into()));
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            field.read_with(cx, |field, cx| field.value(cx)),
+            "plain text"
+        );
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(
+                gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]).into(),
+            )
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        cx.run_until_parked();
+        assert_eq!(fixture.read_with(cx, |fixture, _| fixture.images.get()), 1);
+        assert_eq!(
+            field.read_with(cx, |field, cx| field.value(cx)),
+            "plain text"
+        );
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        cx.run_until_parked();
+        assert_eq!(field.read_with(cx, |field, cx| field.value(cx)), "");
     }
 }

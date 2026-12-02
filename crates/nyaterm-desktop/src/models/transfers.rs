@@ -1,7 +1,7 @@
 use gpui::{Pixels, ScrollHandle, UniformListScrollHandle, px};
 use nyaterm_core::transfer_speed::TransferSpeed;
 use nyaterm_files::file_browser::listing::FileBrowserSortColumn;
-use nyaterm_files::remote_file::{RemoteTextDocument, RemoteTextGeneration, RemoteTextWriteResult};
+use nyaterm_files::remote_file::{RemoteTextGeneration, RemoteTextWriteResult};
 use nyaterm_files::sftp::{
     SftpFileEntry, SftpFileProperties, SftpRemoteTextFile, SftpTransferControl,
 };
@@ -583,6 +583,7 @@ pub(crate) enum TransferJobOutput {
     /// of the target session's destination directory, used to update that
     /// session's browser cache without switching the active session.
     Sent {
+        retained_backups: Vec<String>,
         source_path: String,
         /// Set only after a verified cut has deleted the source.
         source_parent_path: Option<String>,
@@ -626,13 +627,14 @@ pub(crate) enum TransferJobOutput {
         tab_id: String,
         remote_path: String,
         generation: RemoteTextGeneration,
-        file: RemoteTextDocument,
+        file: nyaterm_files::text_document::EncodedTextDocument,
     },
     PreviewLoaded {
         tab_id: String,
         remote_path: String,
         generation: RemoteTextGeneration,
         content: crate::models::PreviewContent,
+        format: Option<nyaterm_core::file_encoding::FileTextFormat>,
     },
     /// A single lazily-rasterized PDF page finished rendering.
     PdfPageRendered {
@@ -648,10 +650,17 @@ pub(crate) enum TransferJobOutput {
         result: RemoteTextWriteResult,
     },
     ExternalOpened {
+        target:
+            Option<std::sync::Arc<nyaterm_files::file_browser::external_edit::ExternalEditTarget>>,
         remote_path: String,
         raw_path_token: Option<String>,
         local_path: PathBuf,
         baseline: nyaterm_files::local_revision::LocalFileVersion,
+    },
+    ExternalConflict {
+        remote_path: String,
+        raw_path_token: Option<String>,
+        local_path: PathBuf,
     },
     AiFileActionLoaded {
         remote_path: String,

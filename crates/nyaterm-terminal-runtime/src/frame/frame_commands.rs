@@ -19,6 +19,15 @@ pub(super) struct TerminalFrameScrollTarget {
 
 #[derive(Debug)]
 pub(super) enum TerminalFrameCommand {
+    LocalProgress {
+        session_id: String,
+        command: Box<nyaterm_terminal::local_progress::LocalProgressCommand>,
+    },
+    MoshFrame {
+        session_id: String,
+        frame: nyaterm_transport::mosh::MoshFrame,
+        scrollback_limit: usize,
+    },
     SetColorPalette {
         palette: nyaterm_terminal::colors::TerminalColorPalette,
     },
@@ -27,6 +36,10 @@ pub(super) enum TerminalFrameCommand {
         ids: std::collections::BTreeSet<nyaterm_terminal::command_blocks::CommandBlockId>,
     },
     SetLogicalLineSnapshots {
+        enabled: bool,
+        generation: super::frame_pipeline::TerminalLayoutGeneration,
+    },
+    SetIgnoreAlternateScreen {
         enabled: bool,
     },
     ExecutionRecording {
@@ -50,7 +63,8 @@ pub(super) enum TerminalFrameCommand {
     },
     CommandInput {
         session_id: String,
-        fallback: Option<nyaterm_terminal::TerminalLineId>,
+        fallback: Option<nyaterm_terminal::command_navigation::CommandSubmissionEvidence>,
+        input_activity: bool,
     },
     EnsureSession {
         session_id: String,
@@ -327,6 +341,27 @@ pub(super) fn push_terminal_frame_command(
     command: TerminalFrameCommand,
 ) {
     match command {
+        TerminalFrameCommand::LocalProgress {
+            session_id,
+            command,
+        } => {
+            if let nyaterm_terminal::local_progress::LocalProgressCommand::Update { id, .. } =
+                command.as_ref()
+                && let Some(TerminalFrameCommand::LocalProgress {
+                    session_id: previous_session,
+                    command: previous,
+                }) = commands.back_mut()
+                && previous_session == &session_id
+                && matches!(previous.as_ref(), nyaterm_terminal::local_progress::LocalProgressCommand::Update { id: previous_id, .. } if previous_id == id)
+            {
+                *previous = command;
+                return;
+            }
+            commands.push_back(TerminalFrameCommand::LocalProgress {
+                session_id,
+                command,
+            });
+        }
         TerminalFrameCommand::Output {
             session_id,
             data,
@@ -527,8 +562,10 @@ pub(super) fn terminal_frame_command_is_fence(_command: &TerminalFrameCommand) -
     if matches!(
         _command,
         TerminalFrameCommand::RekeySession { .. }
+            | TerminalFrameCommand::LocalProgress { .. }
             | TerminalFrameCommand::SetColorPalette { .. }
             | TerminalFrameCommand::SetCollapsedCommands { .. }
+            | TerminalFrameCommand::SetLogicalLineSnapshots { .. }
             | TerminalFrameCommand::NavigateCommand { .. }
             | TerminalFrameCommand::CommandInput { .. }
     ) {
@@ -578,6 +615,7 @@ pub(super) fn terminal_frame_command_priority_snapshot_insert_before(
 pub(super) fn terminal_frame_command_output_bytes(command: &TerminalFrameCommand) -> usize {
     match command {
         TerminalFrameCommand::ExecutionRecording { event, .. } => event.payload_bytes(),
+        TerminalFrameCommand::MoshFrame { frame, .. } => frame.byte_len(),
         TerminalFrameCommand::Output { data, .. } => data.len(),
         TerminalFrameCommand::DecodedOutput { text, .. }
         | TerminalFrameCommand::SyntheticOutput { text, .. }

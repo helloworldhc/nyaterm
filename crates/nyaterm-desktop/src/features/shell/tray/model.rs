@@ -375,14 +375,18 @@ fn protocol_key(kind: SessionKind) -> &'static str {
     match kind {
         SessionKind::LocalPty => "local",
         SessionKind::Ssh => "ssh",
+        SessionKind::Et => "et",
+        SessionKind::Mosh => "mosh",
         SessionKind::Telnet => "telnet",
         SessionKind::RawTcp => "raw tcp",
         SessionKind::Serial => "serial",
         SessionKind::Rdp => "rdp",
         SessionKind::Vnc => "vnc",
+        SessionKind::Spice => "spice",
         SessionKind::AdbShell => "adb shell",
         SessionKind::AdbFiles => "adb files",
         SessionKind::AdbScreen => "adb screen",
+        SessionKind::Ftp => "ftp",
     }
 }
 

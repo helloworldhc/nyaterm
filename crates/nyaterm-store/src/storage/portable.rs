@@ -427,6 +427,15 @@ impl ConnectionStore {
         snapshot
             .entities
             .insert("settings".to_string(), serde_json::to_string(&settings)?);
+        // Display may skip unknown protocols; a successful backup may not.
+        let (_, skipped) = self.list_connections_with_report()?;
+        if !skipped.is_empty() {
+            return Err(nyaterm_core::PortableSnapshotError::Codec(format!(
+                "Cannot export an incomplete backup: {} unreadable connection records",
+                skipped.len()
+            ))
+            .into());
+        }
         let sessions = if let Some(sessions) = sessions_override {
             sessions
         } else {
@@ -434,7 +443,13 @@ impl ConnectionStore {
             if snapshot_kind == PortableSnapshotKind::Sync {
                 strip_device_local_ssh_agent_settings(&mut sessions);
             }
-            serde_json::to_value(sessions)?
+            let mut value = serde_json::to_value(sessions)?;
+            // Typed readers perform compatibility migrations. Merge unknown
+            // fields by record identity without replacing their current values.
+            if snapshot_kind == PortableSnapshotKind::Backup {
+                merge_unknown_json(&self.v4_backup_sessions()?, &mut value);
+            }
+            value
         };
         snapshot
             .entities
@@ -521,6 +536,11 @@ impl ConnectionStore {
             "notes".to_string(),
             serde_json::to_string(&self.load_notes_snapshot()?)?,
         );
+        // The entities are complete here, which is the first moment the version
+        // can be decided: a backup that carries a browser connection declares a
+        // newer schema so an older build refuses it instead of dropping the
+        // record on the floor.
+        snapshot.declare_backup_schema();
         Ok(snapshot)
     }
 
@@ -574,9 +594,7 @@ impl ConnectionStore {
         snapshot_password: Option<&str>,
     ) -> Result<(), StorageError> {
         validate_raw_snapshot(snapshot)?;
-        if snapshot.meta.schema_version
-            == nyaterm_core::portable_snapshot::FIXED_SYNC_SNAPSHOT_SCHEMA_VERSION
-        {
+        if nyaterm_core::portable_snapshot::is_fixed_sync_schema(snapshot.meta.schema_version) {
             return Err(StorageError::InvalidData(
                 "Cloud sync snapshots require fixed-scope application".into(),
             ));
@@ -891,6 +909,7 @@ impl ConnectionStore {
             self.invalidate_completion();
         }
         bump_ssh_key_revision();
+        self.invalidate_credential_inputs();
         Ok(())
     }
 
@@ -1002,6 +1021,18 @@ fn is_known_portable_entity(entity: &str) -> bool {
 
 fn strip_device_local_ssh_agent_settings(sessions: &mut SessionsConfig) {
     for connection in &mut sessions.connections {
+        match &mut connection.config {
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            } => *auth_agent_policy = Default::default(),
+            _ => {}
+        }
         if let ConnectionType::Ssh {
             auth_agent_endpoint,
             agent_forwarding_config,
@@ -1019,6 +1050,25 @@ fn strip_device_local_ssh_agent_settings(sessions: &mut SessionsConfig) {
 fn validate_and_migrate_agent_settings(sessions: &mut SessionsConfig) -> Result<(), StorageError> {
     for connection in &mut sessions.connections {
         migrate_legacy_ssh_agent_settings(connection);
+        match &connection.config {
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            } => {
+                auth_agent_policy.validate().map_err(|error| {
+                    StorageError::PortableSnapshotEntity {
+                        entity: "sessions".to_string(),
+                        message: format!("invalid SSH Agent login policy: {error:?}"),
+                    }
+                })?;
+            }
+            _ => {}
+        }
         if let ConnectionType::Ssh {
             auth_agent_endpoint,
             agent_forwarding_config,
@@ -1083,6 +1133,18 @@ fn normalize_backup_agent_settings(sessions: &mut SessionsConfig) {
 
 fn preserve_device_local_ssh_agent_settings(incoming: &mut SessionsConfig, local: &SessionsConfig) {
     for connection in &mut incoming.connections {
+        match &mut connection.config {
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            } => *auth_agent_policy = Default::default(),
+            _ => {}
+        }
         let Some(local_connection) = local
             .connections
             .iter()
@@ -1090,6 +1152,32 @@ fn preserve_device_local_ssh_agent_settings(incoming: &mut SessionsConfig, local
         else {
             continue;
         };
+        if let (
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            },
+            ConnectionType::Ssh {
+                auth_agent_policy: local_policy,
+                ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy: local_policy,
+                ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy: local_policy,
+                ..
+            },
+        ) = (&mut connection.config, &local_connection.config)
+        {
+            *auth_agent_policy = local_policy.clone();
+        }
         if let (
             ConnectionType::Ssh {
                 auth_agent_endpoint,

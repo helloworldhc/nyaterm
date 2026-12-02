@@ -17,8 +17,8 @@ use crate::models::{
     TerminalFrameOutputEvent, TerminalFrameOutputSubmission, TerminalFrameParts,
     TerminalFrameSearchEvent, TerminalFrameSearchKey, TerminalFrameSearchPurpose,
     TerminalFrameSnapshotEvent, TerminalFrameSnapshotPurpose, TerminalPresentation,
-    TerminalSearchMode, TerminalViewState, TerminalWindowNode, TerminalWorkPolicy,
-    WorkspacePaneNode, terminal_action_link_matcher_key, terminal_frame_scroll_window_extra_rows,
+    TerminalViewState, TerminalWindowNode, TerminalWorkPolicy, WorkspacePaneNode,
+    terminal_action_link_matcher_key, terminal_frame_scroll_window_extra_rows,
     terminal_frame_search_result_is_current, terminal_geometry_diagnostics_enabled,
     terminal_snapshot_matches_grid_geometry,
 };
@@ -32,14 +32,13 @@ const TERMINAL_FIND_REQUEST_RETRY: Duration = Duration::from_millis(500);
 
 fn terminal_find_request_still_pending(
     pending_key: Option<&TerminalFrameSearchKey>,
-    pending_revision: u64,
+    _pending_revision: u64,
     pending_at: Option<Instant>,
     key: &TerminalFrameSearchKey,
-    revision: u64,
+    _revision: u64,
     now: Instant,
 ) -> bool {
     pending_key == Some(key)
-        && pending_revision == revision
         && pending_at
             .is_some_and(|at| now.saturating_duration_since(at) < TERMINAL_FIND_REQUEST_RETRY)
 }
@@ -267,6 +266,18 @@ impl NyaTermApp {
             .submit_decoded_output(session_id.to_string(), text);
     }
 
+    pub(in crate::features) fn submit_mosh_frame(
+        &self,
+        session_id: &str,
+        frame: nyaterm_transport::mosh::MoshFrame,
+    ) {
+        self.terminal.view.frame_pipeline.submit_mosh_frame(
+            session_id.to_owned(),
+            frame,
+            self.terminal_scrollback_line_limit(),
+        );
+    }
+
     pub(in crate::features) fn submit_terminal_frame_output(
         &self,
         session_id: &str,
@@ -278,6 +289,30 @@ impl NyaTermApp {
             self.effective_session_encoding(session_id),
             self.terminal_scrollback_line_limit(),
         );
+    }
+
+    pub(in crate::features) fn submit_terminal_local_progress(
+        &self,
+        session_id: &str,
+        command: nyaterm_terminal::local_progress::LocalProgressCommand,
+    ) {
+        if self.terminal.session_id_is_retired(session_id) {
+            return;
+        }
+        if matches!(
+            command,
+            nyaterm_terminal::local_progress::LocalProgressCommand::Begin { .. }
+        ) {
+            self.terminal.view.frame_pipeline.ensure_session(
+                session_id.to_owned(),
+                self.effective_session_encoding(session_id),
+                self.terminal_scrollback_line_limit(),
+            );
+        }
+        self.terminal
+            .view
+            .frame_pipeline
+            .submit_local_progress(session_id.to_owned(), command);
     }
 
     pub(in crate::features) fn submit_terminal_frame_outputs(
@@ -584,7 +619,12 @@ impl NyaTermApp {
         match purpose {
             TerminalFrameSearchPurpose::Find => {
                 if view.search_result.as_ref().is_some_and(|result| {
-                    terminal_frame_search_result_is_current(result, &key, view.screen_revision)
+                    !result.partial
+                        && terminal_frame_search_result_is_current(
+                            result,
+                            &key,
+                            view.screen_revision,
+                        )
                 }) || terminal_find_request_still_pending(
                     view.pending_search_key.as_ref(),
                     view.pending_search_revision,
@@ -715,6 +755,16 @@ impl NyaTermApp {
         }
         requested |= self.request_active_terminal_buffer_search();
         requested
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn flush_terminal_frames_for_test(&mut self, cx: &mut Context<Self>) {
+        self.terminal.view.frame_pipeline.flush_for_test();
+        while self.terminal.view.frame_pipeline.queued_event_count() > 0
+            || !self.terminal.view.pending_frame_events.is_empty()
+        {
+            self.drain_terminal_frame_events(cx);
+        }
     }
 
     pub(in crate::features) fn drain_terminal_frame_events(
@@ -891,6 +941,10 @@ impl NyaTermApp {
                 result,
                 frame,
             } => {
+                if frame.layout_generation != self.terminal.view.frame_pipeline.layout_generation()
+                {
+                    return TerminalFrameApplyResult::default();
+                }
                 let stale = self
                     .terminal
                     .view
@@ -953,7 +1007,7 @@ impl NyaTermApp {
                 self.clear_terminal_scroll_residual_for_session(Some(&snapshot.session_id));
                 self.apply_terminal_snapshot_frame(snapshot, cx)
             }
-            TerminalFrameEvent::Search(search) => self.apply_terminal_search_frame(search),
+            TerminalFrameEvent::Search(search) => self.apply_terminal_search_frame(search, cx),
         }
     }
 
@@ -963,6 +1017,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) -> TerminalFrameApplyResult {
         let TerminalFrameOutputEvent {
+            layout_generation,
             session_id,
             visible_text,
             recording_text_bytes,
@@ -981,6 +1036,30 @@ impl NyaTermApp {
         if !self.session.has_session(&session_id) {
             return TerminalFrameApplyResult::default();
         }
+        self.terminal
+            .editing
+            .sessions
+            .entry(session_id.clone())
+            .or_default()
+            .command_running = command_running;
+        // Output effects and text remain ordered even when their picture predates
+        // the current preview. Only presentation data is rejected.
+        let layout_current =
+            layout_generation == self.terminal.view.frame_pipeline.layout_generation();
+        let snapshot = snapshot.filter(|_| layout_current);
+        let action_links = action_links.filter(|_| layout_current);
+        let snapshot = if !self.settings.summary().terminal_show_command_blocks
+            || self
+                .terminal
+                .view
+                .views
+                .get(&session_id)
+                .is_some_and(|view| view.command_blocks.collapsed.is_empty())
+        {
+            snapshot.map(crate::models::terminal::command_blocks::expanded_command_snapshot)
+        } else {
+            snapshot
+        };
         let has_snapshot = snapshot.is_some();
         if terminal_geometry_diagnostics_enabled() {
             tracing::info!(
@@ -1037,7 +1116,16 @@ impl NyaTermApp {
                     view.screen.rows(),
                 )
             });
-            if is_visible {
+            if !layout_current {
+                view.apply_output_from_previous_layout(
+                    &visible_text,
+                    protocol_state,
+                    accepted_bytes,
+                    skipped_output_bytes,
+                    revision,
+                );
+                need_live_snapshot = is_visible;
+            } else if is_visible {
                 if let Some(snapshot) = snapshot {
                     shell_edit_snapshot_available = true;
                     view.apply_terminal_frame_parts(TerminalFrameParts {
@@ -1231,6 +1319,21 @@ impl NyaTermApp {
         mut frame: TerminalFrameSnapshotEvent,
         cx: &mut Context<Self>,
     ) -> TerminalFrameApplyResult {
+        // Check before completing an offset: an old reply must not clear a new request.
+        if frame.layout_generation != self.terminal.view.frame_pipeline.layout_generation() {
+            return TerminalFrameApplyResult::default();
+        }
+        if !self.settings.summary().terminal_show_command_blocks
+            || self
+                .terminal
+                .view
+                .views
+                .get(&frame.session_id)
+                .is_some_and(|view| view.command_blocks.collapsed.is_empty())
+        {
+            frame.snapshot =
+                crate::models::terminal::command_blocks::expanded_command_snapshot(frame.snapshot);
+        }
         let current_revision = {
             let Some(view) = self.terminal.view.views.get_mut(&frame.session_id) else {
                 return TerminalFrameApplyResult::default();
@@ -1475,13 +1578,15 @@ impl NyaTermApp {
     fn apply_terminal_search_frame(
         &mut self,
         frame: TerminalFrameSearchEvent,
+        cx: &mut Context<Self>,
     ) -> TerminalFrameApplyResult {
         let session_id = frame.session_id.clone();
         let result_key = frame.result.key.clone();
         if matches!(
             frame.purpose,
             TerminalFrameSearchPurpose::Find | TerminalFrameSearchPurpose::FindVisible { .. }
-        ) && (self.session.active_id() != Some(session_id.as_str())
+        ) && (!self.terminal.search.open
+            || self.session.active_id() != Some(session_id.as_str())
             || self.terminal_search_key().as_ref() != Some(&result_key))
         {
             return TerminalFrameApplyResult::default();
@@ -1558,12 +1663,28 @@ impl NyaTermApp {
         if !result_applied {
             return TerminalFrameApplyResult::default();
         }
-        if frame.purpose == TerminalFrameSearchPurpose::Find {
+        if matches!(
+            frame.purpose,
+            TerminalFrameSearchPurpose::Find | TerminalFrameSearchPurpose::FindVisible { .. }
+        ) {
             let matches = self.terminal_buffer_matches().unwrap_or_default();
             let occurrences = self.terminal_buffer_occurrence_ranges();
-            self.terminal.search.active_index = previous_position.map_or(0, |position| {
-                terminal_search_index_for_position(&matches, &occurrences, position)
-            });
+            if let Some(position) = self.terminal.search.initial_anchor.or(previous_position)
+                && !occurrences.is_empty()
+            {
+                self.terminal.search.active_index =
+                    terminal_search_index_for_position(&matches, &occurrences, position);
+                if self.terminal.search.initial_anchor.take().is_some() {
+                    let hit = &matches[occurrences[self.terminal.search.active_index].start];
+                    let view = &self.terminal.view.views[&session_id];
+                    let bottom = view.total_rows_for_ui().saturating_sub(view.scroll_offset);
+                    if !(bottom.saturating_sub(view.viewport_rows_for_ui())..bottom)
+                        .contains(&hit.line_index)
+                    {
+                        self.reveal_terminal_absolute_line(hit.line_index, cx);
+                    }
+                }
+            }
         }
         let is_visible = self.terminal_session_has_visible_surface(&session_id);
         if matches!(
@@ -1577,7 +1698,6 @@ impl NyaTermApp {
                 is_visible,
                 self.session.active_id(),
                 self.terminal.search.open,
-                self.terminal.search.mode,
                 TerminalFrameSearchKeys {
                     current: current_search_key.as_ref(),
                     result: &result_key,
@@ -1640,6 +1760,9 @@ impl NyaTermApp {
         command_running: bool,
         cx: &mut Context<Self>,
     ) {
+        if effects.bell {
+            self.request_terminal_bell(session_id, cx);
+        }
         let mut pending_pty_writes = effects.pty_write;
         let mut clipboard_store = effects.clipboard_store;
         let mut clipboard_loads = effects.clipboard_loads;
@@ -2257,6 +2380,50 @@ fn collect_workspace_pane_node_visible_session_ids<'a>(
 
 #[cfg(test)]
 mod frame_event_queue_tests {
+    #[test]
+    fn late_folded_snapshot_cannot_hide_output_after_disabling_command_rail() {
+        use crate::features::test_support::app_with_visible_local_session;
+        use crate::models::{TerminalFrameSnapshotEvent, TerminalFrameSnapshotPurpose};
+        use crate::test_support::{TestAppCleanup, TestConfigDir};
+        use gpui::{AppContext, TestAppContext};
+        use nyaterm_terminal::TerminalScreen;
+        use std::sync::Arc;
+        use std::time::Duration;
+        let dir = TestConfigDir::new("nyaterm-late-command-fold");
+        let mut cx = TestAppContext::single();
+        let _cleanup = TestAppCleanup::new(&cx);
+        let app = app_with_visible_local_session(&mut cx, dir.path(), "s1");
+        cx.update_entity(&app, |app, cx| {
+            let mut screen = TerminalScreen::new(20, 8);
+            screen.advance(b"$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\ntwo\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+            let id = screen.snapshot().command_blocks[0].id;
+            screen.set_collapsed_commands([id].into());
+            let snapshot = Arc::new(screen.viewport_snapshot(0));
+            assert!(snapshot.display_rows.as_ref().unwrap().has_folds());
+            app.terminal.view.views.get_mut("s1").unwrap().screen.resize(20, 8);
+            app.settings.set_terminal_command_blocks(false);
+            for enabled in [false, true] {
+                app.settings.set_terminal_command_blocks(enabled);
+                app.apply_terminal_snapshot_frame(TerminalFrameSnapshotEvent {
+                    layout_generation: Default::default(),
+                    session_id: "s1".into(),
+                    offset: 0,
+                    snapshot: snapshot.clone(),
+                    action_links: None,
+                    revision: 100,
+                    purpose: TerminalFrameSnapshotPurpose::Paint,
+                    snapshot_duration: Duration::ZERO,
+                    snapshot_stats: Default::default(),
+                    action_link_stats: Default::default(),
+                    process_duration: Duration::ZERO,
+                }, cx);
+                let applied = app.terminal.view.views["s1"].frame_snapshot.as_ref().unwrap();
+                assert!(applied.display_rows.is_none());
+                assert_eq!(applied.rows(), snapshot.rows());
+            }
+        });
+    }
+
     use nyaterm_terminal::action_links::prepare_terminal_frame_action_links;
     #[test]
     fn manual_wheel_at_live_bottom_and_input_end_same_screen_navigation() {
@@ -2359,6 +2526,7 @@ mod frame_event_queue_tests {
             view.screen_revision = 2;
             view.scroll_offset = 4;
             let frame = TerminalFrameSnapshotEvent {
+                layout_generation: Default::default(),
                 session_id: "s1".into(),
                 offset: result.display_offset,
                 snapshot,
@@ -2419,6 +2587,7 @@ mod frame_event_queue_tests {
             view.scroll_offset = 42;
             let event = |snapshot: Arc<nyaterm_terminal::TerminalSnapshot>, offset| {
                 crate::models::TerminalFrameSnapshotEvent {
+                    layout_generation: Default::default(),
                     session_id: "s1".into(),
                     offset,
                     snapshot,
@@ -2478,6 +2647,7 @@ mod frame_event_queue_tests {
 
     fn output_frame(session_id: &str, revision: u64) -> TerminalFrameEvent {
         TerminalFrameEvent::Output(TerminalFrameOutputEvent {
+            layout_generation: Default::default(),
             session_id: session_id.to_string(),
             visible_text: format!("rev-{revision}"),
             recording_text_bytes: 0,
@@ -2523,6 +2693,7 @@ mod frame_event_queue_tests {
 
     fn snapshot_frame(session_id: &str, offset: usize) -> TerminalFrameEvent {
         TerminalFrameEvent::Snapshot(TerminalFrameSnapshotEvent {
+            layout_generation: Default::default(),
             session_id: session_id.to_string(),
             offset,
             snapshot: std::sync::Arc::new(
@@ -3256,13 +3427,11 @@ fn terminal_search_frame_apply_result(
     is_visible: bool,
     active_session_id: Option<&str>,
     search_open: bool,
-    search_mode: TerminalSearchMode,
     keys: TerminalFrameSearchKeys<'_>,
 ) -> TerminalFrameApplyResult {
     let updates_active_buffer_search = is_current_revision
         && is_visible
         && search_open
-        && search_mode == TerminalSearchMode::Buffer
         && active_session_id == Some(session_id.as_str())
         && keys.current == Some(keys.result);
     TerminalFrameApplyResult {
@@ -3334,6 +3503,14 @@ fn terminal_apply_search_result_to_view(
                 view.pending_selected_occurrence_key = None;
             }
         }
+    }
+    if purpose == TerminalFrameSearchPurpose::Find && result.revision < view.screen_revision {
+        let mut retained = result.clone();
+        if !retained.retain_stable_history(view.history_state(), view.screen_revision) {
+            return false;
+        }
+        view.search_result = Some(retained);
+        return true;
     }
     if result.revision != view.screen_revision
         || (matches!(

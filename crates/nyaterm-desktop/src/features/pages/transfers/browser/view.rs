@@ -224,7 +224,9 @@ pub(in crate::features::pages::transfers) fn transfer_browser_view(
             can_transfer && !transfer_browser_path_is_root(&current_browser_path);
         let show_list_scrollbar = can_transfer && !browser.loading && !visible_entries.is_empty();
         let auto_sync_cwd = browser.auto_sync_cwd_enabled;
-        let auto_cwd_tracking_available = can_transfer && browser.connection_id.is_some();
+        let auto_cwd_tracking_available = can_transfer
+            && browser.connection_id.is_some()
+            && (browser.cwd_tracking.can_follow() || auto_sync_cwd);
         let external_drop_hover = browser.external_drop_hover;
         let rows: AnyElement = if browser.loading {
             div()
@@ -445,14 +447,14 @@ pub(in crate::features::pages::transfers) fn transfer_browser_view(
                                         .child(transfer_toolbar_divider(palette))
                                         .child(compact_transfer_upload_menu_button(
                                             palette,
-                                            t!("fileExplorer.upload"),
+                                            format!("{} ({})", t!("fileExplorer.upload"), browser.upload_shortcut),
                                             cx,
                                         ))
                                         .child(compact_transfer_toolbar_button_enabled(
                                             palette,
                                             "transfer-browser-download-selected",
                                             "icons/fe/download.svg",
-                                            t!("fileExplorer.downloadSelected"),
+                                            format!("{} ({})", t!("fileExplorer.downloadSelected"), browser.download_shortcut),
                                             footer_stats.selected_item_count > 0,
                                             cx.listener(|panel, _, window, cx| panel.with_app(cx, |this, cx| {
                                                 this.start_selected_sftp_download_jobs(window, cx);
@@ -544,23 +546,9 @@ pub(in crate::features::pages::transfers) fn transfer_browser_view(
                         )
                         .when(search_expanded && !tree_mode, |toolbar| {
                             toolbar.child(
-                                div()
+                                nyaterm_ui::file_navigation::search_overlay(palette, div().h_full().min_w_0().flex_1().flex().children(search_input))
                                     .id(SharedString::from("transfer-browser-search-overlay"))
-                                    .absolute()
-                                    .top(px(4.))
-                                    .bottom(px(4.))
-                                    .left(px(6.))
-                                    .right(px(6.))
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(palette.primary))
-                                    .bg(rgb(palette.surface))
-                                    .shadow_lg()
-                                    .occlude()
-                                    .flex()
-                                    .items_center()
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .children(search_input),
+                                    .on_click(|_, _, cx| cx.stop_propagation()),
                             )
                         }),
                 )
@@ -758,12 +746,8 @@ pub(in crate::features::pages::transfers) fn transfer_browser_view(
                                 palette,
                                 "transfer-browser-footer-sync-cwd",
                                 "icons/fe/folder-sync.svg",
-                                if can_transfer {
-                                    t!("fileExplorer.syncTerminalPath")
-                                } else {
-                                    t!("fileExplorer.cwdTrackingUnavailable")
-                                },
-                                can_transfer,
+                                t!(browser.cwd_tracking.hint_key()),
+                                can_transfer && browser.cwd_tracking == crate::models::transfer_ui::TransferCwdTracking::Ready,
                                 cx.listener(|panel, _, _window, cx| panel.with_app(cx, |this, cx| {
                                     this.start_transfer_sync_cwd_job(cx);
                                 })),
@@ -772,8 +756,10 @@ pub(in crate::features::pages::transfers) fn transfer_browser_view(
                                     palette,
                                     "transfer-browser-footer-auto-sync",
                                     "icons/fe/sync.svg",
-                                    if auto_cwd_tracking_available {
+                                    if browser.cwd_tracking.can_follow() && browser.connection_id.is_some() {
                                         t!("fileExplorer.autoSyncTerminalPath")
+                                    } else if browser.connection_id.is_some() {
+                                        t!(browser.cwd_tracking.hint_key())
                                     } else {
                                         t!("fileExplorer.cwdTrackingUnavailable")
                                     },

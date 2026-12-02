@@ -3,9 +3,11 @@
 //! Split out of `storage.rs` by domain. Document keys, record shapes and the
 //! trimming rules are unchanged; this only moves the code.
 
+use std::collections::HashMap;
+
 use super::{
     ConnectionStore, SETTINGS_AI_AUDIT, SETTINGS_AI_HISTORY, SETTINGS_TABLE, StorageError,
-    merge_unknown_json,
+    merge_unknown_json, write_json_in_txn,
 };
 use nyaterm_core::ai::{normalize_ai_history_sessions, validate_ai_session_scope};
 use nyaterm_core::{
@@ -25,10 +27,49 @@ impl ConnectionStore {
     }
     pub fn save_ai_history(&self, mut history: AiHistoryFile) -> Result<(), StorageError> {
         trim_ai_history(&mut history);
+        let bodies = history
+            .messages
+            .iter()
+            .flat_map(|message| message.attachments.iter())
+            .filter(|attachment| attachment.content.is_some())
+            .cloned()
+            .collect::<Vec<_>>();
         let mut next = serde_json::to_value(history)?;
-        let current = self.load_settings_doc_value(SETTINGS_AI_HISTORY, serde_json::Value::Null)?;
+        let mut current =
+            self.load_settings_doc_value(SETTINGS_AI_HISTORY, serde_json::Value::Null)?;
+        // Message identity is scoped to its session. Merge newer projections'
+        // unknown fields first, retaining older non-conflicting fields as well.
+        // The generic array merger only matches the first row by id.
+        let current_messages = current
+            .as_object_mut()
+            .and_then(|root| root.remove("messages"))
+            .unwrap_or_default();
         merge_unknown_json(&current, &mut next);
-        self.save_settings_doc_value(SETTINGS_AI_HISTORY, &next)?;
+        if let (Some(current_messages), Some(next_messages)) = (
+            current_messages.as_array(),
+            next.get_mut("messages")
+                .and_then(serde_json::Value::as_array_mut),
+        ) {
+            let mut by_key: HashMap<_, Vec<_>> = HashMap::new();
+            for message in current_messages.iter().rev() {
+                if let Some(key) = ai_message_json_key(message) {
+                    by_key.entry(key).or_default().push(message);
+                }
+            }
+            for message in next_messages {
+                if let Some(previous) =
+                    ai_message_json_key(message).and_then(|key| by_key.get(&key))
+                {
+                    for projection in previous {
+                        merge_unknown_json(projection, message);
+                    }
+                }
+            }
+        }
+        let txn = self.db.begin_write()?;
+        super::ai_attachments::write_bodies(&txn, &next, &bodies)?;
+        write_json_in_txn(&txn, SETTINGS_TABLE, SETTINGS_AI_HISTORY, &next)?;
+        txn.commit()?;
         Ok(())
     }
     pub fn append_ai_user_message(
@@ -54,8 +95,38 @@ impl ConnectionStore {
         agent_kind: AiAgentKind,
         scope: AiSessionScope,
     ) -> Result<(), StorageError> {
+        self.append_ai_user_message_with_attachments(
+            session_id,
+            connection_id,
+            user_input,
+            agent_kind,
+            scope,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_ai_user_message_with_attachments(
+        &self,
+        session_id: &str,
+        connection_id: Option<String>,
+        user_input: String,
+        agent_kind: AiAgentKind,
+        scope: AiSessionScope,
+        message_id: Option<String>,
+        attachments: Vec<nyaterm_core::ai::AiAttachment>,
+    ) -> Result<(), StorageError> {
+        nyaterm_core::ai::attachments::validate_batch(&attachments)
+            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
         let now = now_rfc3339();
-        let title = ai_session_title(&user_input);
+        let title = ai_session_title(if user_input.trim().is_empty() {
+            attachments
+                .first()
+                .map_or("", |attachment| attachment.name.as_str())
+        } else {
+            &user_input
+        });
         let session_id = session_id.to_string();
         let mut history = self.load_ai_history()?;
         if let Some(session) = history
@@ -85,8 +156,13 @@ impl ConnectionStore {
                 backend_metadata: None,
             });
         }
+        let id = message_id.unwrap_or_else(|| format!("msg-{}", uuid()));
+        history
+            .messages
+            .retain(|message| message.id != id || message.session_id != session_id);
         history.messages.push(AiMessage {
-            id: format!("msg-{}", uuid()),
+            attachments,
+            id,
             session_id,
             role: AiMessageRole::User,
             content: user_input,
@@ -105,7 +181,27 @@ impl ConnectionStore {
         {
             session.updated_at = message.created_at.clone();
         }
-        history.messages.push(message);
+        // Native agent runs re-persist the in-memory assistant message at every
+        // projection point, so the same id is appended repeatedly with growing
+        // content. Match the read-side last-projection policy, keep its position
+        // in the transcript, and remove earlier duplicates from legacy history.
+        if let Some(last) = history
+            .messages
+            .iter()
+            .rposition(|item| item.id == message.id && item.session_id == message.session_id)
+        {
+            let previous = std::mem::replace(&mut history.messages[last], message);
+            let mut position = 0;
+            history.messages.retain(|item| {
+                let keep = position == last
+                    || item.id != previous.id
+                    || item.session_id != previous.session_id;
+                position += 1;
+                keep
+            });
+        } else {
+            history.messages.push(message);
+        }
         self.save_ai_history(history)
     }
 
@@ -124,6 +220,21 @@ impl ConnectionStore {
             .ok_or_else(|| {
                 StorageError::InvalidData(format!("AI session {session_id} not found"))
             })?;
+        if !nyaterm_core::ai::external_agents::same_agent(&session.agent_kind, &agent_kind) {
+            return Err(StorageError::InvalidData(
+                "External session belongs to another Agent instance".into(),
+            ));
+        }
+        if let Some(binding) = &backend_metadata.external_binding
+            && (nyaterm_core::ai::external_agents::profile_id(&agent_kind)
+                != Some(binding.profile_id.as_str())
+                || binding.external_id != external_session_id
+                || binding.protocol != "acp_v1")
+        {
+            return Err(StorageError::InvalidData(
+                "Invalid ACP session binding".into(),
+            ));
+        }
         session.agent_kind = agent_kind;
         session.external_session_id = Some(external_session_id);
         session.backend_metadata = Some(backend_metadata);
@@ -137,12 +248,33 @@ impl ConnectionStore {
         Ok(sessions)
     }
     pub fn list_ai_messages(&self, session_id: &str) -> Result<Vec<AiMessage>, StorageError> {
-        Ok(self
+        let messages: Vec<AiMessage> = self
             .load_ai_history()?
             .messages
             .into_iter()
             .filter(|message| message.session_id == session_id)
-            .collect())
+            .collect();
+        // Databases written before `append_ai_message` replaced projections in
+        // place hold several rows sharing one message id. Keep the latest
+        // projection of each id so every message renders once.
+        let mut last_position = std::collections::HashMap::with_capacity(messages.len());
+        for (index, message) in messages.iter().enumerate() {
+            last_position.insert(message.id.clone(), index);
+        }
+        let mut messages: Vec<AiMessage> = messages
+            .into_iter()
+            .enumerate()
+            .filter(|(index, message)| last_position.get(message.id.as_str()) == Some(index))
+            .map(|(_, message)| message)
+            .collect();
+        for message in &mut messages {
+            for attachment in &mut message.attachments {
+                attachment.content_unavailable = self
+                    .resolve_ai_attachment(attachment.clone())?
+                    .content_unavailable;
+            }
+        }
+        Ok(messages)
     }
     pub fn rebind_ai_session(
         &self,
@@ -223,6 +355,13 @@ impl ConnectionStore {
     }
 }
 
+fn ai_message_json_key(message: &serde_json::Value) -> Option<(String, String)> {
+    Some((
+        message.get("sessionId")?.as_str()?.to_string(),
+        message.get("id")?.as_str()?.to_string(),
+    ))
+}
+
 fn ai_session_title(user_input: &str) -> String {
     let title = user_input.chars().take(42).collect::<String>();
     let title = title.trim();
@@ -259,6 +398,7 @@ mod tests {
 
         store
             .append_ai_message(AiMessage {
+                attachments: Vec::new(),
                 id: "assistant-1".to_string(),
                 session_id: "session-1".to_string(),
                 role: AiMessageRole::Assistant,
@@ -494,6 +634,7 @@ mod tests {
                 AiAgentKind::Codex,
                 "thread-1".to_string(),
                 AiSessionBackendMetadata {
+                    external_binding: None,
                     backend: AiBackendKind::Codex,
                     external_thread_id: Some("thread-1".to_string()),
                     codex_terminal_tools_version: Some(1),
@@ -571,5 +712,282 @@ mod tests {
         assert_eq!(limited[0].id, "audit-later");
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn append_ai_message_replaces_the_earlier_projection_of_an_id() {
+        let dir = unique_temp_dir("ai-message-projection-upsert");
+        let store = ConnectionStore::open(&dir).expect("store");
+        store
+            .append_ai_user_message("session-1", None, "prompt".to_string())
+            .expect("append user");
+
+        let message = |content: &str| AiMessage {
+            attachments: Vec::new(),
+            id: "assistant-1".to_string(),
+            session_id: "session-1".to_string(),
+            role: AiMessageRole::Assistant,
+            content: content.to_string(),
+            created_at: "2026-04-28T00:00:02Z".to_string(),
+            reasoning_content: None,
+            command_cards: Vec::new(),
+        };
+        store
+            .append_ai_message(message("partial answer"))
+            .expect("first projection");
+        store
+            .append_ai_message(message("final answer"))
+            .expect("second projection");
+
+        let messages = store.list_ai_messages("session-1").expect("messages");
+        assert_eq!(messages.len(), 2);
+        // The latest projection replaces the earlier row in place, preserving
+        // the message's position in the transcript.
+        assert_eq!(messages[1].id, "assistant-1");
+        assert_eq!(messages[1].content, "final answer");
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn append_ai_message_repairs_legacy_duplicates_without_losing_latest_content_or_metadata() {
+        let dir = unique_temp_dir("ai-message-legacy-upsert");
+        let store = ConnectionStore::open(&dir).expect("store");
+        let message = |session: &str, id: &str, content: &str| {
+            serde_json::json!({
+                "id": id,
+                "sessionId": session,
+                "role": "assistant",
+                "content": content,
+                "createdAt": "2026-04-28T00:00:02Z"
+            })
+        };
+        let mut partial = message("session-1", "assistant-1", "partial");
+        partial["futureMessage"] = serde_json::json!({"older": true, "version": "old"});
+        let mut old_final = message("session-1", "assistant-1", "old-final");
+        old_final["futureMessage"] = serde_json::json!({"newer": true, "version": "latest"});
+        let mut other_session = message("session-2", "assistant-1", "other session");
+        other_session["otherSessionField"] = serde_json::json!(true);
+        let legacy = serde_json::json!({
+            "futureRoot": true,
+            "sessions": (["session-1", "session-2"].map(|id| serde_json::json!({
+                "id": id,
+                "title": "Legacy",
+                "createdAt": "2026-04-28T00:00:00Z",
+                "updatedAt": "2026-04-28T00:00:02Z",
+                "futureSession": true
+            }))),
+            "messages": [
+                message("session-1", "before", "before"),
+                partial,
+                other_session.clone(),
+                message("session-1", "middle", "middle"),
+                old_final,
+                message("session-1", "after", "after")
+            ]
+        });
+        store
+            .save_settings_doc_value(SETTINGS_AI_HISTORY, &legacy)
+            .expect("write legacy history");
+        assert_eq!(
+            store.list_ai_messages("session-1").unwrap()[2].content,
+            "old-final"
+        );
+
+        let mut latest: AiMessage =
+            serde_json::from_value(message("session-1", "assistant-1", "new-final")).unwrap();
+        latest.reasoning_content = Some("latest reasoning".into());
+        // Repeated projections must remain idempotent after repairing old data.
+        for _ in 0..2 {
+            store.append_ai_message(latest.clone()).expect("upsert");
+            let messages = store.list_ai_messages("session-1").expect("messages");
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|message| message.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["before", "middle", "assistant-1", "after"]
+            );
+            assert_eq!(messages[2].content, "new-final");
+            assert_eq!(messages[2].reasoning_content, latest.reasoning_content);
+        }
+        drop(store);
+        let store = ConnectionStore::open(&dir).expect("reopen store");
+        let saved = store
+            .load_settings_doc_value(SETTINGS_AI_HISTORY, serde_json::Value::Null)
+            .expect("persisted history");
+        let records = saved["messages"].as_array().unwrap();
+        assert_eq!(records.len(), 5);
+        let latest_records: Vec<_> = records
+            .iter()
+            .filter(|record| record["sessionId"] == "session-1" && record["id"] == "assistant-1")
+            .collect();
+        assert_eq!(latest_records.len(), 1);
+        assert_eq!(latest_records[0]["content"], "new-final");
+        assert_eq!(
+            latest_records[0]["futureMessage"],
+            serde_json::json!({"older": true, "newer": true, "version": "latest"})
+        );
+        assert!(latest_records[0].get("otherSessionField").is_none());
+        let other = records
+            .iter()
+            .find(|record| record["sessionId"] == "session-2")
+            .unwrap();
+        assert_eq!(other["content"], other_session["content"]);
+        assert_eq!(other["otherSessionField"], true);
+        assert!(other.get("futureMessage").is_none());
+        assert_eq!(saved["futureRoot"], true);
+        assert!(
+            saved["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|session| session["futureSession"] == true)
+        );
+        assert_eq!(
+            store.list_ai_messages("session-1").unwrap()[2].content,
+            "new-final"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn list_ai_messages_keeps_the_last_projection_of_a_duplicated_id() {
+        let dir = unique_temp_dir("ai-message-projection-dedupe");
+        let store = ConnectionStore::open(&dir).expect("store");
+        store
+            .append_ai_user_message("session-1", None, "prompt".to_string())
+            .expect("append user");
+
+        // Simulate history written before projections were replaced in place:
+        // several rows share one id, and only the last snapshot is current.
+        let mut history = store.load_ai_history().expect("history");
+        for (index, content) in ["stale", "stale", "current"].iter().enumerate() {
+            history.messages.push(AiMessage {
+                attachments: Vec::new(),
+                id: "assistant-1".to_string(),
+                session_id: "session-1".to_string(),
+                role: AiMessageRole::Assistant,
+                content: (*content).to_string(),
+                created_at: format!("2026-04-28T00:00:0{index}Z"),
+                reasoning_content: None,
+                command_cards: Vec::new(),
+            });
+        }
+        store.save_ai_history(history).expect("save");
+
+        let messages = store.list_ai_messages("session-1").expect("messages");
+        let assistant: Vec<_> = messages
+            .iter()
+            .filter(|message| message.id == "assistant-1")
+            .collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0].content, "current");
+        // The surviving row keeps the last projection's position in the log.
+        assert_eq!(
+            messages.last().map(|message| message.id.as_str()),
+            Some("assistant-1")
+        );
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn generic_acp_history_round_trips_without_becoming_codex() {
+        use nyaterm_core::ai::external_agents::ExternalSessionBinding;
+        let dir = unique_temp_dir("generic-acp-history");
+        let store = ConnectionStore::open(&dir).unwrap();
+        let agent = AiAgentKind::Acp("custom".into());
+        store
+            .append_ai_user_message_scoped(
+                "generic",
+                None,
+                "saved history".into(),
+                agent.clone(),
+                AiSessionScope::default(),
+            )
+            .unwrap();
+        let metadata = AiSessionBackendMetadata {
+            backend: nyaterm_core::AiBackendKind::Acp,
+            external_binding: Some(ExternalSessionBinding {
+                profile_id: "custom".into(),
+                protocol: "acp_v1".into(),
+                revision: 3,
+                external_id: "external".into(),
+                working_directory: "cwd".into(),
+                config_directory: None,
+                source_session_id: None,
+                extra: Default::default(),
+            }),
+            ..Default::default()
+        };
+        store
+            .set_ai_session_external_metadata(
+                "generic",
+                agent.clone(),
+                "external".into(),
+                metadata.clone(),
+            )
+            .unwrap();
+        let history = store.load_ai_history().unwrap();
+        let session = history
+            .sessions
+            .iter()
+            .find(|session| session.id == "generic")
+            .unwrap();
+        assert_eq!(session.agent_kind, agent);
+        assert_eq!(session.backend_metadata.as_ref(), Some(&metadata));
+        assert_eq!(history.messages[0].content, "saved history");
+    }
+
+    #[test]
+    fn acp_binding_preserves_legacy_history_and_rejects_another_instance() {
+        use nyaterm_core::ai::external_agents::ExternalSessionBinding;
+        let dir = unique_temp_dir("acp-history-binding");
+        let store = ConnectionStore::open(&dir).unwrap();
+        store
+            .append_ai_user_message_scoped(
+                "legacy",
+                None,
+                "saved history".into(),
+                AiAgentKind::ClaudeCode,
+                AiSessionScope::default(),
+            )
+            .unwrap();
+        let binding = ExternalSessionBinding {
+            profile_id: "builtin-claude".into(),
+            protocol: "acp_v1".into(),
+            revision: 0,
+            external_id: "external".into(),
+            working_directory: "cwd".into(),
+            config_directory: None,
+            source_session_id: None,
+            extra: Default::default(),
+        };
+        let metadata = AiSessionBackendMetadata {
+            external_binding: Some(binding),
+            ..Default::default()
+        };
+        store
+            .set_ai_session_external_metadata(
+                "legacy",
+                AiAgentKind::Acp("builtin-claude".into()),
+                "external".into(),
+                metadata.clone(),
+            )
+            .unwrap();
+        let before = store.load_ai_history().unwrap();
+        assert!(
+            store
+                .set_ai_session_external_metadata(
+                    "legacy",
+                    AiAgentKind::Acp("another-profile".into()),
+                    "external".into(),
+                    metadata
+                )
+                .is_err()
+        );
+        assert_eq!(store.load_ai_history().unwrap(), before);
+        assert_eq!(before.messages[0].content, "saved history");
     }
 }

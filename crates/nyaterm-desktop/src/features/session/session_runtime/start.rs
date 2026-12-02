@@ -26,24 +26,27 @@ use rust_i18n::t;
 use super::super::NativeHostKeyVerifier;
 use super::{PendingSessionStartRegistration, SessionStartFocusTarget};
 use crate::features::formatting::{non_empty_string, parse_telnet_enter_mode};
-use crate::features::session::state::SerialConnectContinuation;
 use crate::features::{
     NyaTermApp, runtime_jobs::SessionStartSuccess, runtime_jobs::submit_session_start_job,
     session::AgentPromptBroker, session::CredentialPromptBroker, session::HostKeyPromptBroker,
     session::NativeOtpProvider, session::SavedConnectionStartOptions,
 };
-use crate::models::SessionLaunchConfig;
+use crate::models::{FtpSessionConfig, SessionLaunchConfig};
 
 fn session_start_focus_target(config: &ConnectionType) -> SessionStartFocusTarget {
     match config {
-        ConnectionType::Rdp { .. } | ConnectionType::Vnc { .. } => {
+        ConnectionType::Rdp { .. } | ConnectionType::Vnc { .. } | ConnectionType::Spice { .. } => {
             SessionStartFocusTarget::RemoteDesktop
         }
         ConnectionType::Adb { .. }
+        | ConnectionType::Et { .. }
+        | ConnectionType::Mosh { .. }
+        | ConnectionType::Browser { .. }
         | ConnectionType::Ssh { .. }
         | ConnectionType::LocalTerminal { .. }
         | ConnectionType::Telnet { .. }
-        | ConnectionType::Serial { .. } => SessionStartFocusTarget::Terminal,
+        | ConnectionType::Serial { .. }
+        | ConnectionType::Ftp { .. } => SessionStartFocusTarget::Terminal,
     }
 }
 
@@ -52,6 +55,8 @@ pub(in crate::features) struct SshSessionConfigBuildContext {
     pub attempt: nyaterm_transport::connection_attempt::ConnectionAttempt,
     pub(in crate::features) store: StoreBlockingClient,
     pub(in crate::features) host_key_policy: String,
+    /// Connection tests may validate trust but never change it, including on jump hosts.
+    pub(in crate::features) persist_known_hosts: bool,
     pub(in crate::features) x11_display: String,
     pub(in crate::features) default_encoding: String,
     pub(in crate::features) keep_alive_interval_secs: u32,
@@ -61,10 +66,77 @@ pub(in crate::features) struct SshSessionConfigBuildContext {
     pub(in crate::features) host_key_prompts: Arc<HostKeyPromptBroker>,
     pub(in crate::features) credential_prompts: Arc<CredentialPromptBroker>,
     pub(in crate::features) agent_prompts: Arc<AgentPromptBroker>,
+    pub(in crate::features) security_keys: Arc<nyaterm_transport::security_key::SecurityKeyService>,
     pub(in crate::features) otp_provider: Arc<NativeOtpProvider>,
 }
 
 impl SshSessionConfigBuildContext {
+    pub(in crate::features) fn prepare_spice_routes(
+        &self,
+        connection: &SavedConnection,
+        config: &mut nyaterm_remote_desktop::spice::protocol::SpiceSessionConfig,
+    ) -> Result<Vec<Arc<nyaterm_transport::network_route::NetworkRoute>>, String> {
+        use nyaterm_transport::network_route::NetworkRoute;
+        self.attempt.check()?;
+        if !connection
+            .network
+            .as_ref()
+            .is_some_and(|n| n.proxy_id.is_some() || n.proxy_jump_id.is_some())
+        {
+            return Ok(Vec::new());
+        }
+        let endpoint = &config.endpoint;
+        let proxy_target = endpoint
+            .proxy
+            .as_ref()
+            .map(|value| {
+                let url =
+                    url::Url::parse(value.expose_secret()).map_err(|_| "invalid SPICE proxy")?;
+                Ok::<_, &str>((
+                    url.host_str().ok_or("missing SPICE proxy host")?.to_owned(),
+                    url.port_or_known_default()
+                        .ok_or("missing SPICE proxy port")?,
+                ))
+            })
+            .transpose()?;
+        let mut routes: Vec<Arc<NetworkRoute>> = Vec::new();
+        let mut destinations = Vec::new();
+        for (enabled_port, relay) in [
+            (
+                endpoint
+                    .port
+                    .filter(|_| !config.settings.security.require_tls),
+                &mut config.tcp_relay,
+            ),
+            (endpoint.tls_port, &mut config.tls_relay),
+        ] {
+            let Some(port) = enabled_port else {
+                continue;
+            };
+            let destination = proxy_target
+                .clone()
+                .unwrap_or_else(|| (endpoint.host.expose_secret().to_owned(), port));
+            self.attempt.check()?;
+            let index = if let Some(index) = destinations.iter().position(|d| d == &destination) {
+                index
+            } else {
+                routes.push(
+                    NetworkRoute::start(self.network_route_config(
+                        connection,
+                        destination.0.clone(),
+                        destination.1,
+                    )?)
+                    .map_err(|_| "could not prepare SPICE route")?,
+                );
+                destinations.push(destination);
+                routes.len() - 1
+            };
+            *relay = Some(routes[index].endpoint.clone().into());
+        }
+        self.attempt.check()?;
+        Ok(routes)
+    }
+
     pub(in crate::features) fn build_config(
         &self,
         connection: &SavedConnection,
@@ -86,6 +158,33 @@ impl SshSessionConfigBuildContext {
             None
         };
         self.attempt.check()
+    }
+
+    /// Resolve the same proxy/jump route the real session would use.
+    ///
+    /// Connection tests call this for non-SSH protocols so a configured route
+    /// is exercised instead of silently testing a direct connection.
+    pub(in crate::features) fn network_route_config(
+        &self,
+        connection: &SavedConnection,
+        host: String,
+        port: u16,
+    ) -> Result<nyaterm_transport::network_route::NetworkRouteConfig, String> {
+        self.attempt.check()?;
+        let jump = load_proxy_jump_config_with_context(self, connection, &mut Vec::new())?
+            .map(|jump| *jump);
+        let proxy = if jump.is_none() {
+            load_proxy_config_with_context(self, connection)?
+        } else {
+            None
+        };
+        self.attempt.check()?;
+        Ok(nyaterm_transport::network_route::NetworkRouteConfig {
+            host,
+            port,
+            proxy,
+            jump,
+        })
     }
 }
 
@@ -185,9 +284,13 @@ impl NyaTermApp {
     ) {
         let external_rdp =
             matches!(&connection.config, ConnectionType::Rdp { backend, .. } if backend == "mstsc");
+        // Both of these hand the user to another application. Pulling focus back
+        // to a terminal input would take it away from the window that just opened.
+        let opens_outside_app =
+            external_rdp || matches!(&connection.config, ConnectionType::Browser { .. });
         let focus_target = session_start_focus_target(&connection.config);
         // A connect-time serial dialog owns focus until it resolves.
-        if self.continue_saved_connection_start(connection, options, cx) && !external_rdp {
+        if self.continue_saved_connection_start(connection, options, cx) && !opens_outside_app {
             self.focus_user_started_session_surface(focus_target, window, cx);
         }
     }
@@ -279,14 +382,8 @@ impl NyaTermApp {
                 cx.notify();
                 return false;
             }
-            return self.open_serial_connect_prompt(
-                connection,
-                SerialConnectContinuation::Start(Box::new(options)),
-                prompt,
-                port_hint,
-                baud_hint,
-                cx,
-            );
+            return self
+                .open_serial_connect_prompt(connection, options, prompt, port_hint, baud_hint, cx);
         }
 
         if matches!(connection.config, ConnectionType::Adb { .. }) {
@@ -298,6 +395,12 @@ impl NyaTermApp {
         // External clients own no application tab, credential request, or Relay.
         if matches!(&connection.config, ConnectionType::Rdp { backend, .. } if backend == "mstsc") {
             self.start_mstsc_connection(connection, launcher, cx);
+            return true;
+        }
+        // Same for a browser connection: the page opens in another application,
+        // so there is no tab to place and no pending entry to show.
+        if matches!(connection.config, ConnectionType::Browser { .. }) {
+            self.open_browser_connection(&connection, &options, cx);
             return true;
         }
         self.continue_saved_connection_start_in_app(connection, options, cx);
@@ -353,16 +456,15 @@ impl NyaTermApp {
                 return;
             }
         }
-        if matches!(connection.config, ConnectionType::Telnet { .. })
-            && connection.auth.as_ref().is_some_and(|auth| {
-                auth.mode == "password"
-                    && auth.password_source
-                        == Some(
-                            nyaterm_core::models::credentials::ConnectionPasswordSource::Account,
-                        )
-                    && auth.saved_account_id().is_none()
-            })
-        {
+        if matches!(
+            connection.config,
+            ConnectionType::Telnet { .. } | ConnectionType::Ftp { .. }
+        ) && connection.auth.as_ref().is_some_and(|auth| {
+            auth.mode == "password"
+                && auth.password_source
+                    == Some(nyaterm_core::models::credentials::ConnectionPasswordSource::Account)
+                && auth.saved_account_id().is_none()
+        }) {
             let message = account_auth_error_message(
                 nyaterm_core::models::credentials::AccountAuthError::MissingAccount,
             );
@@ -376,15 +478,27 @@ impl NyaTermApp {
             return;
         }
         if let Some(password_id) = saved_connection_password_id(&connection) {
-            let telnet_auth = matches!(connection.config, ConnectionType::Telnet { .. })
-                .then(|| connection.auth.clone().unwrap_or_default());
+            let telnet_auth = matches!(
+                connection.config,
+                ConnectionType::Telnet { .. } | ConnectionType::Ftp { .. }
+            )
+            .then(|| connection.auth.clone().unwrap_or_default());
+            // FTP connection-scoped passwords are encrypted password records,
+            // not saved accounts, so they must be loaded by their own id.
+            let ftp_direct_password = matches!(connection.config, ConnectionType::Ftp { .. })
+                && connection
+                    .auth
+                    .as_ref()
+                    .is_some_and(|auth| !auth.uses_account_password());
             let connection_name = connection.name.clone();
             self.shell
                 .set_status(format!("loading saved credentials for {connection_name}"));
             self.submit_store_request(
                 0,
                 store_request(StoreDomain::Security, move |store| {
-                    if let Some(auth) = telnet_auth {
+                    if ftp_direct_password {
+                        store.load_decrypted_password_by_id(&password_id)
+                    } else if let Some(auth) = telnet_auth {
                         store.load_account_for_auth(&auth)
                     } else {
                         store.load_decrypted_password_by_id(&password_id)
@@ -395,7 +509,17 @@ impl NyaTermApp {
                     let mut connection = connection;
                     let password = match event.outcome {
                         Ok(Some(entry)) => {
-                            if let ConnectionType::Telnet { username, .. } = &mut connection.config {
+                            if ftp_direct_password {
+                                // Vault passwords are entry-scoped; FTP keeps its
+                                // configured username and only takes the secret.
+                                if let Some(auth) = connection.auth.as_mut() {
+                                    auth.password = entry.password.clone();
+                                    auth.has_password = false;
+                                }
+                                entry.password.filter(|password| !password.trim().is_empty())
+                            } else if let ConnectionType::Telnet { username, .. }
+                            | ConnectionType::Ftp { username, .. } = &mut connection.config
+                            {
                                 let auth = connection.auth.clone().unwrap_or_default();
                                 match auth.resolve_account_auth(username, Some(&entry)) {
                                     Ok((account_username, password)) => {
@@ -422,8 +546,9 @@ impl NyaTermApp {
                                     }
                                 }
                                 return;
+                            } else {
+                                entry.password.filter(|password| !password.trim().is_empty())
                             }
-                            entry.password.filter(|password| !password.trim().is_empty())
                         },
                         Ok(None) => {
                             this.fail_start_preparation(&options, "saved password was not found".to_string(), cx);
@@ -538,6 +663,97 @@ impl NyaTermApp {
             ConnectionType::Adb { .. } => {
                 unreachable!("Android start is routed before credential resolution")
             }
+            ConnectionType::Browser { .. } => {
+                unreachable!("browser connections are opened before session preparation")
+            }
+            ConnectionType::Ftp {
+                host,
+                port,
+                username,
+                initial_directory,
+                local_initial_directory,
+                passive_mode,
+                ftp_filename_encoding_mode,
+                ftp_filename_encoding,
+                ftp_ascii_mode,
+                ftp_security_mode,
+                ftp_tls_version,
+                connect_timeout_ms,
+            } => {
+                let auth = connection.auth.clone().unwrap_or_default();
+                let login = if auth.mode == "none" {
+                    nyaterm_files::ftp::FtpLogin::anonymous(username.clone())
+                } else {
+                    match inline_connection_password(connection.auth.as_ref()) {
+                        Some(password) => {
+                            nyaterm_files::ftp::FtpLogin::password(username.clone(), password)
+                        }
+                        None => {
+                            let message = rust_i18n::t!("dialog.ftpPasswordRequired").to_string();
+                            self.fail_start_preparation(&options, message.clone(), cx);
+                            self.complete_mcp_session_open_failure(
+                                options.mcp_open_operation_id.as_deref().unwrap_or(""),
+                                &message,
+                            );
+                            self.shell.set_status(message);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                };
+                let (security_mode, tls_version) = match (
+                    nyaterm_files::ftp::FtpSecurityMode::parse(&ftp_security_mode),
+                    nyaterm_files::ftp::FtpTlsVersion::parse(&ftp_tls_version),
+                ) {
+                    (Ok(security), Ok(tls)) => (security, tls),
+                    _ => {
+                        let message = crate::features::ftp::labels::error_message(
+                            &nyaterm_files::ftp::FtpError::UnsupportedSettings,
+                        );
+                        self.fail_start_preparation(&options, message.clone(), cx);
+                        self.complete_mcp_session_open_failure(
+                            options.mcp_open_operation_id.as_deref().unwrap_or(""),
+                            &message,
+                        );
+                        self.shell.set_status(message);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let config = FtpSessionConfig {
+                    name: connection.name.clone(),
+                    host: host.clone(),
+                    port,
+                    username: username.trim().to_string(),
+                    initial_directory: initial_directory.clone(),
+                    local_initial_directory: local_initial_directory.clone(),
+                    config: nyaterm_files::ftp::FtpConfig {
+                        host,
+                        port,
+                        initial_directory,
+                        connect_timeout: std::time::Duration::from_millis(
+                            connect_timeout_ms.clamp(1_000, 120_000),
+                        ),
+                        passive_mode: nyaterm_files::ftp::FtpPassiveMode::parse(&passive_mode),
+                        filename_encoding_mode: nyaterm_files::ftp::FtpFilenameEncodingMode::parse(
+                            &ftp_filename_encoding_mode,
+                        ),
+                        filename_encoding: ftp_filename_encoding,
+                        ascii_mode: ftp_ascii_mode,
+                        security_mode,
+                        tls_version,
+                    },
+                    login,
+                };
+                self.begin_background_session_start(
+                    connection.name,
+                    SessionLaunchConfig::Ftp(config),
+                    Some(connection.id),
+                    AiExecutionProfile::Disabled,
+                    options,
+                    cx,
+                );
+            }
             ConnectionType::LocalTerminal {
                 shell_path,
                 shell_args,
@@ -642,7 +858,15 @@ impl NyaTermApp {
                     cx,
                 );
             }
-            ConnectionType::Ssh {
+            ConnectionType::Et {
+                ai_execution_profile,
+                ..
+            }
+            | ConnectionType::Mosh {
+                ai_execution_profile,
+                ..
+            }
+            | ConnectionType::Ssh {
                 ai_execution_profile,
                 ..
             } => {
@@ -724,7 +948,9 @@ impl NyaTermApp {
                     cx,
                 );
             }
-            ConnectionType::Rdp { .. } | ConnectionType::Vnc { .. } => {
+            ConnectionType::Rdp { .. }
+            | ConnectionType::Vnc { .. }
+            | ConnectionType::Spice { .. } => {
                 let relay = route.as_ref().map(|route| route.endpoint.clone());
                 let config = match self.saved_remote_desktop_launch_config(&connection, relay) {
                     Ok(config) => config,
@@ -746,6 +972,13 @@ impl NyaTermApp {
                 let session_id = match &config {
                     SessionLaunchConfig::Rdp(config) => self.schedule_rdp_runtime(
                         config.clone(),
+                        request_id.to_string(),
+                        pending.attempt.clone(),
+                        cx,
+                    ),
+                    SessionLaunchConfig::Spice(config) => self.schedule_spice_runtime(
+                        config.clone(),
+                        connection.clone(),
                         request_id.to_string(),
                         pending.attempt.clone(),
                         cx,
@@ -800,6 +1033,35 @@ impl NyaTermApp {
         relay: Option<nyaterm_core::connection_route::RelayEndpoint>,
     ) -> Result<SessionLaunchConfig, String> {
         match connection.config.clone() {
+            ConnectionType::Spice {
+                endpoint,
+                username,
+                settings,
+            } => {
+                if relay.is_some() {
+                    return Err("SPICE requires separate routes for TCP and TLS".into());
+                }
+                let session = nyaterm_remote_desktop::spice::protocol::SpiceSessionConfig {
+                    session_id: nyaterm_core::uuid(),
+                    endpoint: endpoint.into(),
+                    username: username.into(),
+                    password: inline_connection_password(connection.auth.as_ref())
+                        .unwrap_or_default()
+                        .into(),
+                    settings: settings.into(),
+                    credential_lifetime:
+                        nyaterm_remote_desktop::spice::protocol::SpiceCredentialLifetime::Saved,
+                    tcp_relay: None,
+                    tls_relay: None,
+                };
+                session.validate().map_err(str::to_owned)?;
+                Ok(SessionLaunchConfig::Spice(
+                    crate::models::session::SpiceLaunchConfig {
+                        name: connection.name.clone(),
+                        session,
+                    },
+                ))
+            }
             ConnectionType::Rdp {
                 host,
                 port,
@@ -809,11 +1071,12 @@ impl NyaTermApp {
                 security,
                 display,
                 clipboard,
+                redirection,
                 reconnect,
             } => {
                 let backend = parse_rdp_backend(&backend).map_err(|error| error.to_string())?;
                 let mut config = RdpSessionConfig {
-                    relay,
+                    relay: relay.map(Into::into),
                     backend,
                     windows_authentication: security.windows_authentication.clone(),
                     name: connection.name.clone(),
@@ -821,7 +1084,7 @@ impl NyaTermApp {
                     port,
                     username,
                     domain,
-                    password: inline_connection_password(connection.auth.as_ref()),
+                    password: inline_connection_password(connection.auth.as_ref()).map(Into::into),
                     use_nla: security.use_nla,
                     certificate_policy: parse_rdp_certificate_policy(&security.certificate_policy),
                     administrative_session: security.administrative_session,
@@ -833,6 +1096,7 @@ impl NyaTermApp {
                         enabled: reconnect.enabled,
                         max_attempts: reconnect.max_attempts,
                     },
+                    redirection: (&redirection).into(),
                 };
                 config.normalize_backend_settings();
                 Ok(SessionLaunchConfig::Rdp(config))
@@ -850,11 +1114,11 @@ impl NyaTermApp {
             } => {
                 let config = VncSessionConfig {
                     username: username.clone(),
-                    relay,
+                    relay: relay.map(Into::into),
                     name: connection.name.clone(),
                     host,
                     port,
-                    password: inline_connection_password(connection.auth.as_ref()),
+                    password: inline_connection_password(connection.auth.as_ref()).map(Into::into),
                     security: VncSecurityConfig {
                         mode: parse_vnc_security_mode(&security.mode),
                     },
@@ -972,6 +1236,15 @@ impl NyaTermApp {
             suppress_serial_prompt: _,
             request_id,
         } = options;
+        let is_et = matches!(connection.config, ConnectionType::Et { .. });
+        let is_mosh = matches!(connection.config, ConnectionType::Mosh { .. });
+        let kind = if is_et {
+            SessionKind::Et
+        } else if is_mosh {
+            SessionKind::Mosh
+        } else {
+            SessionKind::Ssh
+        };
         let connection_name = connection.name.clone();
         let source_connection_id = Some(connection.id.clone());
         let geometry_session_hint = after_session_id
@@ -988,7 +1261,7 @@ impl NyaTermApp {
                 requested_ssh_runtime_mode: ssh_runtime_mode,
                 connection_name: connection_name.clone(),
                 launch_config: None,
-                kind: SessionKind::Ssh,
+                kind,
                 ai_execution_profile,
                 custom_name,
                 tab_color,
@@ -1023,36 +1296,112 @@ impl NyaTermApp {
                 .for_attempt(build_context.attempt.clone()),
         );
         let request_id_for_worker = request_id.clone();
+        let x11 = self.x11_startup(cx);
         submit_session_start_job(
             &self.blocking_jobs,
             "ssh-session-start",
             request_id_for_worker,
             connection_name,
-            SessionKind::Ssh,
+            kind,
             session_start_tx,
             move || {
+                let et_settings = if is_et {
+                    let id = connection.id.clone();
+                    let fresh = build_context
+                        .store
+                        .request_fn(nyaterm_store::StoreDomain::Connections, move |store| {
+                            store.get_connection(&id)
+                        })
+                        .map_err(|error| error.to_string())?;
+                    match fresh.as_ref().unwrap_or(&connection).config.clone() {
+                        ConnectionType::Et { et, .. } => Some(et),
+                        _ => return Err("saved connection protocol changed".into()),
+                    }
+                } else {
+                    None
+                };
+                let mosh_settings = if is_mosh {
+                    let id = connection.id.clone();
+                    let fresh = build_context
+                        .store
+                        .request_fn(nyaterm_store::StoreDomain::Connections, move |store| {
+                            store.get_connection(&id)
+                        })
+                        .map_err(|error| error.to_string())?;
+                    match fresh.as_ref().unwrap_or(&connection).config.clone() {
+                        ConnectionType::Mosh { mosh, .. } => Some(mosh),
+                        _ => return Err("saved connection protocol changed".into()),
+                    }
+                } else {
+                    None
+                };
                 let mut config = build_ssh_session_config_with_context(
                     &connection,
                     &mut Vec::new(),
                     &build_context,
                 )?;
-                if let Some(mode) = ssh_runtime_mode {
+                if let Some(mode) = ssh_runtime_mode.filter(|_| !is_mosh && !is_et) {
                     config.runtime_mode = mode;
+                }
+                if is_mosh || is_et {
+                    config.runtime_mode =
+                        nyaterm_core::models::ssh_runtime::SshRuntimeMode::Standard;
                 }
                 config.deferred_pty = true;
                 config.apply_runtime_policy()?;
+                x11.prepare(&mut config)?;
                 if let Some(geometry) = desired_geometry {
                     config.cols = geometry.cols;
                     config.rows = geometry.rows;
                     config.pixel_width = geometry.pixel_width;
                     config.pixel_height = geometry.pixel_height;
                 }
+                if is_mosh || is_et {
+                    config.deferred_pty = false;
+                    config.terminal_shell_integration = false;
+                    config.sftp.cwd_follow_mode = nyaterm_transport::SftpCwdFollowMode::Off;
+                    if is_mosh {
+                        config.encoding = "UTF-8".into();
+                    }
+                }
                 let multiplex =
                     open_ssh_multiplex_handle(config.clone()).map_err(|error| error.to_string())?;
                 let connection = ssh_connections.register(multiplex_key, multiplex);
+                if let Some(settings) = et_settings {
+                    let et = nyaterm_transport::et::EtSessionConfig {
+                        ssh: config,
+                        settings,
+                    };
+                    let info = session_manager
+                        .create_et_session(et.clone(), connection.handle())
+                        .map_err(|error| error.to_string())?;
+                    return Ok(SessionStartSuccess::ssh(
+                        Arc::clone(&session_manager),
+                        info,
+                        connection,
+                        Some(SessionLaunchConfig::Et(Box::new(et))),
+                    ));
+                }
+                if let Some(settings) = mosh_settings {
+                    let mosh = nyaterm_transport::mosh::MoshSessionConfig {
+                        ssh: config,
+                        settings,
+                    };
+                    let info = session_manager
+                        .create_mosh_session(mosh.clone(), connection.handle())
+                        .map_err(|error| error.to_string())?;
+                    return Ok(SessionStartSuccess::ssh(
+                        Arc::clone(&session_manager),
+                        info,
+                        connection,
+                        Some(SessionLaunchConfig::Mosh(Box::new(mosh))),
+                    ));
+                }
                 let session_info = session_manager
                     .create_ssh_session_with_multiplex(config.clone(), connection.handle())
                     .map_err(|error| error.to_string())?;
+                config.x11_connection = None;
+                config.x11_provider = None;
                 Ok(SessionStartSuccess::ssh(
                     Arc::clone(&session_manager),
                     session_info,
@@ -1076,16 +1425,18 @@ impl NyaTermApp {
             attempt: Default::default(),
             store: self.store_blocking_client(),
             host_key_policy: self.settings.summary().host_key_policy.clone(),
+            persist_known_hosts: true,
             x11_display: self.settings.summary().x11_display.clone(),
             default_encoding: self.settings.summary().interaction_default_encoding.clone(),
             keep_alive_interval_secs,
             keep_alive_mode: nyaterm_core::terminal::connection_input::KeepaliveMode::parse(
                 &self.settings.summary().terminal_keep_alive_mode,
             ),
-            terminal_shell_integration: self.settings.summary().terminal_zebra_stripes_enabled,
+            terminal_shell_integration: true,
             host_key_prompts: self.session.prompts.host_key_broker(),
             credential_prompts: self.session.prompts.credential_broker(),
             agent_prompts: self.session.prompts.agent_broker(),
+            security_keys: self.session.security_keys.clone(),
             otp_provider: self.session.prompts.otp_provider(),
         }
     }
@@ -1138,8 +1489,19 @@ impl NyaTermApp {
         if let Err(error) = self
             .blocking_jobs
             .submit_detached("ssh-agent-preview", move |_| {
-                let preview =
-                    nyaterm_transport::preview_identities_blocking(&runtime_config, Some(provider));
+                let preview = match editor.agent_picker_purpose {
+                    crate::models::connections::AgentIdentityPickerPurpose::Authentication => {
+                        nyaterm_transport::ssh_agent_preview::preview_login_identities_blocking(
+                            &map_login_agent_endpoint(editor.agent_endpoint),
+                        )
+                    }
+                    crate::models::connections::AgentIdentityPickerPurpose::Forwarding => {
+                        nyaterm_transport::preview_identities_blocking(
+                            &runtime_config,
+                            Some(provider),
+                        )
+                    }
+                };
                 let _ = sender.send(preview);
             })
         {
@@ -1207,10 +1569,11 @@ pub(in crate::features) fn build_ssh_session_config_with_context(
         ai_execution_profile: _,
         x11_forwarding,
         auth_agent_endpoint,
+        auth_agent_policy,
         agent_forwarding_config,
         encoding,
         ..
-    } = connection.config.clone()
+    } = connection.config.ssh_bootstrap_config()
     else {
         return Err("only SSH connections can be used for SSH sessions".to_string());
     };
@@ -1244,21 +1607,10 @@ pub(in crate::features) fn build_ssh_session_config_with_context(
         username,
         password,
         key_auth: key_auth.clone(),
+        security_keys: Some(context.security_keys.clone()),
         agent_auth: auth.mode == "agent",
-        agent_endpoint: match normalize_ssh_agent_endpoint(auth_agent_endpoint.unwrap_or_default())
-        {
-            nyaterm_core::SshAgentEndpoint::Auto => nyaterm_transport::SshAgentEndpoint::Auto,
-            nyaterm_core::SshAgentEndpoint::Environment { variable } => {
-                nyaterm_transport::SshAgentEndpoint::Environment { variable }
-            }
-            nyaterm_core::SshAgentEndpoint::UnixSocket { path } => {
-                nyaterm_transport::SshAgentEndpoint::UnixSocket { path }
-            }
-            nyaterm_core::SshAgentEndpoint::Pageant => nyaterm_transport::SshAgentEndpoint::Pageant,
-            nyaterm_core::SshAgentEndpoint::WindowsOpenSsh => {
-                nyaterm_transport::SshAgentEndpoint::WindowsOpenSsh
-            }
-        },
+        agent_auth_policy: auth_agent_policy,
+        agent_endpoint: map_login_agent_endpoint(auth_agent_endpoint.unwrap_or_default()),
         agent_forwarding: agent_forwarding_config
             .as_ref()
             .is_some_and(|config| config.enabled),
@@ -1269,6 +1621,7 @@ pub(in crate::features) fn build_ssh_session_config_with_context(
         proxy,
         allow_none_auth,
         backspace_mode,
+        allow_short_rsa_host_keys: connection.allow_short_rsa_host_keys,
         ssh_compatibility_mode: connection.ssh_compatibility_mode,
         profile: match connection.ssh_profile {
             SshProfile::Standard => SshSessionProfile::Standard,
@@ -1279,6 +1632,8 @@ pub(in crate::features) fn build_ssh_session_config_with_context(
             .to_string(),
         x11_forwarding,
         x11_display: context.x11_display.clone(),
+        x11_provider: None,
+        x11_connection: None,
         encoding,
         ssh_algorithms: connection
             .ssh_algorithms
@@ -1298,6 +1653,7 @@ pub(in crate::features) fn build_ssh_session_config_with_context(
             store: context.store.clone(),
             policy: context.host_key_policy.clone(),
             prompt_broker: context.host_key_prompts.clone(),
+            persist_known_hosts: context.persist_known_hosts,
         })),
         credential_provider: Some(Arc::new(
             context
@@ -1425,9 +1781,16 @@ fn saved_connection_password_id(connection: &SavedConnection) -> Option<String> 
             .saved_account_id()
             .map(str::to_string);
     }
+    if matches!(connection.config, ConnectionType::Ftp { .. }) {
+        return stored_connection_password_id(connection.auth.as_ref());
+    }
     if !matches!(
         &connection.config,
-        ConnectionType::Telnet { .. } | ConnectionType::Rdp { .. } | ConnectionType::Vnc { .. }
+        ConnectionType::Telnet { .. }
+            | ConnectionType::Rdp { .. }
+            | ConnectionType::Vnc { .. }
+            | ConnectionType::Spice { .. }
+            | ConnectionType::Ftp { .. }
     ) {
         return None;
     }
@@ -1615,6 +1978,24 @@ mod mstsc_tests;
 #[cfg(test)]
 mod request_tests;
 
+fn map_login_agent_endpoint(
+    endpoint: nyaterm_core::SshAgentEndpoint,
+) -> nyaterm_transport::SshAgentEndpoint {
+    match normalize_ssh_agent_endpoint(endpoint) {
+        nyaterm_core::SshAgentEndpoint::Auto => nyaterm_transport::SshAgentEndpoint::Auto,
+        nyaterm_core::SshAgentEndpoint::Environment { variable } => {
+            nyaterm_transport::SshAgentEndpoint::Environment { variable }
+        }
+        nyaterm_core::SshAgentEndpoint::UnixSocket { path } => {
+            nyaterm_transport::SshAgentEndpoint::UnixSocket { path }
+        }
+        nyaterm_core::SshAgentEndpoint::Pageant => nyaterm_transport::SshAgentEndpoint::Pageant,
+        nyaterm_core::SshAgentEndpoint::WindowsOpenSsh => {
+            nyaterm_transport::SshAgentEndpoint::WindowsOpenSsh
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1635,8 +2016,8 @@ mod tests {
     use super::{
         SessionStartFocusTarget, SshSessionConfigBuildContext,
         build_ssh_session_config_with_context, inline_connection_password,
-        load_ssh_connection_password_with_context, session_start_focus_target,
-        stored_connection_password_id,
+        load_ssh_connection_password_with_context, saved_connection_password_id,
+        session_start_focus_target, stored_connection_password_id,
     };
     use crate::entities::{OverlayStore, StartupRestoreStore, UiStoreHandles};
     use crate::features::{
@@ -1673,6 +2054,7 @@ mod tests {
             attempt: Default::default(),
             store: store.clone(),
             host_key_policy: "accept".to_string(),
+            persist_known_hosts: true,
             x11_display: String::new(),
             default_encoding: "UTF-8".to_string(),
             terminal_shell_integration: true,
@@ -1681,8 +2063,122 @@ mod tests {
             host_key_prompts: Arc::new(HostKeyPromptBroker::default()),
             credential_prompts: Arc::new(CredentialPromptBroker::default()),
             agent_prompts: Arc::new(AgentPromptBroker::default()),
+            security_keys: Default::default(),
             otp_provider: Arc::new(NativeOtpProvider::new(store)),
         }
+    }
+
+    #[test]
+    fn connection_test_trust_is_read_only_for_every_protocol_and_jump_level() {
+        use nyaterm_transport::{SshHostKey, SshHostKeyDecision, TelnetSessionConfig};
+        let dir = unique_temp_dir("test-route-trust");
+        let mut context = test_ssh_build_context(dir.path());
+        context.persist_known_hosts = false;
+        for (id, next) in [("jump-a", Some("jump-b")), ("jump-b", None)] {
+            let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+                "id":id, "name":id, "type":"ssh", "host":id, "username":"user",
+                "auth":{"mode":"none"}, "network":{"proxy_jump_id":next}
+            }))
+            .unwrap();
+            context
+                .store
+                .request_mutation_fn(StoreDomain::Connections, move |store| {
+                    store.save_connection(&connection)
+                })
+                .unwrap();
+        }
+        // A stored key must not be replaced, and a new host must not be inserted.
+        context
+            .store
+            .request_mutation_fn(StoreDomain::Security, |store| {
+                store.upsert_known_host("jump-a ssh-ed25519 AAAA")
+            })
+            .unwrap();
+        let before = context
+            .store
+            .request_fn(StoreDomain::Security, |store| {
+                store.render_known_hosts_export()
+            })
+            .unwrap();
+        for protocol in ["ssh", "mosh", "telnet", "rdp", "vnc", "spice"] {
+            let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+                "id":"draft", "name":"draft", "type":protocol, "host":"destination",
+                "endpoint":{"host":"destination", "port":5900},
+                "username":"user", "auth":{"mode":"none"}, "network":{"proxy_jump_id":"jump-a"}
+            }))
+            .unwrap();
+            let config = if matches!(protocol, "ssh" | "mosh") {
+                context.build_config(&connection).unwrap()
+            } else if protocol == "telnet" {
+                let mut telnet = TelnetSessionConfig::default();
+                context
+                    .prepare_telnet_network(&connection, &mut telnet)
+                    .unwrap();
+                *telnet.proxy_jump.unwrap()
+            } else {
+                // Both SPICE's enabled transports and RDP/VNC use this route builder.
+                context
+                    .network_route_config(&connection, "destination".into(), 3389)
+                    .unwrap()
+                    .jump
+                    .unwrap()
+            };
+            let mut current = Some(&config);
+            while let Some(config) = current {
+                let key = SshHostKey {
+                    host: config.host.clone(),
+                    port: config.port,
+                    host_identifier: config.host.clone(),
+                    key_type: "ssh-ed25519".into(),
+                    key_base64: "BBBB".into(),
+                    fingerprint: "test-fingerprint".into(),
+                };
+                assert_eq!(
+                    config
+                        .host_key_verifier
+                        .as_ref()
+                        .unwrap()
+                        .verify(&key)
+                        .unwrap(),
+                    SshHostKeyDecision::Accept
+                );
+                current = config.proxy_jump.as_deref();
+            }
+        }
+        let after = context
+            .store
+            .request_fn(StoreDomain::Security, |store| {
+                store.render_known_hosts_export()
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+        // The ordinary connection path still persists trust.
+        context.persist_known_hosts = true;
+        let connection: SavedConnection = serde_json::from_value(serde_json::json!({"id":"ordinary", "name":"ordinary", "type":"ssh", "host":"ordinary", "auth":{"mode":"none"}})).unwrap();
+        let config = context.build_config(&connection).unwrap();
+        let key = SshHostKey {
+            host: "ordinary".into(),
+            port: 22,
+            host_identifier: "ordinary".into(),
+            key_type: "ssh-ed25519".into(),
+            key_base64: "BBBB".into(),
+            fingerprint: "test".into(),
+        };
+        config.host_key_verifier.unwrap().verify(&key).unwrap();
+        assert!(matches!(
+            context
+                .store
+                .request_fn(StoreDomain::Security, |store| store.check_known_host(
+                    "ordinary",
+                    "ssh-ed25519",
+                    "BBBB"
+                ))
+                .unwrap(),
+            nyaterm_store::KnownHostCheck::Match
+        ));
     }
 
     #[test]
@@ -1992,7 +2488,15 @@ mod tests {
                 let parent =
                     build_ssh_session_config_with_context(&parent, &mut Vec::new(), &context)
                         .unwrap();
+                assert!(Arc::ptr_eq(
+                    parent.security_keys.as_ref().unwrap(),
+                    &context.security_keys,
+                ));
                 let jump = parent.proxy_jump.unwrap();
+                assert!(Arc::ptr_eq(
+                    jump.security_keys.as_ref().unwrap(),
+                    &context.security_keys,
+                ));
                 assert_eq!(
                     jump.password.as_deref(),
                     (mode == "password").then_some("fixture-password")
@@ -2001,6 +2505,133 @@ mod tests {
                 assert_eq!(jump.agent_auth, mode == "agent");
                 assert_eq!(jump.allow_none_auth, mode == "none");
             }
+        }
+    }
+
+    #[test]
+    fn ftp_saved_password_ids_load_connection_and_account_credentials() {
+        use nyaterm_core::models::credentials::ConnectionPasswordSource;
+
+        let connection = |auth: ConnectionAuth| SavedConnection {
+            extensions: Default::default(),
+            tags: Vec::new(),
+            id: "ftp-1".to_string(),
+            name: "FTP".to_string(),
+            config: ConnectionType::Ftp {
+                host: "example.com".to_string(),
+                port: 21,
+                username: "user".to_string(),
+                initial_directory: String::new(),
+                local_initial_directory: String::new(),
+                passive_mode: "auto".to_string(),
+                ftp_filename_encoding_mode: "auto".to_string(),
+                ftp_filename_encoding: "UTF-8".to_string(),
+                ftp_ascii_mode: false,
+                ftp_security_mode: "none".to_string(),
+                ftp_tls_version: "auto".to_string(),
+                connect_timeout_ms: 15_000,
+            },
+            group_id: None,
+            description: None,
+            tree_order: None,
+            sort_order: 0,
+            icon: None,
+            icon_auto_detect: None,
+            auth: Some(auth),
+            recording: None,
+            ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
+            ssh_compatibility_mode: false,
+            ssh_profile: Default::default(),
+            terminal_type: None,
+            sftp: Default::default(),
+            network: None,
+            post_login: None,
+            asset: None,
+            created_at_ms: None,
+            updated_at_ms: None,
+            last_used_at_ms: None,
+        };
+
+        let direct = connection(ConnectionAuth {
+            mode: "password".to_string(),
+            password_id: Some("connection-password".to_string()),
+            password_source: Some(ConnectionPasswordSource::Connection),
+            has_password: true,
+            ..ConnectionAuth::default()
+        });
+        assert_eq!(
+            saved_connection_password_id(&direct).as_deref(),
+            Some("connection-password")
+        );
+
+        let account = connection(ConnectionAuth {
+            mode: "password".to_string(),
+            account_id: Some("account-password".to_string()),
+            password_id: Some("account-password".to_string()),
+            password_source: Some(ConnectionPasswordSource::Account),
+            ..ConnectionAuth::default()
+        });
+        assert_eq!(
+            saved_connection_password_id(&account).as_deref(),
+            Some("account-password")
+        );
+    }
+
+    #[test]
+    fn login_identity_policy_is_reloaded_for_ssh_mosh_and_each_jump_host() {
+        use nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy;
+        let dir = unique_temp_dir("ssh-login-policy");
+        let context = test_ssh_build_context(dir.path());
+        let jump_policy = SshAgentAuthPolicy::Allowlist {
+            fingerprints: vec![format!("SHA256:{}", "A".repeat(43))],
+        };
+        let target_policy = SshAgentAuthPolicy::Allowlist {
+            fingerprints: vec![format!("SHA256:{}A", "B".repeat(42))],
+        };
+        let jump: SavedConnection = serde_json::from_value(serde_json::json!({
+            "id":"jump-policy", "name":"Jump", "type":"ssh", "host":"jump.example.test", "username":"test",
+            "auth":{"mode":"agent"}, "auth_agent_policy":jump_policy
+        })).unwrap();
+        context
+            .store
+            .request_fn(StoreDomain::Connections, move |store| {
+                store.save_connection(&jump)
+            })
+            .unwrap();
+        for kind in ["ssh", "mosh", "et"] {
+            let saved: SavedConnection = serde_json::from_value(serde_json::json!({
+                "id":"target-policy", "name":"Target", "type":kind, "host":"target.example.test", "username":"test",
+                "auth":{"mode":"agent"}, "auth_agent_policy":target_policy,
+                "network":{"proxy_jump_id":"jump-policy"}
+            })).unwrap();
+            let copy = saved.clone();
+            context
+                .store
+                .request_fn(StoreDomain::Connections, move |store| {
+                    store.save_connection(&copy)
+                })
+                .unwrap();
+            let mut stale = saved;
+            match &mut stale.config {
+                ConnectionType::Ssh {
+                    auth_agent_policy, ..
+                }
+                | ConnectionType::Et {
+                    auth_agent_policy, ..
+                }
+                | ConnectionType::Mosh {
+                    auth_agent_policy, ..
+                } => *auth_agent_policy = SshAgentAuthPolicy::All,
+                _ => unreachable!(),
+            }
+            let config =
+                build_ssh_session_config_with_context(&stale, &mut Vec::new(), &context).unwrap();
+            assert_eq!(config.agent_auth_policy, target_policy);
+            assert!(config.agent_auth);
+            let jump = config.proxy_jump.as_ref().unwrap();
+            assert_eq!(jump.agent_auth_policy, jump_policy);
+            assert!(jump.agent_auth);
         }
     }
 
@@ -2022,6 +2653,7 @@ mod tests {
                 ai_execution_profile: AiExecutionProfile::Posix,
                 x11_forwarding: false,
                 auth_agent_endpoint: None,
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: String::new(),
@@ -2039,6 +2671,7 @@ mod tests {
             }),
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -2075,6 +2708,7 @@ mod tests {
                 ai_execution_profile: AiExecutionProfile::Posix,
                 x11_forwarding: false,
                 auth_agent_endpoint: None,
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: String::new(),
@@ -2095,6 +2729,7 @@ mod tests {
                 mode: SshAlgorithmMode::Secure,
                 ..Default::default()
             }),
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: SshProfile::NetworkDevice,
             terminal_type: None,

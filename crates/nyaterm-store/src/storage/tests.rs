@@ -1,4 +1,5 @@
 mod startup;
+mod terminal_bell;
 
 use aes_gcm::{Aes256Gcm, Key, KeyInit, aead::Aead};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -10,6 +11,135 @@ use nyaterm_core::{
     OtpEntry, PortableSnapshotKind, RecordingMode, RecordingRotationPolicy, SavedCredential,
     SearchEngineConfig, SshKey, TerminalRightClickAction, export_quick_commands_json,
 };
+
+#[test]
+fn system_theme_preferences_load_legacy_settings_and_round_trip_future_modes() {
+    use nyaterm_core::themes::appearance::ThemeMode;
+    let dir = unique_temp_dir("system-theme-compatibility");
+    let store = ConnectionStore::open(&dir).unwrap();
+    store
+        .save_settings_value(&serde_json::json!({"appearance":{"theme":"nord", "future":42}}))
+        .unwrap();
+    let mut settings = store.load_app_settings_summary().unwrap();
+    assert_eq!(settings.theme_mode, ThemeMode::Manual);
+    assert_eq!(settings.theme, "nord");
+    assert_eq!(settings.light_theme, "github-light");
+    assert_eq!(settings.dark_theme, "github-dark");
+    settings.theme_mode = ThemeMode::System;
+    settings.light_theme = "nord-light".into();
+    settings.dark_theme = "dracula".into();
+    let saved = store.save_appearance_settings(&settings).unwrap();
+    assert_eq!(saved.theme_mode, ThemeMode::System);
+    assert_eq!(saved.light_theme, "nord-light");
+    assert_eq!(saved.dark_theme, "dracula");
+    assert_eq!(saved.theme, "nord");
+    settings.theme_mode = ThemeMode::Unknown("scheduled".into());
+    store.save_appearance_settings(&settings).unwrap();
+    let mut reloaded = store.load_app_settings_summary().unwrap();
+    reloaded.ui_font_size += 1;
+    store.save_appearance_settings(&reloaded).unwrap();
+    let raw = store.load_settings_value().unwrap();
+    assert_eq!(raw["appearance"]["theme_mode"], "scheduled");
+    assert_eq!(raw["appearance"]["future"], 42);
+}
+
+#[test]
+fn malformed_system_theme_preferences_cannot_be_overwritten_by_unrelated_saves() {
+    let dir = unique_temp_dir("system-theme-malformed");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let settings = store.load_app_settings_summary().unwrap();
+    for field in ["theme_mode", "light_theme", "dark_theme"] {
+        let raw = serde_json::json!({"appearance":{field:{"future":true}}});
+        store.save_settings_value(&raw).unwrap();
+        assert!(store.load_app_settings_summary().is_err());
+        assert!(store.save_appearance_settings(&settings).is_err());
+        assert_eq!(store.load_settings_value().unwrap(), raw);
+    }
+}
+
+#[test]
+fn theme_only_commits_preserve_system_pairs_and_detect_concurrent_preference_changes() {
+    use crate::storage::ThemeCommitOutcome;
+    use nyaterm_core::themes::appearance::ThemeMode;
+    use nyaterm_core::themes::management::{ThemeApplyTarget, ThemeMutation, ThemeSettings};
+    let dir = unique_temp_dir("system-theme-commits");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut settings = store.load_app_settings_summary().unwrap();
+    settings.theme_mode = ThemeMode::System;
+    settings.light_theme = "nord-light".into();
+    settings.dark_theme = "nord".into();
+    settings = store.save_appearance_settings(&settings).unwrap();
+    let apply = |target| ThemeMutation::Apply {
+        id: "dracula".into(),
+        target,
+    };
+    let ThemeCommitOutcome::Committed(commit) = store
+        .commit_theme_mutation(
+            &ThemeSettings::from(&settings),
+            &apply(ThemeApplyTarget::Terminal),
+        )
+        .unwrap()
+    else {
+        panic!("unexpected conflict")
+    };
+    assert_eq!(commit.settings.mode, ThemeMode::System);
+    let ThemeCommitOutcome::Committed(commit) = store
+        .commit_theme_mutation(&commit.settings, &apply(ThemeApplyTarget::Ui))
+        .unwrap()
+    else {
+        panic!("unexpected conflict")
+    };
+    assert_eq!(commit.settings.mode, ThemeMode::Manual);
+    assert_eq!(commit.settings.light, "nord-light");
+    assert_eq!(commit.settings.dark, "nord");
+    let mut concurrent = store.load_app_settings_summary().unwrap();
+    concurrent.light_theme = "github-light".into();
+    store.save_appearance_settings(&concurrent).unwrap();
+    assert!(matches!(
+        store
+            .commit_theme_mutation(&commit.settings, &apply(ThemeApplyTarget::Ui))
+            .unwrap(),
+        ThemeCommitOutcome::Conflict
+    ));
+    assert_eq!(
+        store.load_app_settings_summary().unwrap().light_theme,
+        "github-light"
+    );
+}
+
+#[test]
+fn system_theme_preferences_survive_portable_and_native_backups() {
+    use nyaterm_core::themes::appearance::ThemeMode;
+    let source_dir = unique_temp_dir("system-theme-source");
+    let portable_dir = unique_temp_dir("system-theme-portable");
+    let native_dir = unique_temp_dir("system-theme-native");
+    let backup_dir = unique_temp_dir("system-theme-backup");
+    let backup_path = backup_dir.join("settings.redb");
+    let source = ConnectionStore::open(&source_dir).unwrap();
+    let mut settings = source.load_app_settings_summary().unwrap();
+    settings.theme_mode = ThemeMode::System;
+    settings.light_theme = "nord-light".into();
+    settings.dark_theme = "nord".into();
+    source.save_appearance_settings(&settings).unwrap();
+    let mut snapshot = source
+        .build_raw_portable_snapshot(PortableSnapshotKind::Backup, "device", "test")
+        .unwrap();
+    snapshot.recalculate_hash().unwrap();
+    let target = ConnectionStore::open(&portable_dir).unwrap();
+    target.apply_raw_portable_snapshot(&snapshot).unwrap();
+    let assert_preferences = |store: &ConnectionStore| {
+        let restored = store.load_app_settings_summary().unwrap();
+        assert_eq!(restored.theme_mode, ThemeMode::System);
+        assert_eq!(restored.light_theme, "nord-light");
+        assert_eq!(restored.dark_theme, "nord");
+        assert_eq!(restored.theme, "github-dark");
+    };
+    assert_preferences(&target);
+    drop(source);
+    ConnectionStore::export_config_database(&source_dir, None, &backup_path).unwrap();
+    ConnectionStore::import_config_database(&native_dir, None, &backup_path).unwrap();
+    assert_preferences(&ConnectionStore::open(&native_dir).unwrap());
+}
 
 #[test]
 fn theme_commits_are_atomic_and_preserve_unrelated_settings_and_unknown_fields() {
@@ -212,6 +342,8 @@ fn settings_migrate_right_click_and_lock_keys_without_losing_unknown_fields() {
         .save_settings_value(&raw)
         .expect("seed mixed settings");
     let mixed = store.load_app_settings_summary().expect("load mixed");
+    // Data written before the setting existed keeps the xterm-compatible wheel.
+    assert!(mixed.interaction_alternate_scroll);
     assert_eq!(
         mixed.interaction_terminal_right_click_action,
         TerminalRightClickAction::None
@@ -222,6 +354,7 @@ fn settings_migrate_right_click_and_lock_keys_without_losing_unknown_fields() {
     let mut updated = mixed;
     updated.interaction_terminal_right_click_action = TerminalRightClickAction::Menu;
     updated.interaction_mouse_events_require_alt = true;
+    updated.interaction_alternate_scroll = false;
     updated.enable_startup_lock = true;
     updated.enable_idle_lock = false;
     updated.transfer_internal_editor_display = InternalEditorDisplay::Workspace;
@@ -239,6 +372,7 @@ fn settings_migrate_right_click_and_lock_keys_without_losing_unknown_fields() {
         TerminalRightClickAction::Menu
     );
     assert!(saved.interaction_mouse_events_require_alt);
+    assert!(!saved.interaction_alternate_scroll);
     assert!(saved.enable_startup_lock);
     assert!(!saved.enable_idle_lock);
     assert_eq!(
@@ -660,6 +794,7 @@ fn round_trips_sessions_in_redb_compatible_tables() {
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: false,
                 auth_agent_endpoint: None,
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: String::new(),
@@ -677,6 +812,7 @@ fn round_trips_sessions_in_redb_compatible_tables() {
                 ..Default::default()
             }),
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -753,6 +889,7 @@ fn exports_and_imports_native_redb_backup() {
             icon_auto_detect: None,
             auth: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -835,6 +972,7 @@ fn exports_and_imports_portable_snapshot() {
                     ai_execution_profile: AiExecutionProfile::Auto,
                     x11_forwarding: true,
                     auth_agent_endpoint: None,
+                    auth_agent_policy: Default::default(),
                     agent_forwarding_config: None,
                     legacy_agent_forwarding: None,
                     encoding: String::new(),
@@ -852,6 +990,7 @@ fn exports_and_imports_portable_snapshot() {
                     ..Default::default()
                 }),
                 ssh_algorithms: None,
+                allow_short_rsa_host_keys: false,
                 ssh_compatibility_mode: false,
                 ssh_profile: Default::default(),
                 terminal_type: None,
@@ -919,6 +1058,9 @@ fn exports_and_imports_portable_snapshot() {
         .expect("seed settings");
     source_store
         .save_credential(SavedCredential {
+            auth_source: Default::default(),
+            account_id: None,
+            account_ids: Vec::new(),
             id: "credential-1".to_string(),
             sort_order: 7,
             name: "Production login".to_string(),
@@ -1129,6 +1271,7 @@ fn encrypted_portable_snapshot_requires_master_password() {
                 icon_auto_detect: None,
                 auth: None,
                 ssh_algorithms: None,
+                allow_short_rsa_host_keys: false,
                 ssh_compatibility_mode: false,
                 ssh_profile: Default::default(),
                 terminal_type: None,
@@ -1185,6 +1328,7 @@ fn encrypted_portable_snapshot_requires_master_password() {
                 icon_auto_detect: None,
                 auth: None,
                 ssh_algorithms: None,
+                allow_short_rsa_host_keys: false,
                 ssh_compatibility_mode: false,
                 ssh_profile: Default::default(),
                 terminal_type: None,
@@ -2174,6 +2318,7 @@ fn rejects_invalid_backup_without_replacing_current_database() {
                 icon_auto_detect: None,
                 auth: None,
                 ssh_algorithms: None,
+                allow_short_rsa_host_keys: false,
                 ssh_compatibility_mode: false,
                 ssh_profile: Default::default(),
                 terminal_type: None,
@@ -2254,6 +2399,7 @@ fn save_and_delete_connection_updates_store() {
         icon_auto_detect: None,
         auth: None,
         ssh_algorithms: None,
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         ssh_profile: Default::default(),
         terminal_type: None,
@@ -2309,6 +2455,7 @@ fn save_group_and_connection_persists_both_records() {
         icon_auto_detect: None,
         auth: None,
         ssh_algorithms: None,
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         ssh_profile: Default::default(),
         terminal_type: None,
@@ -2391,6 +2538,7 @@ fn deleting_group_removes_descendants_and_grouped_connections() {
                 icon_auto_detect: None,
                 auth: None,
                 ssh_algorithms: None,
+                allow_short_rsa_host_keys: false,
                 ssh_compatibility_mode: false,
                 ssh_profile: Default::default(),
                 terminal_type: None,
@@ -2430,6 +2578,7 @@ fn load_sessions_decrypts_legacy_connection_password_record() {
             ai_execution_profile: AiExecutionProfile::Auto,
             x11_forwarding: false,
             auth_agent_endpoint: None,
+            auth_agent_policy: Default::default(),
             agent_forwarding_config: None,
             legacy_agent_forwarding: None,
             encoding: String::new(),
@@ -2446,6 +2595,7 @@ fn load_sessions_decrypts_legacy_connection_password_record() {
             ..Default::default()
         }),
         ssh_algorithms: None,
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         ssh_profile: Default::default(),
         terminal_type: None,
@@ -2633,6 +2783,7 @@ fn load_decrypted_otp_entry_reads_legacy_otp_store() {
         otp_type: "totp".to_string(),
         issuer: "Example".to_string(),
         username: "deploy".to_string(),
+        prompt_regex: None,
         secret: Some(encrypt_for_test(b"JBSWY3DPEHPK3PXP", &master_key).into()),
         algorithm: "SHA1".to_string(),
         digits: 6,
@@ -2646,11 +2797,13 @@ fn load_decrypted_otp_entry_reads_legacy_otp_store() {
             .expect("meta")
             .insert(META_MASTER_KEY, master_key_token.as_str())
             .expect("insert master");
+        let mut legacy = serde_json::to_value(&entry).expect("legacy entry");
+        legacy.as_object_mut().unwrap().remove("prompt_regex");
         write_json_in_txn(
             &txn,
             OTP_ACCOUNTS_TABLE,
             &entity_key(OTP_PREFIX, "otp-1"),
-            &entry,
+            &legacy,
         )
         .expect("write otp");
         txn.commit().expect("commit");
@@ -2665,12 +2818,26 @@ fn load_decrypted_otp_entry_reads_legacy_otp_store() {
         .expect("entry");
     assert_eq!(decrypted.secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
     assert_eq!(decrypted.period, 30);
+    assert_eq!(decrypted.prompt_regex, None);
+    let pattern = "(?i)Verification code:";
+    let mut updated = listed[0].clone();
+    updated.prompt_regex = Some(pattern.into());
+    // An editor update without a replacement secret must retain the old secret.
+    updated.secret = None;
+    store.save_otp_entry(updated).expect("update pattern");
+    let updated = store
+        .load_decrypted_otp_entry_by_id("otp-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.prompt_regex.as_deref(), Some(pattern));
+    assert_eq!(updated.secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
     store.increment_otp_counter("otp-1").expect("increment");
     let incremented = store
         .load_otp_entry_by_id("otp-1")
         .expect("load incremented")
         .expect("entry");
     assert_eq!(incremented.counter, 1);
+    assert_eq!(incremented.prompt_regex.as_deref(), Some(pattern));
 
     std::fs::remove_dir_all(dir).ok();
 }
@@ -2695,6 +2862,9 @@ fn credential_order_appends_and_reorders_without_exposing_passwords() {
     let save = |id: &str, name: &str, sort_order: i32| {
         store
             .save_credential(SavedCredential {
+                auth_source: Default::default(),
+                account_id: None,
+                account_ids: Vec::new(),
                 id: id.to_string(),
                 sort_order,
                 name: name.to_string(),
@@ -3324,6 +3494,63 @@ fn save_empty_search_engine_list_roundtrip() {
 }
 
 #[test]
+fn connection_type_layout_roundtrip_preserves_future_preferences_and_old_defaults() {
+    let dir = unique_temp_dir("settings-connection-types");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let baseline = store.load_app_settings_summary().unwrap();
+    assert_eq!(baseline.connection_type_layout, Default::default());
+    let mut raw = store.load_settings_value().unwrap();
+    let layout = serde_json::json!({
+        "order": ["vnc", "spice", "ssh", "vnc"],
+        "hidden": ["telnet", "spice"], "future": {"mode": 3}
+    });
+    set_nested_json_value(
+        &mut raw,
+        &["general", "connection_type_layout"],
+        layout.clone(),
+    );
+    store.save_settings_value(&raw).unwrap();
+    let mut summary = store.load_app_settings_summary().unwrap();
+    summary.confirm_on_close = !summary.confirm_on_close;
+    let saved = store.save_general_settings(&summary).unwrap();
+    assert_eq!(saved.connection_type_layout, summary.connection_type_layout);
+    assert_eq!(
+        store.load_settings_value().unwrap()["general"]["connection_type_layout"],
+        layout
+    );
+    summary
+        .connection_type_layout
+        .move_relative(&["ssh", "telnet", "vnc", "ftp"], "ftp", false);
+    summary
+        .connection_type_layout
+        .set_visible(&["ssh", "telnet", "vnc", "ftp"], "ssh", false);
+    let saved = store.save_general_settings(&summary).unwrap();
+    assert_eq!(
+        saved
+            .connection_type_layout
+            .visible(&["ssh", "telnet", "vnc", "ftp"]),
+        ["vnc", "ftp"]
+    );
+    assert_eq!(
+        saved.connection_type_layout.extensions["future"],
+        serde_json::json!({"mode": 3})
+    );
+
+    // A malformed known field must not be silently replaced by an unrelated save.
+    set_nested_json_value(
+        &mut raw,
+        &["general", "connection_type_layout"],
+        serde_json::json!({"order": 42}),
+    );
+    store.save_settings_value(&raw).unwrap();
+    assert!(store.load_app_settings_summary().is_err());
+    assert!(store.save_general_settings(&summary).is_err());
+    assert_eq!(store.load_settings_value().unwrap(), raw);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn save_general_and_diagnostics_settings_roundtrip() {
     let dir = unique_temp_dir("settings-general-diag");
     let store = ConnectionStore::open(&dir).expect("store");
@@ -3332,12 +3559,14 @@ fn save_general_and_diagnostics_settings_roundtrip() {
     summary.startup_restore_window_layout = false;
     summary.minimize_to_tray = true;
     summary.confirm_on_close = false;
+    summary.open_new_connection_after_save = true;
     summary.language = "zh-CN".to_string();
     let saved = store.save_general_settings(&summary).expect("save general");
     assert!(saved.startup_mode.restores_last_session());
     assert!(!saved.startup_restore_window_layout);
     assert!(saved.minimize_to_tray);
     assert!(!saved.confirm_on_close);
+    assert!(saved.open_new_connection_after_save);
     assert_eq!(saved.language, "zh-CN");
 
     summary = saved;
@@ -3354,6 +3583,10 @@ fn save_general_and_diagnostics_settings_roundtrip() {
     let raw = store.load_settings_value().expect("raw");
     assert_eq!(
         raw["general"]["minimize_to_tray"],
+        serde_json::Value::Bool(true)
+    );
+    assert_eq!(
+        raw["general"]["open_new_connection_after_save"],
         serde_json::Value::Bool(true)
     );
     assert_eq!(
@@ -3383,6 +3616,83 @@ fn save_general_and_diagnostics_settings_roundtrip() {
         nyaterm_core::diagnostics::MIN_LOG_SHARD_BYTES
     );
 
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn save_general_settings_preserves_every_shipped_ui_language() {
+    let dir = unique_temp_dir("settings-ui-language-roundtrip");
+    let store = ConnectionStore::open(&dir).expect("store");
+    let mut summary = store.load_app_settings_summary().expect("load");
+
+    for language in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"] {
+        summary.language = language.to_string();
+        let saved = store.save_general_settings(&summary).expect("save general");
+        assert_eq!(saved.language, language, "saved summary for {language}");
+        let raw = store.load_settings_value().expect("raw");
+        assert_eq!(
+            raw["ui"]["language"],
+            serde_json::Value::String(language.into()),
+            "persisted ui.language for {language}"
+        );
+    }
+
+    // Legacy aliases stay untouched in storage; the UI resolves them on read.
+    summary.language = "pt_BR".to_string();
+    let saved = store.save_general_settings(&summary).expect("save alias");
+    assert_eq!(saved.language, "pt_BR");
+    assert_eq!(
+        store.load_settings_value().expect("raw")["ui"]["language"],
+        serde_json::Value::String("pt_BR".into())
+    );
+
+    summary.language = "  ".to_string();
+    let saved = store
+        .save_general_settings(&summary)
+        .expect("save blank language");
+    assert_eq!(saved.language, "en");
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn header_and_workspace_layout_writes_preserve_each_others_fields_and_legacy_extensions() {
+    let dir = unique_temp_dir("settings-header-layout-ownership");
+    let store = ConnectionStore::open(&dir).expect("store");
+    let legacy = serde_json::json!({
+        "ui": {"left_width": 381, "header_status_mode": "host", "header_status_visible": false,
+            "activity_bar_layout": {"left_top": ["connections"], "future": 42},
+            "future_layout": {"enabled": true}},
+        "appearance": {"panel_multi_open": true, "future": "retained"},
+        "future": [1, 2, 3]
+    });
+    store.save_settings_value(&legacy).unwrap();
+    let mut draft = store.load_app_settings_summary().unwrap();
+    draft.ui_left_panel_width = 444;
+    draft.ui_header_status_mode = "datetime".into();
+    draft.ui_header_status_visible = true;
+    store.save_header_status_settings(&draft).unwrap();
+    let mut expected = legacy;
+    expected["ui"]["header_status_mode"] = serde_json::json!("datetime");
+    expected["ui"]["header_status_visible"] = serde_json::json!(true);
+    assert_eq!(store.load_settings_value().unwrap(), expected);
+
+    // A queued layout snapshot can outlive Apply/Cancel. Its header is never written.
+    draft.ui_header_status_mode = "host".into();
+    draft.ui_header_status_visible = false;
+    let saved = store.save_workspace_layout_settings(&draft).unwrap();
+    assert_eq!(saved.ui_left_panel_width, 444);
+    assert_eq!(saved.ui_header_status_mode, "datetime");
+    assert!(saved.ui_header_status_visible);
+    let raw = store.load_settings_value().unwrap();
+    assert_eq!(raw["ui"]["activity_bar_layout"]["future"], 42);
+    assert_eq!(raw["ui"]["future_layout"], expected["ui"]["future_layout"]);
+    assert_eq!(raw["appearance"]["future"], "retained");
+    assert_eq!(raw["future"], expected["future"]);
+    drop(store);
+    let reopened = ConnectionStore::open(&dir).unwrap();
+    assert_eq!(reopened.load_app_settings_summary().unwrap(), saved);
+    drop(reopened);
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -3481,6 +3791,7 @@ fn mac_matcher_loads_legacy_defaults_and_round_trips_without_losing_unknown_opti
         let summary = store.load_app_settings_summary().unwrap();
         assert!(summary.terminal_action_links_matchers.mac);
         assert!(!summary.terminal_action_links_enabled);
+        assert!(!summary.terminal_action_links_insert_commands);
     }
     store.save_settings_value(&serde_json::json!({"terminal": {
         "future_terminal_option": "keep",
@@ -3503,6 +3814,13 @@ fn mac_matcher_loads_legacy_defaults_and_round_trips_without_losing_unknown_opti
             serde_json::json!({"enabled": true})
         );
         assert_eq!(raw["terminal"]["future_terminal_option"], "keep");
+    }
+    for insert in [true, false] {
+        summary.terminal_action_links_insert_commands = insert;
+        let loaded = store.save_terminal_settings(&summary).unwrap();
+        assert_eq!(loaded.terminal_action_links_insert_commands, insert);
+        let raw = store.load_settings_value().unwrap();
+        assert_eq!(raw["terminal"]["action_links_insert_commands"], insert);
     }
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -3804,6 +4122,36 @@ fn header_status_settings_roundtrip_and_preserve_unknown_ui_fields() {
 }
 
 #[test]
+fn free_type_legacy_default_and_round_trip_preserve_unknown_settings() {
+    let dir = unique_temp_dir("free-type-settings");
+    let store = ConnectionStore::open(&dir).unwrap();
+    store
+        .save_settings_value(&serde_json::json!({
+            "interaction": {"future_option": {"enabled": true}},
+            "future_section": {"value": 42}
+        }))
+        .unwrap();
+    let mut settings = store.load_app_settings_summary().unwrap();
+    assert!(settings.interaction_free_type_enabled);
+    for enabled in [false, true] {
+        settings.interaction_free_type_enabled = enabled;
+        let saved = store.save_interaction_settings(&settings).unwrap();
+        assert_eq!(saved.interaction_free_type_enabled, enabled);
+        assert_eq!(
+            store
+                .load_app_settings_summary()
+                .unwrap()
+                .interaction_free_type_enabled,
+            enabled
+        );
+        let raw = store.load_settings_value().unwrap();
+        assert_eq!(raw["interaction"]["free_type_enabled"], enabled);
+        assert_eq!(raw["interaction"]["future_option"]["enabled"], true);
+        assert_eq!(raw["future_section"]["value"], 42);
+    }
+}
+
+#[test]
 fn retired_ime_setting_survives_loading_and_saving_interaction_settings() {
     for legacy_enabled in [false, true] {
         let dir = unique_temp_dir("retired-ime-setting");
@@ -4035,6 +4383,9 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     assert!(!summary.interaction_command_suggestions_enabled);
     // The stored fixture predates the field, so it must default on.
     assert!(summary.interaction_credential_autofill_enabled);
+    // The new connection switch is opt-in: the fixture keeps saving without
+    // opening.
+    assert!(!summary.open_new_connection_after_save);
     assert_eq!(summary.interaction_command_suggestion_min_chars, 3);
     assert_eq!(summary.interaction_command_suggestion_max_chars, 80);
     assert_eq!(summary.interaction_word_separators, " .,:");
@@ -4051,6 +4402,7 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     assert_eq!(summary.host_key_policy, "strict");
     assert_eq!(summary.transfer_download_path, "/tmp/downloads");
     assert!(summary.transfer_ask_save_location);
+    assert!(!summary.transfer_external_editor_auto_upload);
     assert_eq!(summary.transfer_duplicate_strategy, "rename");
     assert_eq!(summary.transfer_editor_type, "internal");
     assert_eq!(summary.transfer_internal_editor_font_size, 17);
@@ -4145,6 +4497,7 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     let mut transfer_update = summary.clone();
     transfer_update.transfer_download_path = "/var/tmp/downloads".to_string();
     transfer_update.transfer_ask_save_location = false;
+    transfer_update.transfer_external_editor_auto_upload = true;
     transfer_update.transfer_duplicate_strategy = "overwrite".to_string();
     transfer_update.transfer_editor_type = "external".to_string();
     transfer_update.transfer_internal_editor_font_size = 19;
@@ -4161,6 +4514,7 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
         .expect("save transfer settings");
     assert_eq!(updated.transfer_download_path, "/var/tmp/downloads");
     assert!(!updated.transfer_ask_save_location);
+    assert!(updated.transfer_external_editor_auto_upload);
     assert_eq!(updated.transfer_duplicate_strategy, "overwrite");
     assert_eq!(updated.transfer_editor_type, "external");
     assert_eq!(updated.transfer_internal_editor_font_size, 19);
@@ -4454,6 +4808,8 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     quick_command_update.ui_quick_cmd_view_mode = "list".to_string();
     quick_command_update.ui_quick_cmd_sort_mode = "name".to_string();
     quick_command_update.ui_quick_cmd_selected_category = "category-1".to_string();
+    quick_command_update.ui_quick_cmd_sidebar_expanded_category_ids =
+        vec!["__pinned__".to_string(), "category-1".to_string()];
     let saved_quick_command_ui = store
         .save_quick_command_ui_settings(&quick_command_update)
         .expect("save quick command ui settings");
@@ -4462,6 +4818,10 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     assert_eq!(
         saved_quick_command_ui.ui_quick_cmd_selected_category,
         "category-1"
+    );
+    assert_eq!(
+        saved_quick_command_ui.ui_quick_cmd_sidebar_expanded_category_ids,
+        vec!["__pinned__".to_string(), "category-1".to_string()]
     );
     assert_eq!(
         store
@@ -4485,6 +4845,24 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
         json_path(&stored, &["ui", "quick_cmd_selected_category"]).and_then(|value| value.as_str()),
         Some("category-1")
     );
+    for (raw_mode, normalized) in [
+        ("commandBar", "commandBar"),
+        ("command_bar", "commandBar"),
+        ("sidebar", "sidebar"),
+    ] {
+        quick_command_update.ui_quick_cmd_view_mode = raw_mode.to_string();
+        let saved_mode = store
+            .save_quick_command_ui_settings(&quick_command_update)
+            .expect("save extended quick command view mode");
+        assert_eq!(saved_mode.ui_quick_cmd_view_mode, normalized);
+        assert_eq!(
+            store
+                .load_app_settings_summary()
+                .expect("reload extended quick command view mode")
+                .ui_quick_cmd_view_mode,
+            normalized
+        );
+    }
 
     let mut ui_layout_update = saved_quick_command_ui.clone();
     ui_layout_update.ui_saved_connections_expanded_group_ids =
@@ -5173,6 +5551,9 @@ fn fresh_portable_store_reopens_master_password_and_credential() {
     );
     store
         .save_credential(SavedCredential {
+            auth_source: Default::default(),
+            account_id: None,
+            account_ids: Vec::new(),
             id: "portable-credential".to_string(),
             sort_order: 0,
             name: "Portable login".to_string(),
@@ -5311,6 +5692,9 @@ fn missing_portable_key_with_master_key_is_not_regenerated() {
         .expect("open portable store");
     store
         .save_credential(SavedCredential {
+            auth_source: Default::default(),
+            account_id: None,
+            account_ids: Vec::new(),
             id: "portable-credential".to_string(),
             sort_order: 0,
             name: "Portable login".to_string(),
@@ -6293,7 +6677,7 @@ fn ai_settings_loads_and_normalizes_legacy_embedded_settings() {
     store.save_settings_value(&raw).expect("save raw settings");
 
     let loaded = store.load_ai_settings().expect("load ai");
-    assert_eq!(loaded.schema_version, 7);
+    assert_eq!(loaded.schema_version, 8);
     assert_eq!(loaded.active_profile_id, "ollama");
     assert_eq!(loaded.default_model_id.as_deref(), Some("ollama:llama3"));
     assert!(!loaded.provider_credentials.is_empty());
@@ -6353,7 +6737,7 @@ fn ai_settings_v6_preserves_unknown_fields_and_drops_explicitly_deprecated_field
     store.save_settings_value(&raw).expect("seed settings");
 
     let mut loaded = store.load_ai_settings().expect("load settings");
-    assert_eq!(loaded.schema_version, 7);
+    assert_eq!(loaded.schema_version, 8);
     assert_eq!(
         loaded.external_mcp.terminal_display_mode,
         nyaterm_core::McpTerminalDisplayMode::Inline
@@ -6432,6 +6816,7 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
                 icon_tag: Some("terminal".to_string()),
                 pinned: Some(false),
                 execution_mode: Some("append".to_string()),
+                segmented_send: None,
                 raw_send: None,
                 source: Some("ai".to_string()),
                 risk_level: Some(nyaterm_core::RiskLevel::Low),
@@ -6439,6 +6824,7 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
                 created_at: Some(111),
                 use_count: Some(7),
                 sort_order: Some(3),
+                extra: Default::default(),
             },
             Some(QuickCommandCategory {
                 id: "cat-shell".to_string(),
@@ -6465,6 +6851,7 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
                 icon_tag: Some("terminal".to_string()),
                 pinned: Some(true),
                 execution_mode: Some("append".to_string()),
+                segmented_send: None,
                 raw_send: None,
                 source: Some("manual".to_string()),
                 risk_level: Some(nyaterm_core::RiskLevel::Medium),
@@ -6472,6 +6859,7 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
                 created_at: Some(999),
                 use_count: Some(99),
                 sort_order: Some(3),
+                extra: Default::default(),
             },
             Some(QuickCommandCategory {
                 id: "cat-shell".to_string(),
@@ -6509,14 +6897,15 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
 }
 
 #[test]
-fn quick_command_literal_mode_survives_storage_backup_and_sync_with_legacy_commands() {
-    let dir = unique_temp_dir("quick-command-literal");
+fn quick_command_options_survive_storage_backup_and_sync_with_legacy_commands() {
+    let dir = unique_temp_dir("quick-command-options");
     let store = ConnectionStore::open(&dir).unwrap();
     let config: QuickCommandsConfig = serde_json::from_value(serde_json::json!({
         "commands": [
             {"id":"legacy", "label":"Legacy", "command":"pwd"},
             {"id":"null", "label":"Null", "command":"pwd", "raw_send":null},
-            {"id":"literal", "label":"Literal", "command":"  {{变量}} C:\\temp\\p\n下一行  ", "raw_send":true}
+            {"id":"literal", "label":"Literal", "command":"  {{变量}} C:\\temp\\p\n下一行  ", "raw_send":true},
+            {"id":"segmented", "label":"Segmented", "command":"one\ntwo", "execution_mode":"append", "segmented_send":{"mode":"character","interval_ms":20}}
         ]
     })).unwrap();
     // Seed the legacy document as written by older versions, before a typed save.
@@ -6575,6 +6964,7 @@ fn quick_commands_export_matches_tauri_json_shape() {
             icon_tag: Some("terminal".to_string()),
             pinned: Some(true),
             execution_mode: Some("append".to_string()),
+            segmented_send: None,
             raw_send: None,
             source: Some("manual".to_string()),
             risk_level: Some(nyaterm_core::RiskLevel::Low),
@@ -6582,6 +6972,7 @@ fn quick_commands_export_matches_tauri_json_shape() {
             created_at: Some(111),
             use_count: Some(7),
             sort_order: Some(3),
+            extra: Default::default(),
         }],
     })
     .expect("export serializes");
@@ -6645,6 +7036,7 @@ fn sync_snapshot_strips_device_local_ssh_agent_settings() {
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: false,
                 auth_agent_endpoint: None,
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: String::new(),
@@ -6664,6 +7056,7 @@ fn sync_snapshot_strips_device_local_ssh_agent_settings() {
             post_login: None,
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -7355,6 +7748,7 @@ fn ssh_connection_for_asset(id: &str) -> SavedConnection {
             ai_execution_profile: AiExecutionProfile::Auto,
             x11_forwarding: false,
             auth_agent_endpoint: None,
+            auth_agent_policy: Default::default(),
             agent_forwarding_config: None,
             legacy_agent_forwarding: None,
             encoding: String::new(),
@@ -7371,6 +7765,7 @@ fn ssh_connection_for_asset(id: &str) -> SavedConnection {
         post_login: None,
         recording: None,
         ssh_algorithms: None,
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         ssh_profile: Default::default(),
         terminal_type: None,
@@ -8862,6 +9257,103 @@ fn login_monitoring_setting_roundtrips_without_losing_unknown_fields() {
 }
 
 #[test]
+fn serial_reconnect_enter_defaults_off_and_preserves_saved_values_and_unknown_fields() {
+    let dir = unique_temp_dir("serial-reconnect-enter-settings");
+    {
+        let store = ConnectionStore::open(&dir).unwrap();
+        assert!(
+            !store
+                .load_app_settings_summary()
+                .unwrap()
+                .terminal_serial_reconnect_send_enter
+        );
+        store
+            .save_settings_value(&serde_json::json!({
+                "terminal": {"future": {"keep": true}}, "future_root": [99]
+            }))
+            .unwrap();
+        let mut settings = store.load_app_settings_summary().unwrap();
+        assert!(!settings.terminal_serial_reconnect_send_enter);
+        for enabled in [true, false, true] {
+            settings.terminal_serial_reconnect_send_enter = enabled;
+            let saved = store.save_terminal_settings(&settings).unwrap();
+            assert_eq!(saved.terminal_serial_reconnect_send_enter, enabled);
+            assert_eq!(
+                store
+                    .load_app_settings_summary()
+                    .unwrap()
+                    .terminal_serial_reconnect_send_enter,
+                enabled
+            );
+            let raw = store.load_settings_value().unwrap();
+            assert_eq!(raw["terminal"]["serial_reconnect_send_enter"], enabled);
+            assert_eq!(raw["terminal"]["future"]["keep"], true);
+            assert_eq!(raw["future_root"][0], 99);
+        }
+    }
+    let store = ConnectionStore::open(&dir).unwrap();
+    assert!(
+        store
+            .load_app_settings_summary()
+            .unwrap()
+            .terminal_serial_reconnect_send_enter
+    );
+}
+
+#[test]
+fn terminal_command_rail_settings_preserve_legacy_and_unknown_data() {
+    let dir = unique_temp_dir("terminal-command-rail-settings");
+    {
+        let store = ConnectionStore::open(&dir).unwrap();
+        store
+            .save_settings_value(&serde_json::json!({"terminal": {"future": 42}}))
+            .unwrap();
+        let mut settings = store.load_app_settings_summary().unwrap();
+        assert!(settings.terminal_show_command_blocks);
+        for enabled in [false, true, false] {
+            settings.terminal_show_command_blocks = enabled;
+            store.save_terminal_settings(&settings).unwrap();
+            assert_eq!(
+                store
+                    .load_app_settings_summary()
+                    .unwrap()
+                    .terminal_show_command_blocks,
+                enabled
+            );
+            assert_eq!(
+                store.load_settings_value().unwrap()["terminal"]["future"],
+                42
+            );
+        }
+    }
+    let store = ConnectionStore::open(&dir).unwrap();
+    assert!(
+        !store
+            .load_app_settings_summary()
+            .unwrap()
+            .terminal_show_command_blocks
+    );
+    store.save_settings_value(&serde_json::json!({"terminal": {"show_command_blocks": {"future": true}, "other": 42}})).unwrap();
+    let mut fallback = store.load_app_settings_summary().unwrap();
+    assert!(fallback.terminal_show_command_blocks);
+    store.save_terminal_settings(&fallback).unwrap();
+    assert_eq!(
+        store.load_settings_value().unwrap()["terminal"]["show_command_blocks"],
+        serde_json::json!({"future": true})
+    );
+    fallback.terminal_show_command_blocks = false;
+    store.save_terminal_settings(&fallback).unwrap();
+    assert_eq!(
+        store.load_settings_value().unwrap()["terminal"]["show_command_blocks"],
+        false
+    );
+    assert_eq!(
+        store.load_settings_value().unwrap()["terminal"]["other"],
+        42
+    );
+}
+
+#[test]
 fn terminal_wrapping_settings_load_legacy_and_round_trip_without_downgrading_unknown_values() {
     use nyaterm_core::models::settings::TerminalWrapMode;
     let dir = unique_temp_dir("terminal-wrapping-settings");
@@ -9250,7 +9742,7 @@ fn large_database_bootstrap_and_maintenance_benchmark() {
 }
 
 #[test]
-fn android_connections_and_adb_path_survive_database_reopen() {
+fn android_connections_and_inactive_legacy_settings_survive_database_reopen() {
     let dir = unique_temp_dir("android-compatibility");
     let mut connection: SavedConnection = serde_json::from_value(serde_json::json!({"id":"android-test","name":"Android","type":"adb","device":{"kind":"tcp","host":"example.test","port":5555},"screen":{"max_fps":60,"future":true},"future_root":{"keep":1}})).unwrap();
     {
@@ -9259,8 +9751,26 @@ fn android_connections_and_adb_path_survive_database_reopen() {
         // Saving assigns the existing connection catalog's timestamps.
         connection = store.get_connection("android-test").unwrap().unwrap();
         store
-            .save_settings_value(&serde_json::json!({"android":{"adb_path":"/custom/adb"}}))
+            .save_settings_value(
+                &serde_json::json!({"android":{"adb_path":"/custom/adb","future_option":true}}),
+            )
             .unwrap();
+        // The retired path is no longer exposed or applied, but remains in the
+        // raw document alongside unknown fields for backup compatibility.
+        let mut settings = store.load_app_settings_summary().unwrap();
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("android_adb_path")
+                .is_none()
+        );
+        settings.confirm_on_close = !settings.confirm_on_close;
+        assert_eq!(store.save_general_settings(&settings).unwrap(), settings);
+        let legacy_android = serde_json::json!({"adb_path":"/custom/adb","future_option":true});
+        assert_eq!(
+            store.load_settings_value().unwrap()["android"],
+            legacy_android
+        );
         let mut snapshot = store
             .build_raw_portable_snapshot(
                 nyaterm_core::PortableSnapshotKind::Backup,
@@ -9272,6 +9782,10 @@ fn android_connections_and_adb_path_survive_database_reopen() {
         let target_dir = unique_temp_dir("android-backup-target");
         let target = ConnectionStore::open(&target_dir).unwrap();
         target.apply_raw_portable_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            target.load_settings_value().unwrap()["android"],
+            legacy_android
+        );
         let mut restored = target.get_connection("android-test").unwrap().unwrap();
         // Importing is a catalog write and advances updated_at_ms by design.
         assert!(restored.updated_at_ms >= connection.updated_at_ms);
@@ -9293,6 +9807,27 @@ fn android_connections_and_adb_path_survive_database_reopen() {
         serde_json::to_value(loaded).unwrap(),
         serde_json::to_value(connection).unwrap()
     );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saving_new_general_settings_does_not_create_an_adb_override() {
+    let dir = unique_temp_dir("settings-without-adb-override");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut settings = store.load_app_settings_summary().unwrap();
+    settings.confirm_on_close = !settings.confirm_on_close;
+    assert_eq!(store.save_general_settings(&settings).unwrap(), settings);
+    assert!(
+        store
+            .load_settings_value()
+            .unwrap()
+            .pointer("/android/adb_path")
+            .is_none()
+    );
+    drop(store);
+    let store = ConnectionStore::open(&dir).unwrap();
+    assert_eq!(store.load_app_settings_summary().unwrap(), settings);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -9403,4 +9938,764 @@ fn default_session_batch_commits_all_protocols_or_preserves_the_entire_catalog()
     assert_eq!(after["ssh"]["encoding"], "GBK");
     assert_eq!(after["ssh"]["future"]["version"], 8);
     assert_eq!(after["telnet"], before.unwrap()["telnet"]);
+}
+
+#[test]
+fn short_rsa_opt_in_survives_portable_backup_and_clears_after_restore() {
+    let root = nyaterm_core::test_support::TestTempDir::new("nyaterm-short-rsa-backup");
+    let source = root.join("source");
+    let target = root.join("restored");
+    let backup = root.join("backup.nya");
+    let mut connection: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"legacy", "name":"legacy", "type":"ssh", "host":"example.invalid", "ssh_profile":"network_device",
+        "allow_short_rsa_host_keys":true, "future_field":{"v":7}
+    })).unwrap();
+    let store = ConnectionStore::open(&source).unwrap();
+    store.save_connection(&connection).unwrap();
+    drop(store);
+    ConnectionStore::export_portable_snapshot(&source, None, &backup, "fixture", "2.0.6").unwrap();
+    ConnectionStore::import_portable_snapshot(&target, None, &backup).unwrap();
+    let store = ConnectionStore::open_existing(&target).unwrap();
+    connection = store.list_connections().unwrap().remove(0);
+    assert!(connection.allow_short_rsa_host_keys);
+    assert_eq!(
+        serde_json::to_value(&connection).unwrap()["future_field"]["v"],
+        7
+    );
+    connection.allow_short_rsa_host_keys = false;
+    store.save_connection(&connection).unwrap();
+    drop(store);
+    let store = ConnectionStore::open_existing(&target).unwrap();
+    let connection = store.list_connections().unwrap().remove(0);
+    assert!(!connection.allow_short_rsa_host_keys);
+    assert!(
+        serde_json::to_value(connection)
+            .unwrap()
+            .get("allow_short_rsa_host_keys")
+            .is_none()
+    );
+}
+
+#[test]
+fn successfully_repaired_database_is_validated_and_keeps_saved_connections() {
+    use std::io;
+    use std::sync::Arc;
+
+    use redb::{StorageBackend as _, backends::InMemoryBackend};
+
+    #[derive(Clone, Debug)]
+    struct RepairBackend(Arc<InMemoryBackend>);
+
+    impl redb::StorageBackend for RepairBackend {
+        fn len(&self) -> io::Result<u64> {
+            self.0.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            self.0.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.set_len(len)
+        }
+
+        fn sync_data(&self) -> io::Result<()> {
+            self.0.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.0.write(offset, data)
+        }
+    }
+
+    let root = nyaterm_core::test_support::TestTempDir::new("nyaterm-repaired-database");
+    let store = ConnectionStore::open(root.path()).unwrap();
+    let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"retained", "name":"retained", "type":"ssh", "host":"example.invalid"
+    }))
+    .unwrap();
+    store.save_connection(&connection).unwrap();
+    // Both committed header slots contain the same user data.
+    store.save_connection(&connection).unwrap();
+    drop(store);
+    let path = root.join("nyaterm.redb");
+    // Windows prevents a second file handle from modifying a live redb file.
+    // Inject corruption into a shared backend loaded from the real database
+    // so every platform exercises check_integrity's repair after opening.
+    let bytes = std::fs::read(&path).unwrap();
+    let backend = RepairBackend(Arc::new(InMemoryBackend::new()));
+    backend.set_len(bytes.len() as u64).unwrap();
+    backend.write(0, &bytes).unwrap();
+    let database = redb::Database::builder()
+        .create_with_backend(backend.clone())
+        .unwrap();
+    let mut god_byte = [0u8; 1];
+    backend.read(9, &mut god_byte).unwrap();
+    // Simulate an interrupted commit that permits fallback to the other slot.
+    god_byte[0] = (god_byte[0] | 2) & !4;
+    backend.write(9, &god_byte).unwrap();
+    // redb's supported file header has two 128-byte transaction slots.
+    // Damaging the primary checksum exercises check_integrity's repaired result.
+    let checksum_offset = if god_byte[0] & 1 == 0 {
+        64 + 112
+    } else {
+        192 + 112
+    };
+    backend.write(checksum_offset, &[0u8; 16]).unwrap();
+    let (database, repaired) = ConnectionStore::validate_opened_database(database, &path).unwrap();
+    assert!(repaired);
+    let store = ConnectionStore::from_database(database, path, None).unwrap();
+    assert_eq!(store.list_connections().unwrap()[0].id, "retained");
+}
+
+#[test]
+fn quick_command_future_settings_survive_usage_updates_and_backups() {
+    let dir = unique_temp_dir("quick-command-future-settings");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let source = serde_json::json!({"commands":[{"id":"future","label":"Future","command":"never","execution_mode":"append","segmented_send":{"version":2,"mode":"future","interval_ms":1,"extension":{"keep":true}},"future_property":{"keep":true}},{"id":"ordinary","label":"Ordinary","command":"pwd"}],"categories":[]});
+    let config: QuickCommandsConfig = serde_json::from_value(source.clone()).unwrap();
+    store.save_quick_commands(config).unwrap();
+    store.increment_quick_command_use_count("ordinary").unwrap();
+    let value = serde_json::to_value(store.load_quick_commands().unwrap()).unwrap();
+    assert_eq!(
+        value["commands"][0]["segmented_send"],
+        source["commands"][0]["segmented_send"]
+    );
+    assert_eq!(
+        value["commands"][0]["future_property"],
+        source["commands"][0]["future_property"]
+    );
+    for kind in [
+        nyaterm_core::portable_snapshot::PortableSnapshotKind::Backup,
+        nyaterm_core::portable_snapshot::PortableSnapshotKind::Sync,
+    ] {
+        let mut snapshot = store
+            .build_raw_portable_snapshot(kind, "future-test", "2.0.6")
+            .unwrap();
+        snapshot.recalculate_hash().unwrap();
+        let encoded = crate::portable_codec::encode_raw_portable_snapshot(&snapshot).unwrap();
+        let decoded = crate::portable_codec::decode_raw_portable_snapshot(&encoded).unwrap();
+        store
+            .save_quick_commands(QuickCommandsConfig::default())
+            .unwrap();
+        store.apply_raw_portable_snapshot(&decoded).unwrap();
+        let restored = serde_json::to_value(store.load_quick_commands().unwrap()).unwrap();
+        assert_eq!(
+            restored["commands"][0]["segmented_send"],
+            source["commands"][0]["segmented_send"]
+        );
+        assert_eq!(
+            restored["commands"][0]["future_property"],
+            source["commands"][0]["future_property"]
+        );
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn networktools_settings_round_trip_preserves_unknown_subtree_keys() {
+    let dir = unique_temp_dir("networktools-settings");
+    let store = ConnectionStore::open(&dir).unwrap();
+
+    let mut raw = store.load_settings_value().unwrap();
+    raw["networktools"] = serde_json::json!({
+        "tftp": {"port": 1069, "future_flag": true},
+        "ftp": {"port": 2121}
+    });
+    store.save_settings_value(&raw).unwrap();
+
+    let mut settings = store.load_networktools_settings().unwrap();
+    assert_eq!(settings.tftp.port, 1069);
+    assert_eq!(settings.tftp.bind_address, "0.0.0.0");
+    assert!(!settings.tftp.allow_upload);
+
+    settings.tftp.allow_upload = true;
+    store.save_networktools_settings(settings.clone()).unwrap();
+    assert_eq!(store.load_networktools_settings().unwrap(), settings);
+
+    // Unknown fields written by a newer build must survive our save.
+    let saved = store.load_settings_value().unwrap();
+    assert_eq!(saved["networktools"]["tftp"]["future_flag"], true);
+    assert_eq!(saved["networktools"]["ftp"]["port"], 2121);
+}
+
+#[test]
+fn networktools_settings_default_when_absent() {
+    let dir = unique_temp_dir("networktools-settings-default");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let settings = store.load_networktools_settings().unwrap();
+    assert!(settings.tftp.root_dir.is_empty());
+    assert!(!settings.tftp.allow_overwrite);
+    assert_eq!(
+        settings.tftp.port,
+        nyaterm_core::models::networktools::DEFAULT_TFTP_PORT
+    );
+}
+
+#[test]
+fn invalid_networktools_settings_preserve_the_existing_document() {
+    let dir = unique_temp_dir("networktools-invalid-settings");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut raw = store.load_settings_value().unwrap();
+    raw["networktools"] = serde_json::json!({
+        "tftp": {"port": 1069, "future_flag": true}, "future_service": {"value": 8}
+    });
+    store.save_settings_value(&raw).unwrap();
+    let mut next = store.load_networktools_settings().unwrap();
+    next.tftp.block_size = 0;
+    assert!(store.save_networktools_settings(next).is_err());
+    assert_eq!(store.load_settings_value().unwrap(), raw);
+}
+
+#[test]
+fn unsupported_networktools_documents_are_not_replaced_when_saving_defaults() {
+    let dir = unique_temp_dir("networktools-unsupported-settings");
+    let store = ConnectionStore::open(&dir).unwrap();
+    for unsupported in [
+        serde_json::json!(["future format"]),
+        serde_json::json!({"tftp": ["future format"], "future_service": 8}),
+    ] {
+        let mut raw = store.load_settings_value().unwrap();
+        raw["networktools"] = unsupported;
+        store.save_settings_value(&raw).unwrap();
+        assert!(
+            store
+                .save_networktools_settings(
+                    nyaterm_core::models::networktools::NetworkToolsSettings::default()
+                )
+                .is_err()
+        );
+        assert_eq!(store.load_settings_value().unwrap(), raw);
+    }
+}
+
+#[test]
+fn acp_profiles_encrypt_environment_and_preserve_backup_sync_and_future_fields() {
+    use nyaterm_core::ai::external_agents::{AgentEnvironmentVariable, ExternalAgentProfile};
+    let dir = unique_temp_dir("acp-profile-secrets");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut profile = ExternalAgentProfile::new("fixture-agent".into(), "future-strategy");
+    profile
+        .extra
+        .insert("future_option".into(), serde_json::json!({"version":9}));
+    profile.environment.push(AgentEnvironmentVariable {
+        id: "token-row".into(),
+        name: "AUTH_TOKEN".into(),
+        value: "acp-secret-fixture".into(),
+    });
+    let mut profiles = vec![profile.clone()];
+    for strategy in ["gemini", "opencode", "custom_acp"] {
+        let mut generic = ExternalAgentProfile::new(format!("fixture-{strategy}"), strategy);
+        generic.environment = profile.environment.clone();
+        profiles.push(generic);
+    }
+    let settings = AiSettings {
+        external_agents: Some(profiles),
+        ..Default::default()
+    };
+    let saved = store.save_ai_settings(settings).unwrap();
+    assert!(
+        !store
+            .load_settings_value()
+            .unwrap()
+            .to_string()
+            .contains("acp-secret-fixture")
+    );
+    assert_eq!(store.load_ai_settings().unwrap(), saved);
+    assert_eq!(
+        store
+            .save_ai_settings(nyaterm_core::mask_ai_settings(saved.clone()))
+            .unwrap(),
+        saved
+    );
+    let restored_dir = unique_temp_dir("acp-profile-restore");
+    let restored = ConnectionStore::open(&restored_dir).unwrap();
+    for kind in [PortableSnapshotKind::Backup, PortableSnapshotKind::Sync] {
+        let mut snapshot = store
+            .build_raw_portable_snapshot(kind, "fixture", "2.0.0")
+            .unwrap();
+        snapshot.recalculate_hash().unwrap();
+        assert!(!snapshot.entities["settings"].contains("acp-secret-fixture"));
+        restored.apply_raw_portable_snapshot(&snapshot).unwrap();
+        assert_eq!(restored.load_ai_settings().unwrap(), saved);
+    }
+    let mut invalid = saved.clone();
+    invalid.external_agents.as_mut().unwrap()[0].environment[0].name = "INVALID=NAME".into();
+    assert!(store.save_ai_settings(invalid).is_err());
+    assert_eq!(store.load_ai_settings().unwrap(), saved);
+    let mut masked = nyaterm_core::mask_ai_settings(saved.clone());
+    masked.external_agents.as_mut().unwrap()[0].environment[0].id = "replacement".into();
+    let cleared = store.save_ai_settings(masked).unwrap();
+    assert!(
+        cleared.external_agents.unwrap()[0].environment[0]
+            .value
+            .is_empty()
+    );
+    store.save_ai_settings(saved.clone()).unwrap();
+    let mut corrupted = store.load_settings_value().unwrap();
+    corrupted["ai"]["external_agents"][0]["environment"][0]["value"] =
+        serde_json::json!("enc:v1:corrupt-fixture");
+    store.save_settings_value(&corrupted).unwrap();
+    assert!(store.load_ai_settings().is_err());
+    assert!(store.save_ai_settings(saved).is_err());
+    assert_eq!(store.load_settings_value().unwrap(), corrupted);
+}
+
+#[test]
+fn removed_acp_profiles_are_not_resurrected_by_legacy_enabled_flags() {
+    let dir = unique_temp_dir("acp-profile-removal");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut settings = AiSettings::default();
+    settings.codex.enabled = true;
+    settings.external_agents = Some(vec![]);
+    store.save_ai_settings(settings).unwrap();
+    assert_eq!(
+        store.load_ai_settings().unwrap().external_agents,
+        Some(vec![])
+    );
+}
+
+#[test]
+fn settings_alternate_screen_policy_is_independent_and_preserves_legacy_documents() {
+    let dir = unique_temp_dir("settings-alternate-screen-policy");
+    let store = ConnectionStore::open(&dir).unwrap();
+    for alternate_scroll in [false, true] {
+        store
+            .save_settings_value(&serde_json::json!({
+                "interaction": {
+                    "alternate_scroll": alternate_scroll,
+                    "future_option": { "keep": 42 }
+                }
+            }))
+            .unwrap();
+        let mut settings = store.load_app_settings_summary().unwrap();
+        assert_eq!(settings.interaction_alternate_scroll, alternate_scroll);
+        assert!(!settings.interaction_disable_alternate_screen);
+        for disabled in [true, false] {
+            settings.interaction_disable_alternate_screen = disabled;
+            let saved = store.save_interaction_settings(&settings).unwrap();
+            assert_eq!(saved.interaction_alternate_scroll, alternate_scroll);
+            assert_eq!(saved.interaction_disable_alternate_screen, disabled);
+            let raw = store.load_settings_value().unwrap();
+            assert_eq!(raw["interaction"]["disable_alternate_screen"], disabled);
+            assert_eq!(raw["interaction"]["future_option"]["keep"], 42);
+        }
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn external_editor_auto_upload_defaults_off_and_survives_reopening() {
+    let dir = unique_temp_dir("external-editor-auto-upload");
+    {
+        let store = ConnectionStore::open(&dir).unwrap();
+        store
+            .save_settings_value(&serde_json::json!({
+                "transfer": {"default_editor": "code --wait", "future_option": [1, 2]},
+                "future_root": {"preserved": true}
+            }))
+            .unwrap();
+        let mut summary = store.load_app_settings_summary().unwrap();
+        assert!(!summary.transfer_external_editor_auto_upload);
+        summary.transfer_external_editor_auto_upload = true;
+        store.save_transfer_settings(&summary).unwrap();
+    }
+    {
+        let store = ConnectionStore::open(&dir).unwrap();
+        let mut summary = store.load_app_settings_summary().unwrap();
+        assert!(summary.transfer_external_editor_auto_upload);
+        assert_eq!(summary.transfer_default_editor, "code --wait");
+        let raw = store.load_settings_value().unwrap();
+        assert_eq!(raw["transfer"]["external_editor_auto_upload"], true);
+        assert_eq!(raw["transfer"]["future_option"], serde_json::json!([1, 2]));
+        assert_eq!(raw["future_root"]["preserved"], true);
+        summary.transfer_external_editor_auto_upload = false;
+        store.save_transfer_settings(&summary).unwrap();
+    }
+    let store = ConnectionStore::open(&dir).unwrap();
+    assert!(
+        !store
+            .load_app_settings_summary()
+            .unwrap()
+            .transfer_external_editor_auto_upload
+    );
+}
+
+#[test]
+fn keyword_match_options_and_theme_backgrounds_survive_storage_and_native_backup() {
+    let source_dir = unique_temp_dir("keyword-options-source");
+    let restored_dir = unique_temp_dir("keyword-options-restored");
+    let backup_dir = unique_temp_dir("keyword-options-backup");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    let backup_path = backup_dir.join("keywords.nya");
+    let config = {
+        let store = ConnectionStore::open(&source_dir).unwrap();
+        let mut config = store.load_keyword_highlights().unwrap();
+        config.rules = vec![nyaterm_core::KeywordHighlightRule {
+            id: "custom".into(),
+            name: "Custom".into(),
+            patterns: vec!["[literal]".into()],
+            bg_color_dark: "#123456".into(),
+            bg_color_light: "#abcdef".into(),
+            case_sensitive: true,
+            whole_word: true,
+            use_regex: false,
+            ..Default::default()
+        }];
+        store.save_keyword_highlights(&config).unwrap();
+        assert_eq!(store.load_keyword_highlights().unwrap(), config);
+        config
+    };
+    ConnectionStore::export_config_database(&source_dir, None, &backup_path).unwrap();
+    ConnectionStore::import_config_database(&restored_dir, None, &backup_path).unwrap();
+    let restored = ConnectionStore::open(&restored_dir).unwrap();
+    assert_eq!(restored.load_keyword_highlights().unwrap(), config);
+}
+
+#[test]
+fn x11_settings_preserve_legacy_display_and_stay_device_local() {
+    use nyaterm_core::portable_snapshot::{
+        preserve_device_local_sync_settings, project_sync_settings,
+    };
+    use nyaterm_core::x11::X11Mode;
+    let dir = unique_temp_dir("x11-settings");
+    let store = ConnectionStore::open(&dir).unwrap();
+    store.save_settings_value(&serde_json::json!({"terminal": {"x11_display": "localhost:7", "future": {"keep": true}}})).unwrap();
+    let mut summary = store.load_app_settings_summary().unwrap();
+    assert_eq!(summary.x11_mode, X11Mode::Auto);
+    assert!(!summary.x11_clipboard);
+    assert_eq!(summary.x11_display, "localhost:7");
+    summary.x11_mode = X11Mode::External;
+    summary.x11_clipboard = true;
+    store.save_terminal_settings(&summary).unwrap();
+    let loaded = store.load_app_settings_summary().unwrap();
+    assert_eq!(loaded.x11_mode, X11Mode::External);
+    assert!(loaded.x11_clipboard);
+    let current = store.load_settings_value().unwrap();
+    assert_eq!(current["terminal"]["future"]["keep"], true);
+    let mut sync = current.clone();
+    project_sync_settings(&mut sync);
+    assert!(sync["terminal"].get("x11_display").is_none());
+    assert!(sync["terminal"].get("x11_mode").is_none());
+    assert!(sync["terminal"].get("x11_clipboard").is_none());
+    preserve_device_local_sync_settings(&mut sync, &current);
+    assert_eq!(sync["terminal"], current["terminal"]);
+}
+
+#[test]
+fn mosh_connections_preserve_extensions_credentials_and_native_backup_compatibility() {
+    let source_dir = unique_temp_dir("mosh-source");
+    let restored_dir = unique_temp_dir("mosh-restored");
+    let portable_dir = unique_temp_dir("mosh-portable");
+    let backup_dir = unique_temp_dir("mosh-backup");
+    let backup_path = backup_dir.join("mosh.nya");
+    let source = ConnectionStore::open(&source_dir).unwrap();
+    let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"mosh", "name":"Mosh", "type":"mosh", "host":"example.test", "username":"test",
+        "mosh":{"udp_port_start":60100,"udp_port_end":60105,"future_option":42},
+        "auth":{"mode":"password","password":"fixture-password"}, "future_field":true
+    }))
+    .unwrap();
+    source.save_connection(&connection).unwrap();
+    let loaded = source.get_connection("mosh").unwrap().unwrap();
+    assert!(matches!(loaded.config, ConnectionType::Mosh { .. }));
+    let mut invalid = loaded.clone();
+    if let ConnectionType::Mosh { mosh, .. } = &mut invalid.config {
+        mosh.udp_port_end = 1;
+    }
+    assert!(source.save_connection(&invalid).is_err());
+    assert_eq!(source.get_connection("mosh").unwrap().unwrap(), loaded);
+    let mut snapshot = source
+        .build_raw_portable_snapshot(PortableSnapshotKind::Backup, "fixture", "test")
+        .unwrap();
+    snapshot.recalculate_hash().unwrap();
+    let portable = ConnectionStore::open(&portable_dir).unwrap();
+    portable.apply_raw_portable_snapshot(&snapshot).unwrap();
+    let assert_mosh = |store: &ConnectionStore| {
+        let restored = store.get_connection("mosh").unwrap().unwrap();
+        let value = serde_json::to_value(&restored).unwrap();
+        assert_eq!(value["mosh"]["future_option"], 42);
+        assert_eq!(value["future_field"], true);
+        assert_eq!(value["mosh"]["udp_port_start"], 60100);
+        assert!(restored.auth.unwrap().password.is_some());
+    };
+    assert_mosh(&portable);
+    drop(source);
+    ConnectionStore::export_config_database(&source_dir, None, &backup_path).unwrap();
+    ConnectionStore::import_config_database(&restored_dir, None, &backup_path).unwrap();
+    assert_mosh(&ConnectionStore::open(&restored_dir).unwrap());
+}
+
+#[test]
+fn mcp_client_preferences_round_trip_and_preserve_future_settings() {
+    use nyaterm_core::ai::mcp_client::McpClient;
+    let dir = unique_temp_dir("mcp-client-preferences");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut settings = store.load_ai_settings().unwrap();
+    assert_eq!(settings.external_mcp.stdio_client, McpClient::Codex);
+    assert_eq!(settings.external_mcp.http_client, McpClient::Codex);
+    settings.external_mcp.stdio_client = McpClient::VsCode;
+    settings.external_mcp.http_client = McpClient::Unknown("future-client".into());
+    settings
+        .external_mcp
+        .extra
+        .insert("future".into(), serde_json::json!({"keep":true}));
+    let saved = store.save_ai_settings(settings).unwrap();
+    assert_eq!(
+        store.load_ai_settings().unwrap().external_mcp,
+        saved.external_mcp
+    );
+    let mut masked = nyaterm_core::mask_ai_settings(saved.clone());
+    masked.external_mcp.stdio_client = McpClient::OpenCode;
+    store.save_ai_settings(masked).unwrap();
+    drop(store);
+    let store = ConnectionStore::open(&dir).unwrap();
+    let loaded = store.load_ai_settings().unwrap();
+    assert_eq!(loaded.external_mcp.stdio_client, McpClient::OpenCode);
+    assert_eq!(
+        loaded.external_mcp.http_client,
+        saved.external_mcp.http_client
+    );
+    assert_eq!(loaded.external_mcp.extra, saved.external_mcp.extra);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn security_key_reference_survives_encrypted_storage_sync_and_backups() {
+    use ssh_key::{LineEnding, PrivateKey, private::SkEd25519, public};
+    let source_dir = unique_temp_dir("security-key-source");
+    let public_key = public::Ed25519PublicKey([37; 32]);
+    let reference = PrivateKey::from(
+        SkEd25519::new(
+            public::SkEd25519::new(public_key, "ssh:compatibility-fixture"),
+            0x05,
+            vec![17; 32],
+        )
+        .unwrap(),
+    );
+    let encoded = reference
+        .to_openssh(LineEnding::LF)
+        .unwrap()
+        .trim()
+        .to_string();
+    let source = ConnectionStore::open(&source_dir).unwrap();
+    let id = source
+        .save_ssh_key(SshKey {
+            id: "hardware-fixture".into(),
+            sort_order: 0,
+            name: "Hardware fixture".into(),
+            key: Some(encoded.clone().into()),
+            cert: None,
+            passphrase: None,
+            key_file_path: None,
+            cert_file_path: None,
+            has_key_data: false,
+            has_cert_data: false,
+        })
+        .unwrap();
+    let assert_reference = |store: &ConnectionStore| {
+        let key = store.load_decrypted_ssh_key_by_id(&id).unwrap().unwrap();
+        assert_eq!(key.key_data.as_deref(), Some(encoded.as_str()));
+        assert!(key.passphrase.is_none());
+        let parsed = PrivateKey::from_openssh(key.key_data.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed.key_data(), reference.key_data());
+    };
+    assert_reference(&source);
+    for kind in [PortableSnapshotKind::Backup, PortableSnapshotKind::Sync] {
+        let mut snapshot = source
+            .build_raw_portable_snapshot(kind, "device", "test")
+            .unwrap();
+        snapshot.recalculate_hash().unwrap();
+        let target = ConnectionStore::open(unique_temp_dir("security-key-snapshot")).unwrap();
+        target.apply_raw_portable_snapshot(&snapshot).unwrap();
+        assert_reference(&target);
+    }
+    drop(source);
+    assert_reference(&ConnectionStore::open(&source_dir).unwrap());
+    let backup_path = unique_temp_dir("security-key-backup").join("settings.redb");
+    let target_dir = unique_temp_dir("security-key-restored");
+    ConnectionStore::export_config_database(&source_dir, None, &backup_path).unwrap();
+    ConnectionStore::import_config_database(&target_dir, None, &backup_path).unwrap();
+    assert_reference(&ConnectionStore::open(&target_dir).unwrap());
+}
+
+#[test]
+fn login_identity_policy_is_device_local_but_preserved_by_backup_for_ssh_and_mosh() {
+    use nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy;
+    for kind in ["ssh", "mosh", "et"] {
+        let dir = unique_temp_dir(&format!("login-policy-{kind}"));
+        let store = ConnectionStore::open(&dir).unwrap();
+        let mut connection: SavedConnection = serde_json::from_value(serde_json::json!({
+            "id":"agent-login", "name":"Agent login", "type":kind, "host":"example.test",
+            "auth":{"mode":"agent"},
+            "auth_agent_policy":{"mode":"allowlist","fingerprints":[format!("SHA256:{}", "A".repeat(43))]}
+        })).unwrap();
+        let original_policy = match &connection.config {
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            } => auth_agent_policy.clone(),
+            _ => unreachable!(),
+        };
+        store.save_connection(&connection).unwrap();
+        let read_policy = || match store.get_connection("agent-login").unwrap().unwrap().config {
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            } => auth_agent_policy,
+            _ => unreachable!(),
+        };
+        assert_eq!(read_policy(), original_policy);
+        let mut sync = store
+            .build_raw_portable_snapshot(nyaterm_core::PortableSnapshotKind::Sync, "device", "test")
+            .unwrap();
+        sync.recalculate_hash().unwrap();
+        let portable: SessionsConfig = serde_json::from_str(&sync.entities["sessions"]).unwrap();
+        assert!(
+            serde_json::to_value(&portable.connections[0])
+                .unwrap()
+                .get("auth_agent_policy")
+                .is_none()
+        );
+        let mut backup = store
+            .build_raw_portable_snapshot(
+                nyaterm_core::PortableSnapshotKind::Backup,
+                "device",
+                "test",
+            )
+            .unwrap();
+        backup.recalculate_hash().unwrap();
+        match &mut connection.config {
+            ConnectionType::Ssh {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Et {
+                auth_agent_policy, ..
+            }
+            | ConnectionType::Mosh {
+                auth_agent_policy, ..
+            } => *auth_agent_policy = SshAgentAuthPolicy::All,
+            _ => unreachable!(),
+        }
+        store.save_connection(&connection).unwrap();
+        store.apply_raw_portable_snapshot(&sync).unwrap();
+        assert_eq!(read_policy(), SshAgentAuthPolicy::All);
+        store.apply_raw_portable_snapshot(&backup).unwrap();
+        assert_eq!(read_policy(), original_policy);
+        store.apply_raw_portable_snapshot(&sync).unwrap();
+        assert_eq!(read_policy(), original_policy);
+        // A new device receives no restriction from the source device.
+        store.delete_connection("agent-login").unwrap();
+        store.apply_raw_portable_snapshot(&sync).unwrap();
+        assert_eq!(read_policy(), SshAgentAuthPolicy::All);
+        // Invalid imports must not overwrite an existing valid configuration.
+        let mut sessions: serde_json::Value =
+            serde_json::from_str(&backup.entities["sessions"]).unwrap();
+        sessions["connections"][0]["auth_agent_policy"] =
+            serde_json::json!({"mode":"allowlist","fingerprints":[]});
+        backup
+            .entities
+            .insert("sessions".into(), sessions.to_string());
+        backup.recalculate_hash().unwrap();
+        assert!(store.apply_raw_portable_snapshot(&backup).is_err());
+        assert_eq!(read_policy(), SshAgentAuthPolicy::All);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn sm2_known_hosts_preserve_existing_format_and_detect_key_changes() {
+    let dir = unique_temp_dir("sm2-known-hosts");
+    let key = "AAAAA3NtMgAAAANzbTIAAABBBDLEriwfGYEZX5kERmo5yZSP4wu/8mYL4XFaRYkzTHTHvDc2ovT2d5xZvc7ja2khU9Cph3zGKkdAAt8y5SE58KA=";
+    let line = format!("gm.example sm2 {key} fixture");
+    {
+        let store = ConnectionStore::open(&dir).unwrap();
+        store
+            .replace_known_hosts_export("# existing format\nlegacy.example ssh-ed25519 AAAA\n")
+            .unwrap();
+        store.upsert_known_host(&line).unwrap();
+    }
+    let store = ConnectionStore::open(&dir).unwrap();
+    assert_eq!(
+        store.check_known_host("gm.example", "sm2", key).unwrap(),
+        KnownHostCheck::Match
+    );
+    assert_eq!(
+        store
+            .check_known_host("gm.example", "sm2", "changed")
+            .unwrap(),
+        KnownHostCheck::HostSeen
+    );
+    assert_eq!(
+        store
+            .check_known_host("legacy.example", "ssh-ed25519", "AAAA")
+            .unwrap(),
+        KnownHostCheck::Match
+    );
+    let entries = store.list_known_hosts().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].fingerprint.starts_with("SHA256:"));
+    let exported = store.render_known_hosts_export().unwrap();
+    assert!(exported.contains(&line));
+    assert!(exported.contains("# existing format"));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn et_connections_preserve_extensions_credentials_and_native_backup_compatibility() {
+    let source_dir = unique_temp_dir("et-source");
+    let restored_dir = unique_temp_dir("et-restored");
+    let portable_dir = unique_temp_dir("et-portable");
+    let backup_dir = unique_temp_dir("et-backup");
+    let backup_path = backup_dir.join("et.nya");
+    let source = ConnectionStore::open(&source_dir).unwrap();
+    let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"et", "name":"Et", "type":"et", "host":"example.test", "username":"test",
+        "et":{"tcp_port":2023,"future_option":42},
+        "auth":{"mode":"password","password":"fixture-password"}, "future_field":true
+    }))
+    .unwrap();
+    source.save_connection(&connection).unwrap();
+    let loaded = source.get_connection("et").unwrap().unwrap();
+    assert!(matches!(loaded.config, ConnectionType::Et { .. }));
+    let mut invalid = loaded.clone();
+    if let ConnectionType::Et { et, .. } = &mut invalid.config {
+        et.tcp_port = 0;
+    }
+    assert!(source.save_connection(&invalid).is_err());
+    assert_eq!(source.get_connection("et").unwrap().unwrap(), loaded);
+    let mut snapshot = source
+        .build_raw_portable_snapshot(PortableSnapshotKind::Backup, "fixture", "test")
+        .unwrap();
+    snapshot.recalculate_hash().unwrap();
+    let portable = ConnectionStore::open(&portable_dir).unwrap();
+    portable.apply_raw_portable_snapshot(&snapshot).unwrap();
+    let assert_et = |store: &ConnectionStore| {
+        let restored = store.get_connection("et").unwrap().unwrap();
+        let value = serde_json::to_value(&restored).unwrap();
+        assert_eq!(value["et"]["future_option"], 42);
+        assert_eq!(value["future_field"], true);
+        assert_eq!(value["et"]["tcp_port"], 2023);
+        assert!(restored.auth.unwrap().password.is_some());
+    };
+    assert_et(&portable);
+    drop(source);
+    ConnectionStore::export_config_database(&source_dir, None, &backup_path).unwrap();
+    ConnectionStore::import_config_database(&restored_dir, None, &backup_path).unwrap();
+    assert_et(&ConnectionStore::open(&restored_dir).unwrap());
 }

@@ -106,10 +106,13 @@ impl ConnectionSearch {
             return None;
         }
         let host = match &connection.config {
-            ConnectionType::Ssh { host, .. }
+            ConnectionType::Et { host, .. }
+            | ConnectionType::Mosh { host, .. }
+            | ConnectionType::Ssh { host, .. }
             | ConnectionType::Telnet { host, .. }
             | ConnectionType::Rdp { host, .. }
             | ConnectionType::Vnc { host, .. } => host.as_str(),
+            ConnectionType::Spice { endpoint, .. } => endpoint.host.expose_secret(),
             ConnectionType::Adb {
                 device: crate::models::android::AdbDeviceSelector::Tcp { host, .. },
                 ..

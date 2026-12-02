@@ -46,6 +46,7 @@ pub(super) struct Files {
     pub(super) max_open_handles: usize,
     pub(super) omit_size: bool,
     pub(super) fail_read_at: Option<u64>,
+    pub(super) fail_read_once_at: Option<u64>,
     pub(super) fail_read_paths: HashSet<Vec<u8>>,
     pub(super) transient_read_failure: bool,
     pub(super) fail_write_once_at: Option<u64>,
@@ -53,7 +54,39 @@ pub(super) struct Files {
     pub(super) disconnect_on_request: Option<u8>,
     pub(super) open_flags: Vec<(Vec<u8>, u32)>,
     pub(super) replace_on_open: Option<Vec<u8>>,
+    pub(super) open_error: Option<u32>,
+    pub(super) stat_error_after_open: Option<u32>,
     pub(super) change_before_fstat: bool,
+    pub(super) fstat_permissions: Option<u32>,
+    pub(super) created_permissions: Option<u32>,
+    pub(super) open_permissions: Vec<Option<u32>>,
+}
+
+fn resolve_link_path(files: &Files, mut path: Vec<u8>) -> Option<Vec<u8>> {
+    let mut visited = HashSet::new();
+    while let Some(target) = files.links.get(&path) {
+        if !visited.insert(path.clone()) || visited.len() > 40 {
+            return None;
+        }
+        let joined = if target.starts_with(b"/") {
+            target.clone()
+        } else {
+            let parent = path.iter().rposition(|byte| *byte == b'/').unwrap_or(0);
+            [path[..parent].to_vec(), b"/".to_vec(), target.clone()].concat()
+        };
+        let mut parts = Vec::new();
+        for part in joined.split(|byte| *byte == b'/') {
+            match part {
+                b"" | b"." => {}
+                b".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        path = [b"/".to_vec(), parts.join(&b'/')].concat();
+    }
+    Some(path)
 }
 
 fn number(input: &mut &[u8]) -> u32 {
@@ -149,18 +182,36 @@ fn reply(
         3 | 11 => {
             let path = string(&mut input);
             let path = if kind == 3 {
-                files.links.get(&path).cloned().unwrap_or(path)
+                let Some(path) = resolve_link_path(files, path) else {
+                    return status(id, 4);
+                };
+                path
             } else {
                 path
             };
             if kind == 3 {
                 let flags = number(&mut input);
                 files.open_flags.push((path.clone(), flags));
+                let attr_flags = number(&mut input);
+                if attr_flags & 1 != 0 {
+                    input = &input[8..];
+                }
+                if attr_flags & 2 != 0 {
+                    input = &input[8..];
+                }
+                let creation_mode = (attr_flags & 4 != 0).then(|| number(&mut input));
+                files.open_permissions.push(creation_mode);
                 if let Some(replacement) = files.replace_on_open.take() {
                     files.contents.insert(path.clone(), replacement);
                     files
                         .attributes
                         .insert(path.clone(), default_attributes(0, false, Some(42)));
+                }
+                if let Some(error) = files.stat_error_after_open.take() {
+                    files.stat_error = Some(error);
+                }
+                if let Some(error) = files.open_error {
+                    return status(id, error);
                 }
                 if flags & 32 != 0
                     && (files.contents.contains_key(&path) || files.links.contains_key(&path))
@@ -169,9 +220,18 @@ fn reply(
                 }
                 if flags & 8 != 0 {
                     if !files.contents.contains_key(&path) {
-                        files
-                            .attributes
-                            .insert(path.clone(), default_attributes(0, false, None));
+                        let mut attrs = default_attributes(0, false, None);
+                        if let Some(mode) = files.created_permissions {
+                            // Windows omits group bits and derives owner execute
+                            // from the filename. OPEN applies owner/other ACLs.
+                            attrs.permissions =
+                                Some(creation_mode.map_or(mode, |requested| {
+                                    (mode & !0o666) | (requested & 0o606)
+                                }));
+                        } else if let Some(mode) = creation_mode {
+                            attrs.permissions = Some(0o100000 | mode);
+                        }
+                        files.attributes.insert(path.clone(), attrs);
                     }
                     files.contents.entry(path.clone()).or_default();
                 }
@@ -273,6 +333,10 @@ fn reply(
             if std::mem::take(&mut files.transient_read_failure) {
                 return status(id, 4);
             }
+            if files.fail_read_once_at == Some(offset as u64) {
+                files.fail_read_once_at = None;
+                return status(id, 4);
+            }
             if files.fail_read_at == Some(offset as u64) || files.fail_read_paths.contains(&path) {
                 return status(id, 4);
             }
@@ -331,14 +395,9 @@ fn reply(
                 path
             };
             let path = if kind == 17 {
-                let mut path = path;
-                let mut visited = HashSet::new();
-                while let Some(target) = files.links.get(&path) {
-                    if !visited.insert(path.clone()) {
-                        return status(id, 4);
-                    }
-                    path = target.clone();
-                }
+                let Some(path) = resolve_link_path(files, path) else {
+                    return status(id, 4);
+                };
                 path
             } else {
                 path
@@ -368,6 +427,11 @@ fn reply(
             if kind == 7 && files.links.contains_key(&path) {
                 attrs.permissions = Some(0o120777);
             }
+            if kind == 8
+                && let Some(mode) = files.fstat_permissions
+            {
+                attrs.permissions = Some(mode);
+            }
             push_attributes(&mut packet, &attrs);
         }
         12 | 16 => {
@@ -393,6 +457,11 @@ fn reply(
                             .filter(|name| !name.contains(&b'/'))
                             .map(|name| (name.to_vec(), content.len(), false))
                     })
+                    .chain(files.links.iter().filter_map(|(path, target)| {
+                        path.strip_prefix(prefix.as_slice())
+                            .filter(|name| !name.is_empty() && !name.contains(&b'/'))
+                            .map(|name| (name.to_vec(), target.len(), false))
+                    }))
                     .chain(files.directories.iter().filter_map(|path| {
                         path.strip_prefix(prefix.as_slice())
                             .filter(|name| !name.is_empty() && !name.contains(&b'/'))
@@ -402,7 +471,7 @@ fn reply(
             };
             entries.sort_by(|left, right| left.0.cmp(&right.0));
             if kind == 12 {
-                let cursor = enumerated.entry(directory_path).or_default();
+                let cursor = enumerated.entry(directory_path.clone()).or_default();
                 if *cursor >= entries.len() {
                     return status(id, 1);
                 }
@@ -416,7 +485,21 @@ fn reply(
             for (name, size, directory) in entries {
                 push_string(&mut packet, &name);
                 push_string(&mut packet, b"");
-                attributes(&mut packet, size, directory, files.modified);
+                let raw = [
+                    directory_path.clone(),
+                    if directory_path.ends_with(b"/") {
+                        Vec::new()
+                    } else {
+                        b"/".to_vec()
+                    },
+                    name.clone(),
+                ]
+                .concat();
+                let mut attrs = default_attributes(size, directory, files.modified);
+                if files.links.contains_key(&raw) {
+                    attrs.permissions = Some(0o120777);
+                }
+                push_attributes(&mut packet, &attrs);
             }
         }
         13 => {
@@ -1286,7 +1369,7 @@ fn failure_and_cancellation_publish_only_resumable_contiguous_prefixes() -> anyh
                         "/file",
                         &target,
                         control,
-                        options.clone(),
+                        options.with_transfer_options(options.transfer_options().clone()),
                         move |progress| {
                             if cancelled && progress.bytes_transferred >= 63 * 1024 {
                                 callback_control.cancel();
@@ -1303,7 +1386,16 @@ fn failure_and_cancellation_publish_only_resumable_contiguous_prefixes() -> anyh
                 assert_eq!(prefix, content[..prefix.len()]);
             }
             assert_eq!(std::fs::read_dir(root.path())?.count(), usize::from(resume));
-            files.lock().unwrap().fail_read_at = None;
+            let expected_offset = if resume {
+                std::fs::metadata(&target)?.len()
+            } else {
+                0
+            };
+            {
+                let mut peer = files.lock().unwrap();
+                peer.fail_read_at = None;
+                peer.reads.clear();
+            }
             // Reuse the same owner: direct publication must have refreshed identity.
             service.download_path_with_progress_and_path_options(
                 "/file",
@@ -1313,6 +1405,10 @@ fn failure_and_cancellation_publish_only_resumable_contiguous_prefixes() -> anyh
                 |_| {},
             )?;
             assert_eq!(std::fs::read(&target)?, content);
+            assert_eq!(
+                files.lock().unwrap().reads.first().unwrap().0,
+                expected_offset
+            );
             assert_eq!(files.lock().unwrap().open_handles, 0);
         }
     }

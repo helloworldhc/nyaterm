@@ -256,6 +256,25 @@ fn search_query(pattern: &str) -> TerminalSearchQuery {
 }
 
 #[test]
+fn find_preserves_padding_and_whitespace_only_queries() {
+    let mut screen = TerminalScreen::new(25, 2);
+    screen.advance(b"x needle x  z");
+    for (text, start, end) in [(" needle ", 1, 9), ("  ", 10, 12)] {
+        let hits = screen
+            .search_grid_occurrences_in_absolute_range(
+                &search_query(text),
+                0..1,
+                TerminalSearchRangeMode::StartsWithin,
+            )
+            .unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.segments[0].start_col == start && hit.segments[0].end_col == end)
+        );
+    }
+}
+
+#[test]
 fn grid_search_returns_absolute_buffer_rows_without_flattening() {
     let mut screen = TerminalScreen::new(20, 3);
     screen.advance(b"alpha\r\nbeta\r\nneedle-one\r\nneedle-two");
@@ -493,6 +512,23 @@ fn osc7_sets_cwd() {
     assert_eq!(screen.take_cwd().as_deref(), Some("/home/user/proj"));
     assert_eq!(screen.cwd(), Some("/home/user/proj"));
     assert!(screen.take_cwd().is_none());
+}
+
+#[test]
+fn windows_directory_reports_are_literal_fragmented_cwd_effects_only() {
+    let mut screen = TerminalScreen::new(40, 3);
+    let input = "\x1b]9;9;\"D:\\中文 空格;100% ! \\\"\x1b\\";
+    for byte in input.as_bytes() {
+        screen.advance(&[*byte]);
+    }
+    assert_eq!(
+        screen.take_effects().cwd.as_deref(),
+        Some("D:\\中文 空格;100% ! \\")
+    );
+    assert!(screen.take_effects().cwd.is_none());
+    screen.advance(b"\x1b]9;9;relative\x07\x1b]9;notification\x07\x1b]9;9;C:\\x\ny\x07");
+    assert!(screen.take_effects().cwd.is_none());
+    assert_eq!(screen.cwd(), Some("D:\\中文 空格;100% ! \\"));
 }
 
 #[test]
@@ -1109,6 +1145,20 @@ fn visual_bell_on_bel() {
     screen.advance(b"hi\x07");
     assert!(screen.take_visual_bell());
     assert!(!screen.take_visual_bell());
+}
+
+#[test]
+fn bell_effect_coalesces_bursts_and_does_not_ring_for_osc_terminators() {
+    let mut screen = TerminalScreen::new(20, 5);
+    screen.advance(b"plain output");
+    assert!(!screen.take_effects().bell);
+    screen.advance(b"\x07\x07\x07");
+    assert!(screen.take_effects().bell);
+    assert!(!screen.take_effects().bell);
+    screen.advance(b"\x1b]2;title\x07\x1b]8;;https://example.com\x07");
+    let effects = screen.take_effects();
+    assert_eq!(effects.title.as_deref(), Some("title"));
+    assert!(!effects.bell);
 }
 
 #[test]
@@ -2096,6 +2146,7 @@ fn snapshot_row_cache_uses_revision_as_authoritative_invalidation() {
         command_mark: original.command_mark,
         line_id: original.line_id,
         shell_input: original.shell_input,
+        inferred_input: original.inferred_input,
         shell_input_columns: original.shell_input_columns,
         shell_integration: original.shell_integration,
     };
@@ -2134,6 +2185,7 @@ fn snapshot_row_cache_prunes_to_limit() {
                 command_mark: None,
                 line_id: None,
                 shell_input: None,
+                inferred_input: false,
                 shell_input_columns: None,
                 shell_integration: false,
             },
@@ -3304,16 +3356,128 @@ fn graphics_delete_clears_kitty_image() {
 #[test]
 fn graphics_kitty_multi_chunk_via_advance() {
     let mut screen = TerminalScreen::new(40, 8);
-    // m=1 then m=0 with base64 "AB" + "CD"; a=T places after final chunk.
-    // a=t would be store-only (see graphics store/place unit tests).
-    screen.advance(b"\x1b_Ga=T,i=11,c=3,r=2,m=1;QUI=\x1b\\");
+    screen.advance(b"\x1b_Ga=T,i=11,p=3,s=4,v=1,c=3,r=2,z=1,C=1,q=2,m=1;/wAA/wD/\x1b\\");
     assert!(screen.snapshot().images.is_empty());
-    screen.advance(b"\x1b_Ga=T,i=11,m=0;Q0Q=\x1b\\");
+    screen.advance(b"\x1b[2;5H\x1b_Gm=1;AP8AAP//\x1b");
+    screen.advance(b"\\\x1b_Gm=0;AP8A/w==\x1b\\");
     let snap = screen.snapshot();
     assert_eq!(snap.images.len(), 1);
-    assert_eq!(snap.images[0].data.as_ref(), b"ABCD");
+    assert_eq!(
+        &snap.images[0].data[12..],
+        &[
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255
+        ]
+    );
+    assert_eq!((snap.images[0].row, snap.images[0].col), (1, 4));
     assert_eq!(snap.images[0].width_cells, 3);
     assert_eq!(snap.images[0].height_cells, 2);
+    assert!(snap.images[0].above_text);
+    assert_eq!((snap.cursor.row, snap.cursor.col), (1, 4));
+    assert!(screen.take_effects().pty_write.is_empty());
+
+    screen.advance(b"\x1b_Ga=q,i=11,p=3\x1b\\");
+    assert_eq!(
+        screen.take_effects().pty_write.concat(),
+        b"\x1b_Gi=11,p=3;OK\x1b\\"
+    );
+}
+
+#[test]
+fn graphics_kitty_uses_cursor_position_inside_synchronized_frames() {
+    let mut screen = TerminalScreen::new(60, 12);
+    screen.advance(b"\x1b[?1049h\x1b[12;31H");
+
+    // A sidebar frame saves the cursor, moves it, and uploads a fixed placement.
+    screen.advance(b"\x1b[?2026h\x1b7\x1b[3;24H\x1b_Ga=T,t=d,f=100,i=42,c=4,r=3,C=1,q=2,m=1;iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\x1b\\");
+    assert!(screen.snapshot().images.is_empty());
+    screen.advance(b"\x1b_Gm=0;CAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg==\x1b\\\x1b8\x1b[?2026l");
+    let snap = screen.snapshot();
+    let [image] = snap.images.as_slice() else {
+        panic!("expected one image in the sidebar");
+    };
+    assert_eq!((image.row, image.col, image.height_cells), (2, 23, 3));
+    assert_eq!((snap.cursor.row, snap.cursor.col), (11, 30));
+
+    // A redraw can move the stored image without uploading the pixels again.
+    screen.advance(b"\x1b[?2026h\x1b7\x1b[5;28H\x1b_Ga=d,d=i,i=42,q=2;\x1b\\\x1b_Ga=p,i=42,c=4,r=3,C=1,q=2;\x1b\\\x1b8\x1b[?2026l");
+    let snap = screen.snapshot();
+    let [image] = snap.images.as_slice() else {
+        panic!("expected one repositioned image");
+    };
+    assert_eq!((image.row, image.col, image.height_cells), (4, 27, 3));
+    assert_eq!((snap.cursor.row, snap.cursor.col), (11, 30));
+}
+
+#[test]
+fn text_only_synchronized_frames_stay_buffered_until_they_end() {
+    let mut screen = TerminalScreen::new(20, 5);
+    screen.advance(b"\x1b[?2026hcontent");
+    assert_eq!(screen.snapshot().rows()[0].text, "");
+
+    screen.advance(b"\x1b[?2026l");
+    assert_eq!(screen.snapshot().rows()[0].text, "content");
+}
+
+#[test]
+fn graphics_kitty_tiled_preview_keeps_each_crop_and_erases_by_placement_id() {
+    use base64::Engine;
+
+    let mut screen = TerminalScreen::new(20, 12);
+    screen.advance(b"\x1b[?1049h");
+    let pixels = base64::engine::general_purpose::STANDARD.encode([0_u8; 12 * 8 * 3]);
+    screen.advance(format!("\x1b_Gq=2,a=t,i=42,f=24,s=12,v=8;{pixels}\x1b\\").as_bytes());
+    for y in 0..8 {
+        for x in 0..12 {
+            let id = y * 12 + x + 1;
+            screen.advance(
+                format!(
+                    "\x1b[{};{}H\x1b_Gq=2,a=p,i=42,p={id},x={x},y={y},w=1,h=1,c=1,r=1,C=1\x1b\\",
+                    y + 2,
+                    x + 3
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    let snapshot = screen.snapshot();
+    assert_eq!(snapshot.images.len(), 96);
+    for (index, placement) in snapshot.images.iter().enumerate() {
+        let x = index % 12;
+        let y = index / 12;
+        assert_eq!((placement.row, placement.col), (y + 1, x + 2));
+        assert_eq!((placement.width_cells, placement.height_cells), (1, 1));
+        let source = placement.source_rect.unwrap();
+        assert_eq!(
+            (source.x, source.y, source.width, source.height),
+            (x as u32, y as u32, 1, 1)
+        );
+        assert!(Arc::ptr_eq(&placement.data, &snapshot.images[0].data));
+        assert_eq!(placement.content_id, snapshot.images[0].content_id);
+    }
+
+    screen.advance(b"\x1b_Gq=2,a=d,d=i,i=42,p=1\x1b\\");
+    let snapshot = screen.snapshot();
+    assert_eq!(snapshot.images.len(), 95);
+    assert_eq!((snapshot.images[0].row, snapshot.images[0].col), (1, 3));
+
+    screen.advance(b"\x1b[2;3H\x1b_Gq=2,a=p,i=42,p=2,x=10,y=7,w=99,c=1,r=1,C=1\x1b\\");
+    let snapshot = screen.snapshot();
+    assert_eq!(snapshot.images.len(), 95);
+    let replacement = snapshot.images.last().unwrap();
+    assert_eq!((replacement.row, replacement.col), (1, 2));
+    let clipped = replacement.source_rect.unwrap();
+    assert_eq!(
+        (clipped.x, clipped.y, clipped.width, clipped.height),
+        (10, 7, 2, 1)
+    );
+
+    screen.advance(b"\x1b_Gq=2,a=d,d=I,i=42\x1b\\");
+    assert!(screen.snapshot().images.is_empty());
+    screen.advance(b"\x1b_Ga=p,i=42,p=1\x1b\\");
+    assert_eq!(
+        screen.take_effects().pty_write.concat(),
+        b"\x1b_Gi=42,p=1;ENOENT\x1b\\"
+    );
 }
 
 #[test]
@@ -3345,8 +3509,8 @@ fn graphics_sixel_via_advance() {
 #[test]
 fn graphics_kitty_cursor_motion_via_advance() {
     let mut screen = TerminalScreen::new(40, 8);
-    // Place 3x2 at origin with C=1; cursor should leave top-left.
-    screen.advance(b"\x1b_Ga=T,i=1,c=3,r=2,C=1;QUI=\x1b\\");
+    // The default Kitty policy moves the cursor past the placement.
+    screen.advance(b"\x1b_Ga=T,i=1,c=3,r=2;QUI=\x1b\\");
     let snap = screen.snapshot();
     assert_eq!(snap.images.len(), 1);
     // After CUD1 + CHA4: row=1, col=3 (0-based).
@@ -3355,9 +3519,48 @@ fn graphics_kitty_cursor_motion_via_advance() {
 }
 
 #[test]
+fn graphics_kitty_inline_preview_scrolls_to_leave_the_prompt_below_the_image() {
+    let mut screen = TerminalScreen::new(20, 5);
+    // Chafa sends an empty transmit header, pixel chunks, and an empty terminator.
+    screen.advance(b"\x1b[5;1H\x1b_Ga=T,f=32,s=1,v=1,c=4,r=3,m=1,q=2\x1b\\");
+    screen.advance(b"\x1b_Gm=1;/wAA/w==\x1b\\");
+    assert!(screen.snapshot().images.is_empty());
+    screen.advance(b"\x1b_Gm=0\x1b\\\r\nprompt$");
+
+    let snap = screen.snapshot();
+    let [image] = snap.images.as_slice() else {
+        panic!("expected one inline image");
+    };
+    assert!(image.above_text);
+    assert_eq!((image.row, image.col, image.height_cells), (1, 0, 3));
+    assert_eq!(snap.rows()[4].text, "prompt$");
+    assert_eq!(snap.cursor.row, 4);
+    assert_eq!(screen.scrollback_len(), 3);
+
+    screen.advance(b"\r\nprompt$");
+    assert_eq!(screen.snapshot().images[0].row, 0);
+    assert_eq!(screen.viewport_snapshot(1).images[0].row, 1);
+}
+
+#[test]
+fn graphics_kitty_no_cursor_motion_leaves_bottom_placement_clipped() {
+    let mut screen = TerminalScreen::new(20, 5);
+    screen.advance(b"\x1b[5;3H\x1b_Ga=T,f=24,s=1,v=1,c=4,r=3,C=1,z=-1;/wAA\x1b\\");
+
+    let snap = screen.snapshot();
+    let [image] = snap.images.as_slice() else {
+        panic!("expected one fixed placement");
+    };
+    assert!(!image.above_text);
+    assert_eq!((image.row, image.col, image.height_cells), (4, 2, 1));
+    assert_eq!((snap.cursor.row, snap.cursor.col), (4, 2));
+    assert_eq!(screen.scrollback_len(), 0);
+}
+
+#[test]
 fn graphics_after_scroll_in_same_chunk_stays_on_live_screen() {
     let mut screen = TerminalScreen::new(40, 3);
-    screen.advance(b"one\r\ntwo\r\nthree\r\n\x1b_Ga=T,i=1,c=1,r=1;QUI=\x1b\\");
+    screen.advance(b"one\r\ntwo\r\nthree\r\n\x1b_Ga=T,i=1,c=1,r=1,C=1;QUI=\x1b\\");
     let snap = screen.snapshot();
     assert_eq!(snap.images.len(), 1);
     assert_eq!(
@@ -3380,7 +3583,7 @@ fn graphics_kitty_rgb24_via_advance() {
 #[test]
 fn graphics_kitty_query_via_advance() {
     let mut screen = TerminalScreen::new(40, 8);
-    screen.advance(b"\x1b_Ga=t,i=4,c=1,r=1,q=2;QUI=\x1b\\");
+    screen.advance(b"\x1b_Ga=t,i=4,c=1,r=1;QUI=\x1b\\");
     let effects = screen.take_effects();
     assert_eq!(effects.pty_write.len(), 1);
     assert!(
@@ -3401,6 +3604,36 @@ fn graphics_kitty_query_via_advance() {
         String::from_utf8_lossy(&effects.pty_write[0]).contains("ENOENT"),
         "{:?}",
         effects.pty_write
+    );
+}
+
+#[test]
+fn graphics_kitty_capability_probe_replies_before_device_attributes_without_storing_data() {
+    let mut screen = TerminalScreen::new(40, 8);
+    screen.advance(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    let effects = screen.take_effects();
+    assert_eq!(effects.pty_write.len(), 2);
+    assert_eq!(effects.pty_write[0], b"\x1b_Gi=31;OK\x1b\\");
+    assert!(effects.pty_write[1].starts_with(b"\x1b[?"));
+    assert!(screen.snapshot().images.is_empty());
+
+    screen.advance(b"\x1b_Ga=p,i=31\x1b\\");
+    assert_eq!(
+        screen.take_effects().pty_write.concat(),
+        b"\x1b_Gi=31;ENOENT\x1b\\"
+    );
+}
+
+#[test]
+fn graphics_kitty_malformed_continuation_aborts_the_transfer() {
+    let mut screen = TerminalScreen::new(40, 8);
+    screen.advance(b"\x1b_Ga=T,i=7,f=24,s=2,v=1,q=1,m=1;/wAA\x1b\\");
+    screen.advance(b"\x1b_Gm=1;@@@@\x1b\\");
+    screen.advance(b"\x1b_Gm=0;AP8A\x1b\\");
+    assert!(screen.snapshot().images.is_empty());
+    assert_eq!(
+        screen.take_effects().pty_write.concat(),
+        b"\x1b_Gi=7;EINVAL:Invalid base64 payload\x1b\\"
     );
 }
 
@@ -4265,4 +4498,154 @@ fn multiple_resets_and_alternate_entries_have_slice_independent_identities() {
         }
         assert_same_retained_rows(&whole, &sliced);
     }
+}
+
+#[test]
+fn ignoring_alternate_screen_keeps_full_screen_output_on_primary_scrollback() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?1049h");
+    assert!(!screen.alternate_screen());
+    for line in 1..=12 {
+        screen.advance(format!("line{line}\r\n").as_bytes());
+    }
+    screen.advance(b"\x1b[?1049l");
+    assert!(!screen.alternate_screen());
+    assert!(
+        screen.viewport_snapshot(0).scrollback_len > 0,
+        "full-screen output must reach scrollback"
+    );
+
+    let mut standard = TerminalScreen::new(20, 4);
+    standard.advance(b"\x1b[?1049h");
+    assert!(standard.alternate_screen());
+}
+
+#[test]
+fn enabling_alternate_screen_policy_mid_session_preserves_normal_exit() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.advance(b"\x1b[?1049h");
+    assert!(screen.alternate_screen());
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?1049l");
+    assert!(!screen.alternate_screen());
+}
+
+#[test]
+fn alternate_screen_switch_split_across_chunks_is_still_ignored() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?10");
+    screen.advance(b"49hhello");
+    assert!(!screen.alternate_screen());
+}
+
+#[test]
+fn c0_inside_decset_must_not_bypass_filter() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?1049\x07h");
+    assert!(
+        !screen.alternate_screen(),
+        "BEL is executable inside CSI, but the alternate switch must still be ignored"
+    );
+}
+
+#[test]
+fn valid_csi_must_not_leave_screen_dependent_on_chunking() {
+    let enter = b"\x1b[?1049\x07hhello";
+    let exit = b"\x1b[?1049l";
+    let mut whole = TerminalScreen::new(20, 4);
+    whole.set_ignore_alternate_screen(true);
+    whole.advance(&[enter.as_slice(), exit.as_slice()].concat());
+    let mut split = TerminalScreen::new(20, 4);
+    split.set_ignore_alternate_screen(true);
+    split.advance(enter);
+    split.advance(exit);
+    assert_eq!(
+        whole.alternate_screen(),
+        split.alternate_screen(),
+        "same output must end on the same screen regardless of read boundaries"
+    );
+}
+
+#[test]
+fn cancelled_csi_must_not_join_across_removed_sequence() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?25\x1b[?1049hl");
+    assert_eq!(screen.snapshot().row(0).unwrap().text.as_str(), "l");
+}
+
+#[test]
+fn alternate_screen_policy_preserves_controls_and_survives_reset_and_reconfiguration() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?1049\x07;2004;1h");
+    assert!(screen.take_visual_bell());
+    assert!(screen.bracketed_paste());
+    assert!(screen.application_cursor_keys());
+    assert!(!screen.alternate_screen());
+    screen.set_scrollback_limit(120);
+    screen.reset_stream_state();
+    screen.advance(b"\x1bc\x1b[?1049h");
+    assert!(screen.ignores_alternate_screen());
+    assert!(!screen.alternate_screen());
+    screen.set_ignore_alternate_screen(false);
+    screen.advance(b"\x1b[?1049h");
+    assert!(screen.alternate_screen());
+}
+
+#[test]
+fn alternate_screen_policy_preserves_unrelated_sequences_at_every_chunk_boundary() {
+    let cases: &[&[u8]] = &[
+        b"\x1b[?1049\x07hhello\x1b[?1049l",
+        b"\x1b[?25\x1b[?1049hl",
+        b"\x1b[?1049\x18h\x1b[?1049\x1ah",
+        b"\x1b]0;title\x07\x1bP+qignored\x1b\\\x1b[?1049htext",
+        b"\x1b[?00000000000000000000000000000000000000000000000000000000000000001049htext",
+    ];
+    for input in cases {
+        let mut whole = TerminalScreen::new(20, 4);
+        whole.set_ignore_alternate_screen(true);
+        whole.advance(input);
+        for split in 0..=input.len() {
+            let mut sliced = TerminalScreen::new(20, 4);
+            sliced.set_ignore_alternate_screen(true);
+            sliced.advance(&input[..split]);
+            sliced.advance(&input[split..]);
+            assert!(!sliced.alternate_screen());
+            assert_eq!(
+                snapshot_text(&whole.snapshot()),
+                snapshot_text(&sliced.snapshot()),
+                "split {split}"
+            );
+        }
+        let mut bytewise = TerminalScreen::new(20, 4);
+        bytewise.set_ignore_alternate_screen(true);
+        for byte in input.chunks(1) {
+            bytewise.advance(byte);
+        }
+        assert!(!bytewise.alternate_screen());
+        assert_eq!(
+            snapshot_text(&whole.snapshot()),
+            snapshot_text(&bytewise.snapshot())
+        );
+    }
+}
+
+#[test]
+fn alternate_screen_policy_changes_during_partial_csi_apply_at_dispatch() {
+    let mut screen = TerminalScreen::new(20, 4);
+    screen.advance(b"\x1b[?10");
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"49hhello");
+    assert!(!screen.alternate_screen());
+    screen.advance(b"\x1b[?10");
+    screen.set_ignore_alternate_screen(false);
+    screen.advance(b"49h");
+    assert!(screen.alternate_screen());
+    screen.set_ignore_alternate_screen(true);
+    screen.advance(b"\x1b[?1049l");
+    assert!(!screen.alternate_screen());
 }

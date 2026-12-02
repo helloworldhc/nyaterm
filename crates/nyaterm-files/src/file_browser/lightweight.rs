@@ -41,6 +41,7 @@ impl FileBrowserService {
             return Ok(Vec::new());
         }
         match self {
+            Self::Mtp(_) => anyhow::bail!(nyaterm_android::mtp::ErrorCode::Unsupported),
             Self::Local(_) => {
                 let mut result = Vec::with_capacity(paths.len());
                 for path in paths {
@@ -58,6 +59,7 @@ impl FileBrowserService {
             }
             Self::Remote(service) => service.probe_directory_targets(paths, control, deadline),
             Self::Adb(_) => anyhow::bail!("directory target probing is unavailable"),
+            Self::Ftp(_) => anyhow::bail!("directory target probing is unavailable"),
         }
     }
 
@@ -69,11 +71,13 @@ impl FileBrowserService {
         deadline: Instant,
     ) -> anyhow::Result<DirectoryListing> {
         match self {
+            Self::Mtp(_) => anyhow::bail!(nyaterm_android::mtp::ErrorCode::Unsupported),
             Self::Local(_) => list_local(path, limits, &control, deadline),
             Self::Remote(service) => {
                 service.list_directory_lightweight(path, limits, control, deadline)
             }
             Self::Adb(_) => anyhow::bail!("lightweight listing is unavailable"),
+            Self::Ftp(_) => anyhow::bail!("lightweight listing is unavailable"),
         }
     }
 }

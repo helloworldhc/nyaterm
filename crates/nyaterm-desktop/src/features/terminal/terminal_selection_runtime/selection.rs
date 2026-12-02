@@ -1,8 +1,10 @@
 use std::time::Duration;
 
-use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+use gpui::{App, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
 use nyaterm_terminal::selection::{TerminalSelectionEndpoint, TerminalSelectionMode};
-use nyaterm_terminal::{TerminalScreen, TerminalSnapshot};
+use nyaterm_terminal::{
+    TerminalScreen, TerminalSnapshot, terminal_text_cell_slice, terminal_text_cells,
+};
 
 use crate::features::NyaTermApp;
 use crate::features::terminal::LostTerminalSelectionRecovery;
@@ -17,7 +19,10 @@ use crate::models::{
     TerminalBufferCellPos, TerminalFrameSearchKey, TerminalFrameSearchPurpose, TerminalSelection,
     TerminalViewState,
 };
-use crate::terminal::{TerminalTextCell, terminal_is_zero_width_mark, terminal_text_cells};
+use nyaterm_terminal::selection::words::terminal_word_bounds_at_snapshot_row;
+use nyaterm_terminal_gpui::selection::{
+    terminal_selection_autoscroll_delta, terminal_selection_line_after_scroll,
+};
 
 use super::metrics::{
     TerminalHitTestGeometry, terminal_cell_for_visual_geometry,
@@ -188,7 +193,7 @@ impl NyaTermApp {
         terminal_selected_text_from_screen(*selection, &self.terminal.view.screen)
     }
 
-    fn terminal_selection_endpoint_in_current_history(
+    pub(in crate::features) fn terminal_selection_endpoint_in_current_history(
         &self,
         position: gpui::Point<gpui::Pixels>,
         geometry: &TerminalHitTestGeometry,
@@ -422,13 +427,11 @@ impl NyaTermApp {
             return;
         }
         if event.click_count == 2 {
-            let word = self.word_bounds_at_for_visual_geometry(event.position, &geometry);
-            self.terminal.selection.selection = Some(TerminalSelection::from_range(
-                TerminalBufferCellPos::new(endpoint.position.line, word.0),
-                TerminalBufferCellPos::new(
-                    endpoint.position.line,
-                    word.1.saturating_sub(1).max(word.0),
-                ),
+            self.terminal.selection.selection = Some(terminal_word_selection_for_visual_geometry(
+                event.position,
+                &geometry,
+                &endpoint,
+                self.settings.summary().interaction_word_separators.as_str(),
             ));
             self.terminal.selection.session_id = selection_session_id;
             self.terminal.selection.dragging = false;
@@ -616,7 +619,7 @@ impl NyaTermApp {
         if let Some(id) = self.session.active_id_owned() {
             self.reconcile_shell_editing(&id, cx);
         }
-        self.commit_smart_input_selection();
+        self.commit_smart_input_selection(cx);
         if self.finish_terminal_mouse_report(event, cx) {
             self.clear_terminal_selection(cx);
             return;
@@ -632,14 +635,7 @@ impl NyaTermApp {
                 .as_ref()
                 .is_some_and(|selection| !selection.is_empty())
             {
-                self.ensure_terminal_selection_text(cx);
-                if self.settings.summary().interaction_copy_on_select {
-                    let _ = self.copy_terminal_selection(cx);
-                }
-                // Double/triple-click selections are committed on MouseDown,
-                // but occurrence search remains a MouseUp-only operation.
-                self.schedule_terminal_selected_occurrence_search(cx);
-                self.notify_terminal_selection_owner_surface(cx);
+                self.complete_terminal_selection_reading(cx);
             }
             // Stationary click without an active drag can still reposition the
             // tracked input cursor (Tauri handleTerminalMouseUp smart cursor).
@@ -679,7 +675,7 @@ impl NyaTermApp {
         self.terminal.selection.dragging = false;
         self.terminal.selection.block_gesture = None;
         self.terminal.selection.drag_pointer_position = None;
-        self.commit_smart_input_selection();
+        self.commit_smart_input_selection(cx);
         if self
             .terminal
             .selection
@@ -710,16 +706,13 @@ impl NyaTermApp {
             // an empty selection to editing, context-menu or copy operations.
             self.terminal.selection.click_anchor = click_anchor;
             self.terminal.selection.session_id = session_id;
-        } else if self.settings.summary().interaction_copy_on_select {
-            let _ = self.copy_terminal_selection(cx);
-        } else if self.terminal.selection.selection.is_some() {
-            // One shell notify for status after drag ends (not per mouse move).
+        } else if !self.settings.summary().interaction_copy_on_select
+            && self.terminal.selection.selection.is_some()
+        {
             self.shell.set_status("selection ready".to_string());
             cx.notify();
         }
-        self.ensure_terminal_selection_text(cx);
-        self.schedule_terminal_selected_occurrence_search(cx);
-        self.notify_terminal_selection_owner_surface(cx);
+        self.complete_terminal_selection_reading(cx);
     }
 
     pub(in crate::features) fn recover_terminal_selection_after_lost_mouse_up(
@@ -897,7 +890,7 @@ impl NyaTermApp {
         }
     }
 
-    fn update_terminal_selection_autoscroll(
+    pub(in crate::features) fn update_terminal_selection_autoscroll(
         &mut self,
         session_id: String,
         position: gpui::Point<gpui::Pixels>,
@@ -997,6 +990,15 @@ impl NyaTermApp {
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.terminal.local_mode.is_active_for(Some(session_id))
+            && !self
+                .terminal
+                .selection
+                .selection
+                .is_some_and(|s| s.mode == TerminalSelectionMode::Block)
+        {
+            return self.refresh_local_mode_selection_head(session_id, position, cx);
+        }
         self.reanchor_terminal_selection_for_session(session_id, cx);
         let Some(geometry) = self.terminal_hit_test_geometry_for_session(Some(session_id), cx)
         else {
@@ -1026,6 +1028,7 @@ impl NyaTermApp {
             self.terminal.selection.text.invalidate_preserving_copy();
             self.queue_terminal_selection_drag_visual_notify(cx);
         }
+        self.sync_local_mode_caret_from_selection(session_id, cx);
         true
     }
 
@@ -1118,9 +1121,33 @@ impl NyaTermApp {
             self.terminal.selection.text.invalidate_preserving_copy();
             self.queue_terminal_selection_drag_visual_notify(cx);
         }
+        self.sync_local_mode_caret_from_selection(session_id, cx);
     }
 
-    fn queue_terminal_selection_drag_visual_notify(&mut self, cx: &mut Context<Self>) {
+    /// Shared read-only completion, including the user's mouse-copy preference.
+    pub(in crate::features) fn complete_terminal_selection_reading(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .terminal
+            .selection
+            .selection
+            .is_some_and(|selection| !selection.is_empty())
+        {
+            self.ensure_terminal_selection_text(cx);
+            if self.settings.summary().interaction_copy_on_select {
+                let _ = self.copy_terminal_selection(cx);
+            }
+            self.schedule_terminal_selected_occurrence_search(cx);
+        }
+        self.notify_terminal_selection_owner_surface(cx);
+    }
+
+    pub(in crate::features) fn queue_terminal_selection_drag_visual_notify(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session_id) = self
             .terminal
             .selection
@@ -1154,16 +1181,46 @@ impl NyaTermApp {
         }
     }
 
-    fn word_bounds_at_for_visual_geometry(
+    /// Resolve the word under a pointer position without changing the real
+    /// terminal selection. This mirrors double-click word selection: unwrapped
+    /// layout uses logical lines, otherwise the core xterm-style word bounds
+    /// are applied to the painted snapshot.
+    pub(in crate::features) fn terminal_word_text_at_pointer_for_session(
         &self,
+        session_id: &str,
         position: gpui::Point<gpui::Pixels>,
-        geometry: &TerminalHitTestGeometry,
-    ) -> (usize, usize) {
-        terminal_word_bounds_for_visual_geometry(
-            position,
-            geometry,
-            self.settings.summary().interaction_word_separators.as_str(),
-        )
+        cx: &App,
+    ) -> Option<String> {
+        let geometry = self.terminal_hit_test_geometry_for_session(Some(session_id), cx)?;
+        let separators = self.settings.summary().interaction_word_separators.as_str();
+        let selection = if geometry.unwrapped.is_some() {
+            terminal_logical_selection_at_pointer(position, &geometry, Some(separators))?
+        } else {
+            let endpoint = self
+                .terminal_selection_endpoint_in_current_history(
+                    position,
+                    &geometry,
+                    Some(session_id),
+                )
+                .or_else(|| {
+                    Self::terminal_selection_endpoint_for_visual_geometry(position, &geometry)
+                })?;
+            terminal_word_selection_for_visual_geometry(position, &geometry, &endpoint, separators)
+        };
+        let text = self
+            .terminal
+            .view
+            .views
+            .get(session_id)
+            .and_then(|view| terminal_selected_text_for_view(view, selection))
+            .or_else(|| {
+                terminal_word_text_from_geometry_snapshot(&geometry, position, separators)
+            })?;
+        let word = text.trim();
+        if word.is_empty() || word.chars().all(|ch| separators.contains(ch)) {
+            return None;
+        }
+        Some(word.to_string())
     }
 
     fn terminal_selection_endpoint_for_visual_geometry(
@@ -1187,45 +1244,6 @@ impl NyaTermApp {
                 position, geometry,
             ),
         ))
-    }
-}
-
-fn terminal_selection_autoscroll_delta(
-    pointer_y: f32,
-    top: f32,
-    bottom: f32,
-    cell_height: f32,
-) -> i32 {
-    if !pointer_y.is_finite() || bottom <= top {
-        return 0;
-    }
-    let edge = cell_height.max(1.0).min((bottom - top) / 4.0);
-    let distance = if pointer_y < top + edge {
-        top + edge - pointer_y
-    } else if pointer_y >= bottom - edge {
-        bottom - edge - pointer_y
-    } else {
-        return 0;
-    };
-    let steps = (1.0 + distance.abs() / cell_height.max(1.0)).floor() as i32;
-    if distance > 0.0 {
-        steps.clamp(1, 6)
-    } else {
-        -steps.clamp(1, 6)
-    }
-}
-
-fn terminal_selection_line_after_scroll(
-    line: usize,
-    previous_offset: usize,
-    next_offset: usize,
-    max_line: usize,
-) -> usize {
-    if next_offset > previous_offset {
-        line.saturating_sub(next_offset - previous_offset)
-    } else {
-        line.saturating_add(previous_offset - next_offset)
-            .min(max_line)
     }
 }
 
@@ -1363,39 +1381,46 @@ fn terminal_word_bounds_for_visual_geometry(
     terminal_word_bounds_at_snapshot_row(col, geometry.snapshot.as_ref(), snapshot_row, separators)
 }
 
-fn terminal_word_bounds_at_snapshot_row(
-    col: usize,
-    snapshot: &TerminalSnapshot,
-    snapshot_row: usize,
+/// Build the exact selection a double-click would create at `position`.
+/// Both the start and the end must come from the word bounds: using the
+/// clicked cell as the start truncates the word when the pointer is inside it.
+fn terminal_word_selection_for_visual_geometry(
+    position: gpui::Point<gpui::Pixels>,
+    geometry: &TerminalHitTestGeometry,
+    endpoint: &TerminalSelectionEndpoint,
     separators: &str,
-) -> (usize, usize) {
-    let line = snapshot.line(snapshot_row).unwrap_or("");
-    let cells = terminal_text_cells(line);
-    if cells.is_empty() {
-        return (col, col.saturating_add(1));
-    }
-    let idx = col.min(cells.len().saturating_sub(1));
-    // xterm wordSeparator semantics: characters listed are separators, not word body.
-    let is_word = |cell: &TerminalTextCell| terminal_text_cell_is_word(cell, separators);
-    if !is_word(&cells[idx]) {
-        return (idx, idx.saturating_add(1));
-    }
-    let mut start = idx;
-    while start > 0 && is_word(&cells[start - 1]) {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < cells.len() && is_word(&cells[end]) {
-        end += 1;
-    }
-    (start, end)
+) -> TerminalSelection {
+    let (start, end) = terminal_word_bounds_for_visual_geometry(position, geometry, separators);
+    TerminalSelection::from_range(
+        TerminalBufferCellPos::new(endpoint.position.line, start),
+        TerminalBufferCellPos::new(endpoint.position.line, end.saturating_sub(1).max(start)),
+    )
 }
 
-fn terminal_text_cell_is_word(cell: &TerminalTextCell, separators: &str) -> bool {
-    cell.text
-        .chars()
-        .find(|ch| !terminal_is_zero_width_mark(*ch))
-        .is_some_and(|ch| !separators.contains(ch))
+/// Last-resort extraction from the painted snapshot when the view's frame or
+/// scrollback snapshots no longer contain the exact snapshot used for hit
+/// testing (for example during a frame handoff).
+fn terminal_word_text_from_geometry_snapshot(
+    geometry: &TerminalHitTestGeometry,
+    position: gpui::Point<gpui::Pixels>,
+    separators: &str,
+) -> Option<String> {
+    let snapshot_row = terminal_snapshot_row_for_visual_geometry(position, geometry)
+        .min(geometry.snapshot_rows.saturating_sub(1));
+    let col = terminal_cell_for_visual_geometry(position, geometry).col;
+    let (start, end) = terminal_word_bounds_at_snapshot_row(
+        col,
+        geometry.snapshot.as_ref(),
+        snapshot_row,
+        separators,
+    );
+    let line = geometry.snapshot.line(snapshot_row)?;
+    let cells = terminal_text_cells(line);
+    Some(terminal_text_cell_slice(
+        &cells,
+        start,
+        end.min(cells.len()),
+    ))
 }
 
 #[cfg(test)]
@@ -1449,9 +1474,8 @@ mod tests {
     use super::{
         TERMINAL_SELECTED_OCCURRENCE_MAX_CHARS, TERMINAL_SELECTION_DRAG_NOTIFY_DELAY,
         terminal_all_lines_text, terminal_selected_occurrence_query,
-        terminal_selected_text_for_view, terminal_selection_autoscroll_delta,
-        terminal_selection_line_after_scroll, terminal_snapshot_covering_selection,
-        terminal_text_cell_is_word, terminal_word_bounds_for_visual_geometry,
+        terminal_selected_text_for_view, terminal_snapshot_covering_selection,
+        terminal_word_bounds_for_visual_geometry,
     };
 
     #[test]
@@ -1897,36 +1921,6 @@ mod tests {
     }
 
     #[test]
-    fn dragging_below_terminal_advances_selection_toward_newer_lines() {
-        assert_eq!(
-            terminal_selection_autoscroll_delta(101.0, 0.0, 100.0, 10.0),
-            -2
-        );
-        assert_eq!(terminal_selection_line_after_scroll(42, 8, 6, 99), 44);
-        assert_eq!(terminal_selection_line_after_scroll(99, 2, 0, 99), 99);
-    }
-
-    #[test]
-    fn dragging_above_terminal_advances_selection_into_scrollback() {
-        assert_eq!(
-            terminal_selection_autoscroll_delta(-1.0, 0.0, 100.0, 10.0),
-            2
-        );
-        assert_eq!(terminal_selection_line_after_scroll(42, 6, 8, 99), 40);
-        assert_eq!(terminal_selection_line_after_scroll(0, 98, 99, 99), 0);
-    }
-
-    #[test]
-    fn wheel_scroll_during_drag_keeps_selection_endpoint_with_viewport() {
-        assert_eq!(
-            terminal_selection_autoscroll_delta(50.0, 0.0, 100.0, 10.0),
-            0
-        );
-        assert_eq!(terminal_selection_line_after_scroll(40, 4, 7, 99), 37);
-        assert_eq!(terminal_selection_line_after_scroll(37, 7, 5, 99), 39);
-    }
-
-    #[test]
     fn scrolling_a_drag_preserves_sides_and_rehit_uses_the_painted_half_cell() {
         let dir = TestConfigDir::new("nyaterm-half-cell-scroll");
         let mut cx = TestAppContext::single();
@@ -2220,15 +2214,6 @@ mod tests {
         );
         assert_eq!(terminal_text_cell_slice(&cells, 0, 1), "e\u{301}");
         assert_eq!(terminal_text_cell_slice(&cells, 1, 2), "x");
-    }
-
-    #[test]
-    fn terminal_text_word_cells_use_base_character_for_separators() {
-        let cells = terminal_text_cells("e\u{301}/x");
-
-        assert!(terminal_text_cell_is_word(&cells[0], "/"));
-        assert!(!terminal_text_cell_is_word(&cells[1], "/"));
-        assert!(terminal_text_cell_is_word(&cells[2], "/"));
     }
 
     #[test]

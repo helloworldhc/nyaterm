@@ -13,7 +13,8 @@ use super::ai::AiFullAccessSetting;
 use super::terminal::{FULL_SHELL_PAINT_COUNT, terminal_surface_paint_count};
 use super::view_widgets::{
     full_window_input_layer, full_window_overlay_layer, modal_overlay_layer, modal_scrim_is_drawn,
-    passive_overlay_layer, regional_overlay_layer, selectable_overlay_layer,
+    modal_scrim_owns_input, passive_overlay_layer, regional_overlay_layer,
+    selectable_overlay_layer,
 };
 use crate::features::perf::{GpuiPerfContext, record_gpui_perf_sample};
 use crate::features::runtime_jobs::ActivitySide;
@@ -21,7 +22,6 @@ use crate::theme::ThemePalette;
 
 const WALLPAPER_TILE_ELEMENT_LIMIT: usize = 8192;
 const WALLPAPER_TILE_MIN_SIZE: f32 = 8.;
-const SSH_AUTH_PROMPT_PRIORITY: usize = usize::MAX;
 pub(in crate::features) const SSH_AUTH_OVERLAY_PADDING_PX: f32 = 12.;
 
 /// Which overlays the root chrome should render this frame.
@@ -65,7 +65,6 @@ pub(in crate::features) struct OverlayFlags {
 }
 
 impl OverlayFlags {
-    #[cfg(any(windows, test))]
     pub(in crate::features) fn obscures_native_surface(self) -> bool {
         self.blocks_workspace_focus()
     }
@@ -191,7 +190,7 @@ impl NyaTermApp {
     /// Capture the initiating window before deferring across entity leases.
     pub(in crate::features) fn notify_operation(
         &self,
-        key: &'static str,
+        key: impl Into<gpui::SharedString>,
         kind: nyaterm_ui::notification::NyaNotificationKind,
         message: String,
         cx: &mut Context<Self>,
@@ -204,7 +203,7 @@ impl NyaTermApp {
 
     pub(in crate::features) fn notify_background_operation(
         &self,
-        key: &'static str,
+        key: impl Into<gpui::SharedString>,
         kind: nyaterm_ui::notification::NyaNotificationKind,
         message: String,
         cx: &mut Context<Self>,
@@ -221,11 +220,12 @@ impl NyaTermApp {
     pub(in crate::features) fn notify_operation_at(
         &self,
         target: Option<gpui::AnyWindowHandle>,
-        key: &'static str,
+        key: impl Into<gpui::SharedString>,
         kind: nyaterm_ui::notification::NyaNotificationKind,
         message: String,
         cx: &mut Context<Self>,
     ) {
+        let key = key.into();
         if let Some(target) = target {
             cx.defer(move |cx| {
                 let _ = target.update(cx, |_, window, cx| {
@@ -283,6 +283,7 @@ impl NyaTermApp {
             self.shell.remember_main_window(handle);
         }
         self.sync_native_window_material(cx);
+        self.observe_system_appearance(window, cx);
         self.sync_component_theme(cx);
         // The connections panel renders from a snapshot, so it needs one before its
         // first paint. Later ones come from store replies and panel interactions.
@@ -329,7 +330,6 @@ impl NyaTermApp {
         self.flush_remote_panel_snapshots(cx);
         self.ensure_cursor_blink_clock(cx);
         self.ensure_header_status_clock(cx);
-        self.ensure_idle_lock_clock(cx);
         // A focus request can only be honoured once its element exists, which is a
         // result of this paint; arming here is both cheap and the earliest correct
         // point.
@@ -343,26 +343,15 @@ impl NyaTermApp {
         self.ensure_rdp_focus_reporting(window, cx);
     }
 
-    fn root_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        self.ensure_paint_theme_caches();
-        let palette = self.theme_palette();
-        let wallpaper = self.shell.wallpaper_asset().cloned();
-        let wallpaper_opacity =
-            (self.settings.summary().background_image_opacity.min(100) as f32) / 100.0;
-        let wallpaper_fit = self.settings.summary().background_image_fit.clone();
-        let root = div()
-            .id(SharedString::from("nyaterm-root"))
-            .key_context(crate::shortcuts::WORKSPACE_KEY_CONTEXT)
-            .size_full()
-            .relative()
-            .bg(self.shell_background().root_color(palette.bg))
-            .text_color(rgb(palette.text))
-            .font(self.gpui_ui_font().font())
-            .text_size(px(self.settings.summary().ui_font_size.clamp(12, 24) as f32))
-            .child(self.session_tab_drag_listener_layer(cx))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.cancel_internal_drag_on_escape(event, window, cx);
-            }))
+    /// Occluding panels also hide the root hitbox. Share pointer lifecycle
+    /// handlers so drags still update and finish over an open panel.
+    fn workspace_pointer_boundary(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
             // Observe presses before child controls dismiss popups or toggle
             // panels. Popup dismissal and panel dismissal are separate clicks.
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -377,15 +366,6 @@ impl NyaTermApp {
                     }
                 }
             }))
-            .on_click(cx.listener(|this, _, _, _| {
-                this.mark_user_activity();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.dismiss_workspace_menus_on_left_press(window, cx);
-                }),
-            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
@@ -395,11 +375,6 @@ impl NyaTermApp {
                     }
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.handle_global_shortcut(event, window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.shell
                     .panels
@@ -416,6 +391,9 @@ impl NyaTermApp {
                     this.update_workspace_split_resize(event, cx);
                 }
                 if this.maybe_send_terminal_any_motion_report(event, cx) {
+                    return;
+                }
+                if this.update_terminal_local_mode_selection_drag(event, cx) {
                     return;
                 }
                 this.update_terminal_selection_drag(event, cx);
@@ -435,10 +413,28 @@ impl NyaTermApp {
                     this.finish_bottom_panel_resize(cx);
                     this.finish_panel_stack_resize(cx);
                     this.finish_workspace_split_resize(cx);
-                    this.finish_terminal_selection(event, cx);
+                    if !this.finish_terminal_local_mode_selection(event, cx) {
+                        this.finish_terminal_selection(event, cx);
+                    }
                     this.finish_terminal_scrollbar_drag(cx);
                     this.clear_terminal_window_drop(cx);
                     this.clear_session_tab_drag(cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if this.finish_terminal_mouse_report(event, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if this.finish_terminal_mouse_report(event, cx) {
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .on_mouse_up(
@@ -459,22 +455,40 @@ impl NyaTermApp {
                     }
                 }),
             )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    if this.finish_terminal_mouse_report(event, cx) {
-                        cx.stop_propagation();
-                    }
+    }
+
+    fn root_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.ensure_paint_theme_caches();
+        let palette = self.theme_palette();
+        let wallpaper = self.shell.wallpaper_asset().cloned();
+        let wallpaper_opacity =
+            (self.settings.summary().background_image_opacity.min(100) as f32) / 100.0;
+        let wallpaper_fit = self.settings.summary().background_image_fit.clone();
+        let root = self
+            .workspace_pointer_boundary("nyaterm-root", cx)
+            .key_context(crate::shortcuts::WORKSPACE_KEY_CONTEXT)
+            .size_full()
+            .relative()
+            .bg(self.shell_background().root_color(palette.bg))
+            .text_color(rgb(palette.text))
+            .font(self.gpui_ui_font().font())
+            .text_size(px(self.settings.summary().ui_font_size.clamp(12, 24) as f32))
+            .child(self.session_tab_drag_listener_layer(cx))
+            .child(self.spice_pointer_listener_layer(cx))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.cancel_internal_drag_on_escape(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss_workspace_menus_on_left_press(window, cx);
                 }),
             )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    if this.finish_terminal_mouse_report(event, cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_global_shortcut(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .when_some(wallpaper, |this, wallpaper| {
                 if wallpaper_fit == "tile" {
                     let image = wallpaper.image().clone();
@@ -565,13 +579,14 @@ impl NyaTermApp {
             // Floating selections are transient and independent from the
             // persisted docked active/open stacks.
             let floating_mode = self.shell.panel_is_floating();
-            // While a native RDP presentation scope exists the ActiveX child
-            // window is composed above the owner's GPUI scene and owns the
-            // pointer inside its rectangle. Panels that overlap it must join the
-            // owned overlay popup instead of the owner scene, or they are both
-            // invisible and unclickable.
+            // While a native presentation scope exists a native child window is
+            // composed above the owner's GPUI scene and owns the pointer inside
+            // its rectangle. Panels that overlap it must join the owned overlay
+            // popup instead of the owner scene, or they are both invisible and
+            // unclickable. Every native child host registers in
+            // `features::native_surface`; this reads that single answer.
             #[cfg(windows)]
-            let native_presentation = self.remote_desktop.native_presentation_needed();
+            let native_presentation = self.native_surface_needed();
             #[cfg(not(windows))]
             let native_presentation = false;
             let left_floating = floating_mode
@@ -625,8 +640,9 @@ impl NyaTermApp {
 
             if let Some(panel) = left_floating {
                 let width = self.shell.left_panel_width();
-                let panel = div()
-                    .id("floating-left-panel")
+                let panel = self
+                    .workspace_pointer_boundary("floating-left-panel", cx)
+                    .occlude()
                     .debug_selector(|| "floating-left-panel".into())
                     .absolute()
                     .top_0()
@@ -652,8 +668,9 @@ impl NyaTermApp {
 
             if let Some(panel) = right_floating {
                 let width = self.shell.right_panel_width();
-                let panel = div()
-                    .id("floating-right-panel")
+                let panel = self
+                    .workspace_pointer_boundary("floating-right-panel", cx)
+                    .occlude()
                     .debug_selector(|| "floating-right-panel".into())
                     .absolute()
                     .top_0()
@@ -938,7 +955,7 @@ impl NyaTermApp {
                 ))
             })
             .when(overlay.job_menu_open, |this| {
-                this.child(regional_overlay_layer(
+                this.child(full_window_overlay_layer(
                     "transfer-job-menu-input-layer",
                     self.transfer_job_menu_overlay(cx),
                 ))
@@ -952,7 +969,7 @@ impl NyaTermApp {
             .when(overlay.favorites_menu_open, |this| {
                 this.child(full_window_overlay_layer(
                     "transfer-favorites-menu-input-layer",
-                    self.transfer_browser_favorites_menu_overlay(cx),
+                    self.transfer_browser_favorites_menu_overlay(window, cx),
                 ))
             })
             .when(overlay.path_menu_open, |this| {
@@ -962,7 +979,7 @@ impl NyaTermApp {
                 ))
             })
             .when(overlay.upload_menu_open, |this| {
-                this.child(regional_overlay_layer(
+                this.child(full_window_overlay_layer(
                     "transfer-upload-menu-input-layer",
                     self.transfer_browser_upload_menu_overlay(cx),
                 ))
@@ -1070,11 +1087,26 @@ impl NyaTermApp {
             // painted above the lock screen would swallow the pointer input the
             // lock screen needs.
             //
-            // Passive: the platform already blocks input to a modal owner. A modal
-            // layer would make the native-child overlay claim the whole client
-            // area with an owned input popup raised above the dialog itself.
+            // Windows disables the owner HWND and X11/Wayland both set a modal
+            // hint and have GPUI drop input to a blocked parent, so there the
+            // scrim is a passive visual cue: an active layer would also let a
+            // native-child overlay claim the whole client area with an owned
+            // input popup raised above the dialog itself.
+            //
+            // macOS is the exception. Our fork's AppKit modal session is pumped
+            // from a timer while `[NSApp run]` owns the event loop, so GPUI's own
+            // view handlers still dispatch clicks to the owner. There the scrim
+            // must be a real input boundary or the dimmed main window stays
+            // clickable behind the child (see `modal_scrim_owns_input`).
             .when(modal_scrim_is_drawn() && overlay.modal_child_open, |this| {
-                this.child(passive_overlay_layer(self.modal_owner_scrim()))
+                if modal_scrim_owns_input() {
+                    this.child(full_window_overlay_layer(
+                        "modal-owner-scrim-input-layer",
+                        self.modal_owner_scrim(),
+                    ))
+                } else {
+                    this.child(passive_overlay_layer(self.modal_owner_scrim()))
+                }
             })
             .when(overlay.locked, |this| {
                 // The lock screen owns its input boundary so Windows caption
@@ -1083,15 +1115,13 @@ impl NyaTermApp {
             })
             // Background SSH operations can request credentials while another
             // overlay is open, so authentication must be the topmost overlay.
-            .when(overlay.ssh_auth_open, |this| {
-                this.child(
-                    deferred(full_window_overlay_layer(
-                        "ssh-auth-prompt-input-layer",
-                        self.ssh_auth_prompt_overlay(cx),
-                    ))
-                    .with_priority(SSH_AUTH_PROMPT_PRIORITY),
-                )
-            })
+            // A native connection editor is a separate OS window and paints the
+            // same prompt itself; keeping the main-window copy would show two
+            // cards when the editor does not fully cover this window.
+            .when(
+                overlay.ssh_auth_open && !self.connection_state.editor_window_is_open_or_pending(),
+                |this| this.child(self.ssh_auth_prompt_layer(cx)),
+            )
     }
 
     fn ai_full_access_confirmation_overlay(
@@ -1222,7 +1252,7 @@ impl NyaTermApp {
 
     /// Whether the main window should be held back for a modal child window.
     ///
-    /// The two windows below hold one shared draft slot each, so the main
+    /// These windows hold editable drafts or shared input state, so the main
     /// window must not be edited underneath them. Deliberately absent: the
     /// remote file editor, which is an independent document window, and the
     /// external-editor prompt, which is a topmost `PopUp` that must not block
@@ -1236,19 +1266,30 @@ impl NyaTermApp {
         self.connection_state.editor_window_is_open_or_pending()
             || self.commands.quick_editor_window_is_open_or_pending()
             || self.sync_input.window_is_open_or_pending()
+            || self.networktools.config_window_is_open_or_pending()
     }
 
     /// Dims the main window while a modal child window owns a draft.
     ///
-    /// Deliberately inert: the child window is a `WindowKind::Dialog`, so the
-    /// platform has already stopped input from reaching this window, and a scrim
-    /// that handled clicks would be claiming a job it never gets asked to do.
+    /// The layer that mounts this decides whether it also owns pointer input:
+    /// passive where the platform blocks the owner, active on macOS where the
+    /// timer-pumped AppKit modal session cannot stop GPUI's own event dispatch.
     fn modal_owner_scrim(&self) -> impl IntoElement {
         div()
             .id("modal-owner-scrim")
             .absolute()
             .inset_0()
             .bg(rgba(0x00000066))
+    }
+
+    pub(in crate::features) fn ssh_auth_prompt_layer(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        full_window_overlay_layer(
+            "ssh-auth-prompt-input-layer",
+            self.ssh_auth_prompt_overlay(cx),
+        )
     }
 
     pub(in crate::features) fn ssh_auth_prompt_overlay(
@@ -1317,11 +1358,15 @@ impl NyaTermApp {
 /// owner scene instead would leave it behind the child window: invisible, and
 /// with every click inside the RDP rectangle going to the remote session.
 fn floating_panel_layer(present_above_native: bool, panel: AnyElement) -> AnyElement {
-    if present_above_native {
+    // Main-surface dividers are deferred at priority 0 and registered first.
+    // Keep that priority: this panel paints after them, its nested resize handle
+    // paints after the panel, and app overlays at priority 1 remain above both.
+    let panel = if present_above_native {
         nyaterm_ui::nya_region_overlay(panel).into_any_element()
     } else {
         panel
-    }
+    };
+    deferred(panel).into_any_element()
 }
 
 fn wallpaper_tile_grid(viewport: (f32, f32), tile: (f32, f32)) -> (usize, usize) {
@@ -1354,6 +1399,7 @@ fn fit_wallpaper_tile_size(viewport: (f32, f32), intrinsic: (f32, f32)) -> (f32,
 
 impl Render for NyaTermApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_spice_pointer(window, cx);
         self.sync_android_visibility(cx);
         for texture in self.android.retired_textures.drain(..) {
             texture.remove(window);
@@ -1365,12 +1411,6 @@ impl Render for NyaTermApp {
         // whatever the last tick recorded. Nothing here notifies *this* entity, so it
         // cannot loop: surfaces are separate entities.
         self.refresh_window_render_inputs(window, cx);
-        // Safety net for the idle screen-lock deadline. Every unlock and every
-        // settings change arms the clock directly; this catches a path added later
-        // that forgets to, because a clock that failed to arm means the screen never
-        // locks. Costs one bool compare when it is already running, and arming
-        // redundantly is harmless -- the clock just re-checks and defers.
-        self.ensure_idle_lock_clock(cx);
         // Each polling panel owns its own refresh clock; this starts the ones that are
         // wanted and stops the rest. `render` because every input it reads -- which
         // panels are on screen, what the header is showing, which panels settings
@@ -1609,6 +1649,42 @@ mod tests {
             assert!(app.root_overlay_visibility(cx).modal_child_open);
             app.commands.cancel_quick_editor_window_request();
             assert!(!app.modal_child_window_is_open_or_pending());
+            assert!(!app.root_overlay_visibility(cx).modal_child_open);
+        });
+    }
+
+    #[gpui::test]
+    fn networktools_config_window_controls_modal_scrim_through_its_lifecycle(
+        cx: &mut TestAppContext,
+    ) {
+        use nyaterm_transport::networktools::NetworkToolKind;
+
+        let app = modal_predicate_app(cx);
+        let kind = NetworkToolKind::Tftp;
+
+        cx.update_entity(&app, |app, cx| {
+            assert!(!app.root_overlay_visibility(cx).modal_child_open);
+
+            assert!(app.networktools.begin_window_open(kind));
+            assert!(app.root_overlay_visibility(cx).modal_child_open);
+
+            app.networktools.suspend_config_windows();
+            assert!(app.networktools.is_config_open(kind));
+            assert!(
+                !app.root_overlay_visibility(cx).modal_child_open,
+                "a draft kept for unlocking has no modal window"
+            );
+
+            assert_eq!(app.networktools.take_reopen_kinds(), vec![kind]);
+            assert!(app.networktools.begin_window_open(kind));
+            assert!(app.root_overlay_visibility(cx).modal_child_open);
+
+            app.networktools.end_config_session(kind);
+            assert!(!app.root_overlay_visibility(cx).modal_child_open);
+
+            assert!(app.networktools.begin_window_open(kind));
+            assert!(app.root_overlay_visibility(cx).modal_child_open);
+            app.networktools.fail_config_window(kind);
             assert!(!app.root_overlay_visibility(cx).modal_child_open);
         });
     }

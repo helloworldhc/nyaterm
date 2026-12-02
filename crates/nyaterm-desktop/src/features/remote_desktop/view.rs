@@ -47,12 +47,25 @@ impl NyaTermApp {
         session_id: String,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        self.remote_desktop_view_content_with_local_overlay(session_id, None, cx)
+    }
+
+    pub(super) fn remote_desktop_view_content_with_local_overlay(
+        &mut self,
+        session_id: String,
+        local_overlay: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let palette = self.theme_palette();
+        let temporary_spice = self.session.metadata(&session_id).is_some_and(|metadata| matches!(
+            &metadata.launch_config, crate::models::SessionLaunchConfig::Spice(config)
+                if config.session.credential_lifetime == nyaterm_remote_desktop::spice::protocol::SpiceCredentialLifetime::Temporary
+        ));
         let Some(session) = self.remote_desktop.sessions.get(&session_id) else {
             return self
                 .rdp_status_view(
                     "Remote Desktop",
-                    "The RDP runtime is no longer available for this tab.",
+                    "The remote desktop runtime is no longer available for this tab.",
                 )
                 .into_any_element();
         };
@@ -176,9 +189,17 @@ impl NyaTermApp {
                         .child(small_button(
                             palette,
                             format!("rdp-retry-{session_id}"),
-                            t!("remoteDesktop.retry"),
+                            if temporary_spice {
+                                t!("spice.openFile")
+                            } else {
+                                t!("remoteDesktop.retry")
+                            },
                             cx.listener(move |this, _, _, cx| {
-                                this.retry_rdp_runtime(&retry_id, cx);
+                                if temporary_spice {
+                                    this.prompt_spice_connection_file(cx);
+                                } else {
+                                    this.retry_rdp_runtime(&retry_id, cx);
+                                }
                                 cx.notify();
                             }),
                         ))
@@ -240,9 +261,17 @@ impl NyaTermApp {
                         .child(small_button(
                             palette,
                             format!("rdp-disconnected-retry-{session_id}"),
-                            t!("remoteDesktop.retry"),
+                            if temporary_spice {
+                                t!("spice.openFile")
+                            } else {
+                                t!("remoteDesktop.retry")
+                            },
                             cx.listener(move |this, _, _, cx| {
-                                this.retry_rdp_runtime(&retry_id, cx);
+                                if temporary_spice {
+                                    this.prompt_spice_connection_file(cx);
+                                } else {
+                                    this.retry_rdp_runtime(&retry_id, cx);
+                                }
                                 cx.notify();
                             }),
                         ))
@@ -288,6 +317,13 @@ impl NyaTermApp {
             .session
             .metadata(&session_id)
             .and_then(|metadata| match &metadata.launch_config {
+                crate::models::SessionLaunchConfig::Spice(config) => {
+                    Some(if config.session.settings.fit_window {
+                        VncScaleMode::Fit
+                    } else {
+                        VncScaleMode::Actual
+                    })
+                }
                 crate::models::SessionLaunchConfig::Vnc(config) => Some(config.display.scale_mode),
                 _ => None,
             })
@@ -321,7 +357,18 @@ impl NyaTermApp {
         });
         let input_up = input.clone();
 
-        let hide_native_cursor = remote_cursor_hides_native(cursor_visible, cursor_shape.as_ref());
+        let relative_mouse_released = self
+            .remote_desktop
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.spice.as_ref())
+            .is_some_and(|spice| {
+                spice.capabilities.mouse_mode
+                    == nyaterm_remote_desktop::spice::protocol::SpiceMouseMode::Relative
+            })
+            && !self.spice_pointer_owned(&session_id);
+        let hide_native_cursor = !relative_mouse_released
+            && remote_cursor_hides_native(cursor_visible, cursor_shape.as_ref());
         let remote_cursor_texture_visible = cursor_visible
             && cursor_texture.is_some()
             && cursor_shape.as_ref().is_some_and(|shape| {
@@ -396,9 +443,11 @@ impl NyaTermApp {
             matches!(
                 metadata.launch_config,
                 crate::models::SessionLaunchConfig::Rdp(_)
+                    | crate::models::SessionLaunchConfig::Spice(_)
             )
         });
-        div()
+        let spice_toolbar = self.spice_toolbar(&session_id, cx);
+        let surface = div()
             .id(format!("rdp-surface-{session_id}"))
             .size_full()
             .relative()
@@ -423,11 +472,13 @@ impl NyaTermApp {
             .on_hover(cx.listener(move |this, hovered: &bool, window, _cx| {
                 if release_keyboard_on_exit
                     && !hovered
+                    && !this.spice_pointer_owned(&hover_id)
                     && this.remote_desktop.focus.is_focused(window)
                 {
                     super::keyboard_capture::set_keyboard_capture(
                         this.remote_desktop.manager.clone(),
                         this.remote_desktop.vnc_manager.clone(),
+                        this.remote_desktop.spice_manager.clone(),
                         None,
                     );
                     this.release_remote_keys(&hover_id);
@@ -436,7 +487,10 @@ impl NyaTermApp {
                     // ordinary keyboard focus. The hook may release all inputs.
                 }
             }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if this.release_spice_pointer_shortcut(&event.keystroke, window, cx) {
+                    return;
+                }
                 this.handle_remote_desktop_key_down(&key_down_id, event, cx);
             }))
             .on_modifiers_changed(
@@ -447,7 +501,6 @@ impl NyaTermApp {
                         Some(event.capslock.on),
                     ) {
                         cx.stop_propagation();
-                        this.mark_user_activity();
                     }
                 }),
             )
@@ -460,13 +513,12 @@ impl NyaTermApp {
 
                 if this.send_rdp_key_up(&key_up_id, &event.keystroke.key) {
                     cx.stop_propagation();
-                    this.mark_user_activity();
                 }
             }))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if this.send_rdp_pointer(&move_id, event.position, None, false) {
+                if this.send_rdp_pointer(&move_id, event.position, None, false, cx) {
                     cx.stop_propagation();
-                    this.mark_user_activity();
+
                     if remote_cursor_texture_visible {
                         this.request_remote_cursor_repaint(&move_id, cx);
                     }
@@ -477,14 +529,14 @@ impl NyaTermApp {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(this.remote_desktop.focus(), cx);
                     this.activate_workspace_pane(left_down_id.clone(), cx);
-                    if this.send_rdp_pointer(
+                    this.capture_spice_pointer(&left_down_id, window, cx);
+                    this.send_rdp_pointer(
                         &left_down_id,
                         event.position,
                         Some(RdpPointerButton::Left),
                         true,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                     cx.stop_propagation();
                 }),
             )
@@ -493,14 +545,14 @@ impl NyaTermApp {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(this.remote_desktop.focus(), cx);
                     this.activate_workspace_pane(right_down_id.clone(), cx);
-                    if this.send_rdp_pointer(
+                    this.capture_spice_pointer(&right_down_id, window, cx);
+                    this.send_rdp_pointer(
                         &right_down_id,
                         event.position,
                         Some(RdpPointerButton::Right),
                         true,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                     cx.stop_propagation();
                 }),
             )
@@ -509,96 +561,102 @@ impl NyaTermApp {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(this.remote_desktop.focus(), cx);
                     this.activate_workspace_pane(middle_down_id.clone(), cx);
-                    if this.send_rdp_pointer(
+                    this.capture_spice_pointer(&middle_down_id, window, cx);
+                    this.send_rdp_pointer(
                         &middle_down_id,
                         event.position,
                         Some(RdpPointerButton::Middle),
                         true,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    if this.send_rdp_pointer(
+                    this.send_rdp_pointer(
                         &left_up_id,
                         event.position,
                         Some(RdpPointerButton::Left),
                         false,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    if this.send_rdp_pointer(
+                    this.send_rdp_pointer(
                         &right_up_id,
                         event.position,
                         Some(RdpPointerButton::Right),
                         false,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    if this.send_rdp_pointer(
+                    this.send_rdp_pointer(
                         &middle_up_id,
                         event.position,
                         Some(RdpPointerButton::Middle),
                         false,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                     cx.stop_propagation();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseUpEvent, _, _cx| {
-                    if this.send_rdp_pointer(
+                cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                    // Outside-release handlers run in capture, before overlay
+                    // buttons. The fullscreen owner releases held inputs when
+                    // entering its toolbar; local clicks must not reach RDP.
+                    if local_overlay.is_some_and(|bounds| bounds.contains(&event.position)) {
+                        return;
+                    }
+                    this.send_rdp_pointer(
                         &left_up_out_id,
                         event.position,
                         Some(RdpPointerButton::Left),
                         false,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseUpEvent, _, _cx| {
-                    if this.send_rdp_pointer(
+                cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                    if local_overlay.is_some_and(|bounds| bounds.contains(&event.position)) {
+                        return;
+                    }
+                    this.send_rdp_pointer(
                         &right_up_out_id,
                         event.position,
                         Some(RdpPointerButton::Right),
                         false,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Middle,
-                cx.listener(move |this, event: &MouseUpEvent, _, _cx| {
-                    if this.send_rdp_pointer(
+                cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                    if local_overlay.is_some_and(|bounds| bounds.contains(&event.position)) {
+                        return;
+                    }
+                    this.send_rdp_pointer(
                         &middle_up_out_id,
                         event.position,
                         Some(RdpPointerButton::Middle),
                         false,
-                    ) {
-                        this.mark_user_activity();
-                    }
+                        cx,
+                    );
                 }),
             )
             .on_mouse_down(
@@ -609,9 +667,9 @@ impl NyaTermApp {
                         event.position,
                         Some(RdpPointerButton::X1),
                         true,
+                        cx,
                     ) {
                         cx.stop_propagation();
-                        this.mark_user_activity();
                     }
                 }),
             )
@@ -623,9 +681,9 @@ impl NyaTermApp {
                         event.position,
                         Some(RdpPointerButton::X2),
                         true,
+                        cx,
                     ) {
                         cx.stop_propagation();
-                        this.mark_user_activity();
                     }
                 }),
             )
@@ -637,9 +695,9 @@ impl NyaTermApp {
                         event.position,
                         Some(RdpPointerButton::X1),
                         false,
+                        cx,
                     ) {
                         cx.stop_propagation();
-                        this.mark_user_activity();
                     }
                 }),
             )
@@ -651,9 +709,9 @@ impl NyaTermApp {
                         event.position,
                         Some(RdpPointerButton::X2),
                         false,
+                        cx,
                     ) {
                         cx.stop_propagation();
-                        this.mark_user_activity();
                     }
                 }),
             )
@@ -670,12 +728,21 @@ impl NyaTermApp {
                     && this.send_remote_wheel(&scroll_id, event.position, delta_x, delta_y)
                 {
                     cx.stop_propagation();
-                    this.mark_user_activity();
                 }
             }))
             .child(canvas)
-            .when_some(input, |this, input| this.child(input))
-            .into_any_element()
+            .when_some(input, |this, input| this.child(input));
+        if let Some(toolbar) = spice_toolbar {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .child(div().flex_1().min_h_0().relative().child(surface))
+                .into_any_element()
+        } else {
+            surface.into_any_element()
+        }
     }
 
     fn rdp_certificate_view(
@@ -714,6 +781,9 @@ impl NyaTermApp {
             ),
         };
         let request = prompt.request;
+        let reject_request = request.request_id.clone();
+        let once_request = request.request_id.clone();
+        let remember_request = request.request_id.clone();
         let certificate_detail = format!(
             "{}:{}\nSHA-256 {}\nSubject: {}\nIssuer: {}\nValid: {} to {}",
             request.host,
@@ -763,6 +833,7 @@ impl NyaTermApp {
                         cx.listener(move |this, _, _, cx| {
                             this.resolve_rdp_certificate(
                                 &reject_id,
+                                &reject_request,
                                 RdpCertificateResponse::Reject,
                                 cx,
                             );
@@ -777,6 +848,7 @@ impl NyaTermApp {
                             cx.listener(move |this, _, _, cx| {
                                 this.resolve_rdp_certificate(
                                     &once_id,
+                                    &once_request,
                                     RdpCertificateResponse::TrustOnce,
                                     cx,
                                 );
@@ -791,6 +863,7 @@ impl NyaTermApp {
                         cx.listener(move |this, _, _, cx| {
                             this.resolve_rdp_certificate(
                                 &remember_id,
+                                &remember_request,
                                 RdpCertificateResponse::TrustAndRemember,
                                 cx,
                             );

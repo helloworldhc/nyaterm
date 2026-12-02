@@ -5,6 +5,7 @@ pub mod ai;
 pub mod app_identity;
 pub mod ascend_npu;
 pub mod assets;
+pub mod browser;
 pub mod capabilities;
 pub mod character_encoding;
 pub mod cloud_sync;
@@ -12,6 +13,7 @@ pub mod command_draft;
 pub mod command_search;
 pub mod command_suggestion_suppression;
 pub mod completion;
+pub mod connection_list;
 pub mod connection_route;
 pub mod connection_search;
 pub mod connection_tree;
@@ -21,10 +23,13 @@ pub mod data_directory;
 pub mod diagnostics;
 pub mod document_edit;
 pub mod document_language;
+pub mod et;
+pub mod file_encoding;
 pub mod hex_document;
 pub mod keyword_highlight_presets;
 pub mod mac_address;
 pub mod models;
+pub mod mosh;
 pub mod natural_order;
 pub mod network_cli_prompt;
 pub mod note_export;
@@ -37,7 +42,10 @@ pub mod raw_cli_capture;
 pub mod remote_preview;
 pub mod runtime;
 pub mod secret;
+pub mod send_command;
 pub mod session_import;
+pub mod spice;
+pub mod sql_cli_prompt;
 pub mod ssh_keys;
 pub mod sync_schema;
 pub mod temporary_connection;
@@ -172,11 +180,9 @@ pub use command_suggestion_suppression::{
 };
 pub use credential_autofill::{
     CredentialPromptKind, compile_prompt_regex, credential_matches_prompt,
-    credential_password_prompt_target_user, credential_password_prompt_targets_user,
-    credential_prompt_requests_password, detect_credential_prompt_kind,
-    extract_credential_prompt_text, find_matching_credentials,
-    find_password_only_fallback_credentials, get_credential_prompt_pattern,
-    is_default_password_prompt, strip_terminal_control_sequences, validate_prompt_regex,
+    detect_credential_prompt_kind, extract_credential_prompt_text, find_matching_credentials,
+    get_credential_prompt_pattern, is_default_password_prompt, strip_terminal_control_sequences,
+    validate_prompt_regex,
 };
 pub use credentials_crypto::{CredentialCrypto, CredentialCryptoError};
 pub use diagnostics::{
@@ -184,11 +190,13 @@ pub use diagnostics::{
     LOG_FILE_PREFIX, LOG_FILE_SUFFIX, export_diagnostics_archive,
 };
 pub use keyword_highlight_presets::{
-    ResolvedKeywordHighlightRule, builtin_keyword_rule_ansi, builtin_keyword_rule_ids,
-    builtin_keyword_rule_is_specialized, builtin_keyword_rule_label, builtin_keyword_rule_swatch,
-    builtin_keyword_rule_swatch_ansi, get_builtin_keyword_rules,
-    get_builtin_keyword_rules_with_ansi, keyword_highlight_color_palette,
-    merge_keyword_highlight_rules_for_paint, merge_keyword_highlight_rules_for_paint_with_ansi,
+    KEYWORD_HIGHLIGHT_QUICK_COLORS, KeywordHighlightScope, ResolvedKeywordHighlightRule,
+    builtin_keyword_rule_ansi, builtin_keyword_rule_ids, builtin_keyword_rule_is_specialized,
+    builtin_keyword_rule_label, builtin_keyword_rule_swatch, builtin_keyword_rule_swatch_ansi,
+    get_builtin_keyword_rules, get_builtin_keyword_rules_with_ansi,
+    keyword_highlight_color_palette, keyword_highlight_content_key,
+    keyword_highlight_rule_content_key, merge_keyword_highlight_rules_for_paint,
+    merge_keyword_highlight_rules_for_paint_with_ansi, overlay_resolved_keyword_highlight_rules,
 };
 pub use models::*;
 pub use natural_order::natural_compare;
@@ -246,3 +254,7 @@ pub use translation::{
     youdao_truncate_for_sign,
 };
 pub use updater::NativeUpdateInfo;
+
+mod native_protocol;
+
+pub mod x11;

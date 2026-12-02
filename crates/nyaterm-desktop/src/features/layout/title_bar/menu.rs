@@ -9,8 +9,7 @@ use nyaterm_ui::{NyaAppMenuBar, NyaDialogWindowExt as _, NyaMenuItem};
 use super::definition::{TitleMenuCommand, TitleMenuDefinition, TitleMenuKind};
 use crate::features::NyaTermApp;
 use crate::models::{
-    ActivityBarEntry, ActivityBarZone, HeaderStatusMode, NavItem, PanelOpenMode, PanelSide,
-    SmartSplitMode, TitleMenu,
+    ActivityBarEntry, ActivityBarZone, NavItem, PanelOpenMode, PanelSide, SmartSplitMode, TitleMenu,
 };
 
 impl NyaTermApp {
@@ -46,6 +45,7 @@ impl NyaTermApp {
                 | TitleMenuCommand::TerminalPaste
                 | TitleMenuCommand::TerminalFind
                 | TitleMenuCommand::TerminalSelectAll
+                | TitleMenuCommand::TerminalLocalMode
         ))
     }
 
@@ -71,7 +71,26 @@ impl NyaTermApp {
                     | TitleMenuCommand::TerminalFind
                     | TitleMenuCommand::TerminalSelectAll
                     | TitleMenuCommand::TerminalClear
+                    | TitleMenuCommand::TerminalLocalMode
                     | TitleMenuCommand::ToggleBroadcast => return,
+                    _ => {}
+                }
+            }
+            if let crate::models::WorkspaceTabId::Note(ref id) = tab {
+                match command {
+                    TitleMenuCommand::TerminalCopy
+                    | TitleMenuCommand::TerminalPaste
+                    | TitleMenuCommand::TerminalFind
+                    | TitleMenuCommand::TerminalSelectAll => {
+                        self.execute_note_edit_command(id, command, window, cx);
+                        return;
+                    }
+                    TitleMenuCommand::TerminalClear
+                    | TitleMenuCommand::TerminalLocalMode
+                    | TitleMenuCommand::ToggleBroadcast
+                    | TitleMenuCommand::ZoomIn
+                    | TitleMenuCommand::ZoomOut
+                    | TitleMenuCommand::ResetZoom => return,
                     _ => {}
                 }
             }
@@ -88,7 +107,9 @@ impl NyaTermApp {
                         }
                         return;
                     }
-                    TitleMenuCommand::TerminalClear | TitleMenuCommand::ToggleBroadcast => return,
+                    TitleMenuCommand::TerminalClear
+                    | TitleMenuCommand::TerminalLocalMode
+                    | TitleMenuCommand::ToggleBroadcast => return,
                     TitleMenuCommand::ZoomIn => {
                         self.adjust_transfer_internal_editor_font_size(1, cx);
                         return;
@@ -136,6 +157,7 @@ impl NyaTermApp {
             TitleMenuCommand::ToggleTerminalZoom => self.toggle_terminal_zoom_enabled(cx),
             TitleMenuCommand::ToggleBroadcast => self.toggle_broadcast_to_all(cx),
             TitleMenuCommand::TerminalClear => self.send_terminal_clear_screen(cx),
+            TitleMenuCommand::TerminalLocalMode => self.toggle_terminal_local_mode(cx),
             TitleMenuCommand::RefitTerminals => {
                 self.resize_all_known_terminal_surfaces_for_menu(cx)
             }
@@ -148,12 +170,19 @@ impl NyaTermApp {
             TitleMenuCommand::ViewLogs => self.reveal_log_dir(cx),
             TitleMenuCommand::About => self.open_about(window, cx),
             TitleMenuCommand::SetTheme(theme) => self.update_appearance_theme(theme, cx),
+            TitleMenuCommand::FollowSystemTheme => {
+                self.update_theme_mode(nyaterm_core::themes::appearance::ThemeMode::System, cx)
+            }
             TitleMenuCommand::SetTerminalTheme(theme) => {
                 self.set_terminal_theme(theme.as_deref(), cx)
             }
             TitleMenuCommand::SetLanguage(locale) => self.update_ui_language(locale, cx),
             TitleMenuCommand::HideHeaderStatus => self.open_header_status_hide_confirm(window, cx),
+            TitleMenuCommand::ShowHeaderStatus => self.set_header_status_visible(true, cx),
             TitleMenuCommand::SetHeaderStatus(mode) => self.set_header_status_mode(*mode, cx),
+            TitleMenuCommand::SessionToolbarAction { session_id, action } => {
+                self.execute_session_toolbar_action(session_id, *action, window, cx);
+            }
             TitleMenuCommand::TogglePanelFloating => {
                 let mode = if self.shell.panel_open_mode().is_floating() {
                     PanelOpenMode::Docked
@@ -174,14 +203,14 @@ impl NyaTermApp {
                 }
             }
             TitleMenuCommand::TogglePadding => self.toggle_terminal_workspace_padding(cx),
+            TitleMenuCommand::ToggleWrapMarkers => self.toggle_terminal_wrap_markers(cx),
+            TitleMenuCommand::ToggleCommandBlocks => self.toggle_terminal_command_blocks(cx),
             TitleMenuCommand::ToggleLineNumbers => self.toggle_terminal_line_numbers(cx),
             TitleMenuCommand::ToggleTimestamps => self.toggle_terminal_timestamps(cx),
             TitleMenuCommand::SmartSplit(mode) => self.apply_smart_split(*mode, cx),
             TitleMenuCommand::ManageSyncGroups => self.open_sync_groups(window, cx),
             TitleMenuCommand::OpenSettings => {
                 self.open_page(NavItem::Settings, cx);
-                self.shell.set_status("settings opened".to_string());
-                cx.notify();
             }
             TitleMenuCommand::ToggleLeftSidebar => self.toggle_left_sidebar(cx),
             TitleMenuCommand::ToggleRightSidebar => self.toggle_right_inspector(cx),
@@ -311,9 +340,6 @@ impl NyaTermApp {
             .terminal_theme
             .as_deref()
             .unwrap_or("");
-        let current_header_status =
-            HeaderStatusMode::from_setting(&self.settings.summary().ui_header_status_mode);
-        let header_status_visible = self.settings.summary().ui_header_status_visible;
         vec![
             TitleMenuDefinition::submenu(t!("menu.theme"), self.title_theme_menu_items(cx))
                 .icon("icons/menu/palette.svg"),
@@ -326,11 +352,7 @@ impl NyaTermApp {
                 .icon("icons/translation.svg"),
             TitleMenuDefinition::submenu(
                 t!("menu.headerStatus"),
-                self.title_header_status_menu_items(
-                    current_header_status,
-                    header_status_visible,
-                    cx,
-                ),
+                self.title_header_status_menu_items(),
             )
             .icon("icons/menu/info.svg"),
             TitleMenuDefinition::submenu(t!("menu.panels"), self.title_panels_menu_items(cx))
@@ -388,6 +410,10 @@ impl NyaTermApp {
                 .checked(self.sync_input.broadcast_to_all())
                 .command(TitleMenuCommand::ToggleBroadcast),
             TitleMenuDefinition::separator(),
+            TitleMenuDefinition::action(t!("settings.shortcutLabels.localMode"))
+                .icon("icons/mouse.svg")
+                .shortcut(self.display_shortcut_for("terminal.localMode", "Ctrl+Enter"))
+                .command(TitleMenuCommand::TerminalLocalMode),
             TitleMenuDefinition::action(t!("menu.clearTerminal"))
                 .icon("icons/fe/delete.svg")
                 .shortcut(self.display_shortcut_for("terminal.clear", "Ctrl+L"))
@@ -454,18 +480,28 @@ impl NyaTermApp {
 
     fn title_theme_menu_items(&self, _cx: &App) -> Vec<TitleMenuDefinition> {
         let current = self.settings.summary().theme.as_str();
-        self.settings
-            .theme_options()
-            .iter()
-            .cloned()
-            .map(|(theme, name)| {
-                let selected =
-                    current == theme || (current == "catppuccin" && theme == "catppuccin-mocha");
-                TitleMenuDefinition::action(name)
-                    .checked(selected)
-                    .command(TitleMenuCommand::SetTheme(theme.to_string()))
-            })
-            .collect()
+        let system = self.settings.summary().theme_mode
+            == nyaterm_core::themes::appearance::ThemeMode::System;
+        let mut items = vec![
+            TitleMenuDefinition::action(t!("settings.themeModeSystem"))
+                .checked(system)
+                .command(TitleMenuCommand::FollowSystemTheme),
+            TitleMenuDefinition::separator(),
+        ];
+        items.extend(
+            self.settings
+                .theme_options()
+                .iter()
+                .cloned()
+                .map(|(theme, name)| {
+                    let selected = current == theme
+                        || (current == "catppuccin" && theme == "catppuccin-mocha");
+                    TitleMenuDefinition::action(name)
+                        .checked(!system && selected)
+                        .command(TitleMenuCommand::SetTheme(theme.to_string()))
+                }),
+        );
+        items
     }
 
     fn title_terminal_theme_menu_items(
@@ -509,22 +545,19 @@ impl NyaTermApp {
             .collect()
     }
 
-    fn title_header_status_menu_items(
-        &self,
-        current: HeaderStatusMode,
-        visible: bool,
-        _cx: &App,
-    ) -> Vec<TitleMenuDefinition> {
+    fn title_header_status_menu_items(&self) -> Vec<TitleMenuDefinition> {
+        let visible = self.settings.summary().ui_header_status_visible;
         let mut items = vec![
-            TitleMenuDefinition::action(t!("headerStatus.hidden"))
-                .checked(!visible)
-                .command(TitleMenuCommand::HideHeaderStatus),
+            TitleMenuDefinition::action(t!("headerStatus.show"))
+                .checked(visible)
+                .command(if visible {
+                    TitleMenuCommand::HideHeaderStatus
+                } else {
+                    TitleMenuCommand::ShowHeaderStatus
+                }),
+            TitleMenuDefinition::separator(),
         ];
-        items.extend(HeaderStatusMode::ALL.into_iter().map(|mode| {
-            TitleMenuDefinition::action(t!(mode.i18n_key()))
-                .checked(visible && current == mode)
-                .command(TitleMenuCommand::SetHeaderStatus(mode))
-        }));
+        items.extend(self.session_toolbar_menu_definitions());
         items
     }
 
@@ -598,6 +631,12 @@ impl NyaTermApp {
             TitleMenuDefinition::action(t!("settings.showWorkspacePadding"))
                 .checked(self.settings.summary().terminal_show_workspace_padding)
                 .command(TitleMenuCommand::TogglePadding),
+            TitleMenuDefinition::action(t!("settings.showWrapMarkers"))
+                .checked(self.settings.summary().terminal_show_wrap_markers)
+                .command(TitleMenuCommand::ToggleWrapMarkers),
+            TitleMenuDefinition::action(t!("settings.showCommandBlocks"))
+                .checked(self.settings.summary().terminal_show_command_blocks)
+                .command(TitleMenuCommand::ToggleCommandBlocks),
             TitleMenuDefinition::action(t!("settings.showLineNumbers"))
                 .checked(self.settings.summary().terminal_show_line_numbers)
                 .command(TitleMenuCommand::ToggleLineNumbers),
@@ -742,10 +781,9 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = menu_app(&mut cx);
-        let before = cx.read_entity(&app, |app, _| app.settings.summary().terminal_font_size);
+        let before = cx.read_entity(&app, |app, _| app.effective_terminal_font_size());
         cx.update_entity(&app, |app, cx| {
-            // Zoom saves appearance settings and reapplies the stored keymap on
-            // completion, so the override must also exist in persistent settings.
+            // Load the custom binding through the same settings path as the UI.
             let saved = app
                 .store_blocking_client()
                 .request_fn(nyaterm_store::StoreDomain::Settings, |store| {
@@ -767,12 +805,12 @@ mod tests {
         });
         cx.simulate_keystrokes(window.into(), "ctrl-alt-u");
         assert_eq!(
-            cx.read_entity(&app, |app, _| app.settings.summary().terminal_font_size),
+            cx.read_entity(&app, |app, _| app.effective_terminal_font_size()),
             before + 1
         );
         cx.dispatch_action(window.into(), crate::shortcuts::ZoomIn);
         assert_eq!(
-            cx.read_entity(&app, |app, _| app.settings.summary().terminal_font_size),
+            cx.read_entity(&app, |app, _| app.effective_terminal_font_size()),
             before + 2
         );
         let action = TitleMenuCommand::ZoomIn.native_action();
@@ -784,6 +822,69 @@ mod tests {
                     .count(),
                 1
             )
+        });
+    }
+
+    #[test]
+    fn terminal_zoom_menu_and_shortcut_reset_to_the_saved_font_size() {
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = menu_app(&mut cx);
+        cx.update_entity(&app, |app, cx| {
+            let mut settings = app.settings.summary().clone();
+            settings.terminal_font_size = 18;
+            settings.interaction_terminal_zoom_enabled = true;
+            let saved = app
+                .store_blocking_client()
+                .request_fn(nyaterm_store::StoreDomain::Settings, move |store| {
+                    store.save_appearance_settings(&settings)
+                })
+                .unwrap();
+            app.apply_gpui_settings(saved, cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            ShortcutCommandWindow {
+                app: app.clone(),
+                focus,
+            }
+        });
+        for (command, expected) in [
+            (TitleMenuCommand::ResetZoom, 18),
+            (TitleMenuCommand::ZoomIn, 19),
+            (TitleMenuCommand::ZoomIn, 20),
+            (TitleMenuCommand::ResetZoom, 18),
+            (TitleMenuCommand::ZoomOut, 17),
+            (TitleMenuCommand::ResetZoom, 18),
+        ] {
+            window
+                .update(&mut cx, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.execute_title_menu_command(&command, window, cx);
+                        assert_eq!(app.effective_terminal_font_size(), expected);
+                        assert_eq!(app.settings.summary().terminal_font_size, 18);
+                    });
+                })
+                .unwrap();
+        }
+        cx.dispatch_action(window.into(), crate::shortcuts::ZoomIn);
+        assert_eq!(
+            cx.read_entity(&app, |app, _| app.effective_terminal_font_size()),
+            19
+        );
+        cx.dispatch_action(window.into(), crate::shortcuts::ResetZoom);
+        cx.run_until_parked();
+        cx.update_entity(&app, |app, _| {
+            assert_eq!(app.effective_terminal_font_size(), 18);
+            assert_eq!(app.settings.summary().terminal_font_size, 18);
+            let saved = app
+                .store_blocking_client()
+                .request_fn(nyaterm_store::StoreDomain::Settings, |store| {
+                    store.load_app_settings_summary()
+                })
+                .unwrap();
+            assert_eq!(saved.terminal_font_size, 18);
         });
     }
 
@@ -823,9 +924,65 @@ mod tests {
         cx.dispatch_action(window.into(), crate::shortcuts::ZoomOut);
         cx.dispatch_action(window.into(), crate::shortcuts::ResetZoom);
         assert_eq!(
-            cx.read_entity(&app, |app, _| app.settings.summary().terminal_font_size),
+            cx.read_entity(&app, |app, _| app.effective_terminal_font_size()),
             20
         );
+    }
+
+    #[test]
+    fn terminal_display_menu_commands_update_checks_and_cancel_with_settings_draft() {
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = menu_app(&mut cx);
+        cx.update_entity(&app, |app, cx| {
+            let mut settings = app.settings.summary().clone();
+            settings.terminal_show_command_blocks = false;
+            settings.terminal_show_workspace_padding = false;
+            settings.terminal_show_wrap_markers = false;
+            settings.terminal_show_line_numbers = false;
+            settings.terminal_show_timestamps = false;
+            app.settings.replace_summary(settings);
+            app.begin_settings_draft(cx);
+        });
+        let commands = [
+            TitleMenuCommand::TogglePadding,
+            TitleMenuCommand::ToggleWrapMarkers,
+            TitleMenuCommand::ToggleCommandBlocks,
+            TitleMenuCommand::ToggleLineNumbers,
+            TitleMenuCommand::ToggleTimestamps,
+        ];
+        let window = cx.add_window(|_, _| MenuCommandWindow);
+        window
+            .update(&mut cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let items = app.title_terminal_display_menu_items(cx);
+                    assert_eq!(items.len(), commands.len());
+                    for (item, command) in items.iter().zip(&commands) {
+                        assert_eq!(item.kind, TitleMenuKind::Action(Some(command.clone())));
+                        assert!(!item.checked);
+                        app.execute_title_menu_command(command, window, cx);
+                        let items = app.title_terminal_display_menu_items(cx);
+                        assert!(items.iter().any(|item| {
+                            item.kind == TitleMenuKind::Action(Some(command.clone()))
+                                && item.checked
+                        }));
+                    }
+                    let settings = app.settings.summary();
+                    assert!(settings.terminal_show_command_blocks);
+                    assert!(settings.terminal_show_workspace_padding);
+                    assert!(settings.terminal_show_wrap_markers);
+                    assert!(settings.terminal_show_line_numbers);
+                    assert!(settings.terminal_show_timestamps);
+                    assert!(app.settings_draft_dirty());
+                    app.cancel_settings(cx);
+                    assert!(
+                        app.title_terminal_display_menu_items(cx)
+                            .iter()
+                            .all(|item| !item.checked)
+                    );
+                });
+            })
+            .unwrap();
     }
 
     #[test]
@@ -833,9 +990,14 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = menu_app(&mut cx);
-        assert!(cx.read_entity(&app, |app, cx| {
-            app.title_menu_command_enabled(&TitleMenuCommand::ToggleLineNumbers, cx)
-        }));
+        for command in [
+            TitleMenuCommand::ToggleLineNumbers,
+            TitleMenuCommand::ToggleWrapMarkers,
+        ] {
+            assert!(cx.read_entity(&app, |app, cx| {
+                app.title_menu_command_enabled(&command, cx)
+            }));
+        }
         cx.update_entity(&app, |app, _| {
             app.security.activate_screen_lock(String::new())
         });
@@ -848,7 +1010,13 @@ mod tests {
                         window,
                         cx,
                     );
+                    app.execute_title_menu_command(
+                        &TitleMenuCommand::ToggleWrapMarkers,
+                        window,
+                        cx,
+                    );
                     assert!(!app.settings.summary().terminal_show_line_numbers);
+                    assert!(!app.settings.summary().terminal_show_wrap_markers);
                     assert!(!app.title_menu_command_enabled(&TitleMenuCommand::NewWindow, cx));
                     assert!(app.title_menu_command_enabled(&TitleMenuCommand::About, cx));
                 });
@@ -919,7 +1087,7 @@ mod tests {
                 }),
             });
         });
-        let check_labels = ["en", "zh-CN", "zh-TW", "ja", "ko", "fr"]
+        let check_labels = ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"]
             .map(|locale| rust_i18n::t!("menu.checkForUpdates", locale = locale).to_string());
         let (item, color) = cx.update_entity(&app, |app, cx| {
             let item = app
@@ -946,7 +1114,7 @@ mod tests {
                 return;
             }
         };
-        let statuses = ["en", "zh-CN", "zh-TW", "ja", "ko", "fr"]
+        let statuses = ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"]
             .map(|locale| rust_i18n::t!("updater.hasNewVersion", locale = locale).to_string());
         assert!(check_labels.iter().any(|label| label == item.test_label()));
         assert_eq!(
@@ -990,7 +1158,7 @@ mod tests {
         assert!(labels.contains(&"Theme"));
         assert!(labels.contains(&"Terminal Theme"));
         assert!(labels.contains(&"Language"));
-        assert!(labels.contains(&"Header Status"));
+        assert!(labels.contains(&"Session Toolbar"));
         assert!(labels.contains(&"Panels"));
         assert!(labels.contains(&"Zoom In"));
         assert!(labels.contains(&"Zoom Out"));
@@ -1018,6 +1186,7 @@ mod tests {
         assert!(labels.contains(&"Unsplit"));
         assert!(labels.contains(&"Sync Input"));
         assert!(labels.contains(&"Broadcast All"));
+        assert!(labels.contains(&"Toggle local mode"));
         assert!(labels.contains(&"Clear Terminal"));
         assert!(labels.contains(&"Refit Terminal Size"));
 
@@ -1057,9 +1226,20 @@ mod tests {
                 .iter()
                 .map(NyaMenuItem::test_label)
                 .collect::<Vec<_>>(),
-            vec!["Show Padding", "Line Numbers", "Show Timestamps"]
+            vec![
+                "Show Padding",
+                "Show wrap markers",
+                "Show command block rail",
+                "Line Numbers",
+                "Show Timestamps"
+            ]
         );
-        assert!(submenu.iter().all(|item| !item.test_presentation().4));
+        for item in submenu {
+            assert_eq!(
+                item.test_presentation().4,
+                item.test_label() == "Show command block rail"
+            );
+        }
     }
 
     #[test]
@@ -1103,6 +1283,14 @@ mod tests {
             .expect("left panel submenu");
         assert!(left.iter().any(|item| item.test_label() == "Files"));
         assert!(left.iter().any(|item| item.test_label() == "Notes"));
-        assert!(left.iter().all(|item| item.test_presentation().4));
+        assert!(left.iter().any(|item| item.test_label() == "Network Tools"));
+        for item in left {
+            assert_eq!(
+                item.test_presentation().4,
+                item.test_label() != "Network Tools",
+                "default visibility for {}",
+                item.test_label()
+            );
+        }
     }
 }

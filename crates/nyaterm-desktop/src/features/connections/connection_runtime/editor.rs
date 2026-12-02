@@ -39,8 +39,7 @@ fn save_editor_connection(
     }
     if password_edit == Some(crate::models::ConnectionPasswordEdit::Keep)
         && let Some(auth) = persisted.auth.as_mut()
-        && (auth.mode == "password"
-            || matches!(persisted.config, nyaterm_core::ConnectionType::Ssh { .. }))
+        && (auth.mode == "password" || persisted.config.is_ssh_backed())
     {
         // Locking discards plaintext in the UI. Keep the latest stored secret,
         // including its ciphertext marker, rather than serializing the empty input.
@@ -82,24 +81,7 @@ fn save_editor_connection(
 mod tests;
 
 impl NyaTermApp {
-    pub(in crate::features) fn connection_editor_validation_error(
-        &self,
-        editor: &ConnectionEditorState,
-    ) -> Option<String> {
-        // Default session settings have no identity fields, so validation uses
-        // the lenient defaults builder instead of the strict connection one.
-        let built = if editor.defaults_mode {
-            build_default_session_settings(editor).map(|_| ())
-        } else {
-            build_saved_connection_from_editor(editor).map(|_| ())
-        };
-        built
-            .and_then(|_| validate_editor_account(editor, self.security.passwords()))
-            .err()
-            .map(|error| self.connection_editor_validation_message(&error))
-    }
-
-    fn connection_editor_validation_message(
+    pub(super) fn connection_editor_validation_message(
         &self,
         error: &ConnectionEditorValidationError,
     ) -> String {
@@ -112,11 +94,16 @@ impl NyaTermApp {
             SshAlgorithmListKind::HostKey => t!("dialog.algorithmHostKeys"),
         };
         match error {
+            ConnectionEditorValidationError::EtInvalid(reason)
+            | ConnectionEditorValidationError::MoshInvalid(reason) => (*reason).into(),
             ConnectionEditorValidationError::MissingAccount => {
                 t!("passwordManager.missingAccount").into()
             }
             ConnectionEditorValidationError::AndroidSettings(error) => {
                 crate::features::android::labels::screen_validation_message(*error)
+            }
+            ConnectionEditorValidationError::AndroidUnsupported => {
+                t!("android.unsupportedSettings").into()
             }
             ConnectionEditorValidationError::AndroidDeviceRequired => {
                 t!("android.errors.deviceRequired").into()
@@ -128,6 +115,13 @@ impl NyaTermApp {
                 t!("android.errors.directoryInvalid").into()
             }
             ConnectionEditorValidationError::HostRequired => t!("dialog.hostRequired").into(),
+            // The core error already reads as a user-facing sentence such as
+            // "scheme `javascript` is not allowed; only http and https ...".
+            ConnectionEditorValidationError::BrowserUrl(reason) => reason.clone().into(),
+            ConnectionEditorValidationError::SpiceInvalid(reason) => {
+                let key = format!("spice.validation.{reason}");
+                t!(&key).to_string()
+            }
             ConnectionEditorValidationError::PortInvalid => t!("dialog.portInvalid").into(),
             ConnectionEditorValidationError::TelnetKeepAliveIntervalInvalid => {
                 t!("dialog.telnetKeepAliveIntervalInvalid").into()
@@ -186,6 +180,30 @@ impl NyaTermApp {
                 max = "60000"
             )
             .into(),
+            ConnectionEditorValidationError::FtpAuthModeUnsupported => {
+                t!("dialog.ftpAuthModeUnsupported").into()
+            }
+            ConnectionEditorValidationError::FtpPassiveModeInvalid => {
+                t!("dialog.ftpPassiveModeInvalid").into()
+            }
+            ConnectionEditorValidationError::FtpFilenameEncodingInvalid => {
+                t!("dialog.ftpFilenameEncodingInvalid").into()
+            }
+            ConnectionEditorValidationError::FtpSecurityModeInvalid => {
+                t!("dialog.ftpSecurityModeInvalid").into()
+            }
+            ConnectionEditorValidationError::FtpTlsVersionInvalid => {
+                t!("dialog.ftpTlsVersionInvalid").into()
+            }
+            ConnectionEditorValidationError::FtpConnectTimeoutInvalid => t!(
+                "dialog.ftpConnectTimeoutInvalid",
+                min = "1000",
+                max = "120000"
+            )
+            .into(),
+            ConnectionEditorValidationError::SshAgentAuthPolicy => {
+                t!("dialog.sshAgentAuthPolicyInvalid").into()
+            }
             ConnectionEditorValidationError::SshAgentEndpoint(error)
             | ConnectionEditorValidationError::SshAgentForwarding { error, .. } => match error {
                 nyaterm_core::SshAgentEndpointValidationError::Empty => {
@@ -233,8 +251,12 @@ impl NyaTermApp {
         connect_after_save: bool,
     ) -> ConnectionEditorState {
         ConnectionEditorState {
+            et: Default::default(),
+            mosh: Default::default(),
             defaults_mode: false,
             android_usb: false,
+            android_mtp: false,
+            android_unsupported: false,
             android_screen: Default::default(),
             id: None,
             kind: ConnectionKindTab::Ssh,
@@ -248,6 +270,9 @@ impl NyaTermApp {
             icon_auto_detect: true,
             group_id: parent_group_id.filter(|value| !value.trim().is_empty()),
             new_group_name: String::new(),
+            browser_url: String::new(),
+            browser_open_mode: nyaterm_core::browser::BrowserOpenMode::STORED_AUTO.to_string(),
+            browser_allow_invalid_certificates: false,
             pending_group_name: None,
             pending_group_parent_id: None,
             host: String::new(),
@@ -255,10 +280,20 @@ impl NyaTermApp {
             username: "root".to_string(),
             domain: String::new(),
             auth_mode: "password".to_string(),
+            ftp_initial_directory: String::new(),
+            ftp_local_initial_directory: String::new(),
+            ftp_passive_mode: "auto".to_string(),
+            ftp_filename_encoding_mode: "auto".to_string(),
+            ftp_filename_encoding: "UTF-8".to_string(),
+            ftp_ascii_mode: false,
+            ftp_security_mode: "none".to_string(),
+            ftp_tls_version: "auto".to_string(),
+            ftp_connect_timeout_ms: "15000".to_string(),
             rdp_backend: "builtin".to_string(),
             rdp_security: RdpSecuritySettings::default(),
             rdp_display: RdpDisplaySettings::default(),
             rdp_clipboard: RdpClipboardSettings::default(),
+            rdp_redirection: nyaterm_core::RdpRedirectionSettings::default(),
             rdp_reconnect: RdpReconnectSettings::default(),
 
             vnc_security: VncSecuritySettings::default(),
@@ -267,6 +302,7 @@ impl NyaTermApp {
             vnc_reconnect: VncReconnectSettings::default(),
             vnc_shared: true,
             vnc_view_only: false,
+            spice: Default::default(),
             password_source: ConnectionEditorPasswordSource::Ask,
             password_id: None,
             account_id: None,
@@ -290,10 +326,13 @@ impl NyaTermApp {
             agent_forwarding_config: nyaterm_core::SshAgentForwardingConfig::default(),
             agent_allow_all_confirmed: false,
             agent_forwarding_endpoint_index: 0,
+            agent_auth_policy: Default::default(),
+            agent_picker_purpose: Default::default(),
             agent_preview: None,
             agent_preview_loading: false,
             backspace_mode: "del".to_string(),
             encoding: String::new(),
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -359,6 +398,43 @@ impl NyaTermApp {
         }
     }
 
+    /// Resolve whether saving the editor should start the connection.
+    ///
+    /// Explicit entry points (for example the command palette's "create and
+    /// connect") still win, and editing an existing connection never opens it
+    /// just because the preference is on.
+    pub(in crate::features) fn connection_editor_connect_after_save(
+        &self,
+        connection_id: Option<&str>,
+        requested: bool,
+    ) -> bool {
+        requested
+            || (connection_id.is_none() && self.settings.summary().open_new_connection_after_save)
+    }
+
+    pub(super) fn new_preferred_connection_editor_state(
+        &mut self,
+        parent_group_id: Option<String>,
+        connect_after_save: bool,
+        cx: &gpui::App,
+    ) -> ConnectionEditorState {
+        let kind = ConnectionKindTab::editor_types(
+            &self.settings.summary().connection_type_layout,
+            false,
+            &[],
+        )
+        .first()
+        .copied()
+        .unwrap_or(ConnectionKindTab::Ssh);
+        let base = self.new_connection_editor_state(parent_group_id, connect_after_save);
+        let mut editor =
+            crate::features::connections::state::ConnectionFeatureState::prepare_editor_kind(
+                base, kind,
+            );
+        self.apply_default_session_settings(&mut editor, cx);
+        editor
+    }
+
     pub(in crate::features) fn open_connection_editor(
         &mut self,
         connection_id: Option<String>,
@@ -368,6 +444,8 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         self.refresh_connection_auth_catalog(cx);
+        let connect_after_save =
+            self.connection_editor_connect_after_save(connection_id.as_deref(), connect_after_save);
         let editor = if let Some(connection_id) = connection_id {
             let Some(connection) = self
                 .connection_state
@@ -383,15 +461,22 @@ impl NyaTermApp {
             };
             connection_editor_from_saved(connection, connect_after_save)
         } else {
-            let mut editor = self.new_connection_editor_state(parent_group_id, connect_after_save);
-            self.apply_default_session_settings(&mut editor, cx);
-            editor
+            self.new_preferred_connection_editor_state(parent_group_id, connect_after_save, cx)
         };
 
-        if editor.kind == ConnectionKindTab::Adb {
-            self.prepare_android_tracker(cx);
+        let android = editor.kind == ConnectionKindTab::Adb;
+        let mtp = editor.android_mtp;
+        if editor.kind == ConnectionKindTab::Serial {
+            self.request_connection_serial_ports_refresh(cx);
         }
         self.connection_state.begin_editor(editor);
+        if android {
+            if mtp {
+                self.discover_mtp_devices(cx);
+            } else {
+                self.prepare_android_editor_tracker(cx);
+            }
+        }
         self.reconcile_open_editor_password_source();
         if self.security_secrets_locked() {
             self.connection_state.clear_editor_secrets(cx);
@@ -427,6 +512,8 @@ impl NyaTermApp {
         }
         self.connection_state.close_editor();
         self.connection_state.clear_editor_fields();
+        // The tab was what kept discovery (and our adb server) alive.
+        self.sync_android_discovery();
         self.shell
             .set_status(t!("dialog.connectionEditorClosed").to_string());
         cx.notify();
@@ -449,10 +536,16 @@ impl NyaTermApp {
             .unwrap_or(crate::models::ConnectionEditorSection::Network);
         editor.focused_field = ConnectionEditorField::Port;
 
-        if editor.kind == ConnectionKindTab::Adb {
-            self.prepare_android_tracker(cx);
-        }
+        let android = editor.kind == ConnectionKindTab::Adb;
+        let mtp = editor.android_mtp;
         self.connection_state.begin_editor(editor);
+        if android {
+            if mtp {
+                self.discover_mtp_devices(cx);
+            } else {
+                self.prepare_android_editor_tracker(cx);
+            }
+        }
         self.connection_state.build_editor_fields(cx);
         if !self.open_connection_editor_window(cx) {
             let editor_focus = self.connection_state.editor_focus_handle();
@@ -601,9 +694,40 @@ impl NyaTermApp {
         open: bool,
         cx: &mut Context<Self>,
     ) {
+        if open {
+            self.connection_state.set_editor_agent_picker_purpose(
+                crate::models::connections::AgentIdentityPickerPurpose::Forwarding,
+            );
+        }
         if self
             .connection_state
             .set_editor_agent_identity_picker_open(open)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn open_connection_editor_auth_identity_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection_state.set_editor_agent_picker_purpose(
+            crate::models::connections::AgentIdentityPickerPurpose::Authentication,
+        );
+        self.connection_state
+            .set_editor_agent_identity_picker_open(true);
+        self.refresh_connection_editor_agent_preview(cx);
+        cx.notify();
+    }
+
+    pub(in crate::features) fn set_connection_editor_agent_auth_restricted(
+        &mut self,
+        restricted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .set_editor_agent_auth_restricted(restricted)
         {
             cx.notify();
         }
@@ -745,7 +869,10 @@ impl NyaTermApp {
                     .is_some_and(|editor| {
                         matches!(
                             editor.kind,
-                            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                            ConnectionKindTab::Et
+                                | ConnectionKindTab::Mosh
+                                | ConnectionKindTab::Ssh
+                                | ConnectionKindTab::Telnet
                         )
                     }));
         let previous_account = account_selection.then(|| {
@@ -833,7 +960,10 @@ impl NyaTermApp {
         let editor = self.connection_state.active_editor_draft()?;
         if !matches!(
             editor.kind,
-            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+            ConnectionKindTab::Et
+                | ConnectionKindTab::Mosh
+                | ConnectionKindTab::Ssh
+                | ConnectionKindTab::Telnet
         ) {
             return None;
         }
@@ -870,7 +1000,10 @@ impl NyaTermApp {
             return;
         }
         let id = match editor.kind {
-            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet => editor.account_id.clone(),
+            ConnectionKindTab::Et
+            | ConnectionKindTab::Mosh
+            | ConnectionKindTab::Ssh
+            | ConnectionKindTab::Telnet => editor.account_id.clone(),
             _ => editor.password_id.clone(),
         };
         let account = id.as_ref().and_then(|id| {
@@ -1013,6 +1146,10 @@ impl NyaTermApp {
             .connection_state
             .move_editor_agent_endpoint(index, direction)
         {
+            // The fields are keyed by index, so a reorder must rebuild them
+            // rather than rely on the render-time draft mirror.
+            self.connection_state
+                .rebuild_editor_forwarding_endpoint_fields(cx);
             cx.notify();
         }
     }
@@ -1132,18 +1269,26 @@ impl NyaTermApp {
             self.connection_state.sync_editor_fields_from_draft(cx);
             let kind_label = match kind {
                 ConnectionKindTab::Ssh => "SSH",
+                ConnectionKindTab::Et => "ET",
+                ConnectionKindTab::Mosh => "Mosh",
                 ConnectionKindTab::Local => &t!("dialog.localTerminal"),
                 ConnectionKindTab::Telnet => "Telnet",
                 ConnectionKindTab::Serial => &t!("dialog.serial"),
                 ConnectionKindTab::Rdp => "RDP",
                 ConnectionKindTab::Vnc => "VNC",
+                ConnectionKindTab::Spice => "SPICE",
                 ConnectionKindTab::Adb => "Android",
+                ConnectionKindTab::Ftp => "FTP",
+                ConnectionKindTab::Browser => "Browser",
             };
             self.shell
                 .set_status(t!("dialog.connectionTypeChanged", "type" => kind_label));
         }
         if kind == ConnectionKindTab::Adb {
-            self.prepare_android_tracker(cx);
+            self.prepare_android_editor_tracker(cx);
+        } else {
+            // Leaving the Android tab releases the device list's adb server.
+            self.sync_android_discovery();
         }
         cx.notify();
     }
@@ -1232,6 +1377,49 @@ impl NyaTermApp {
         cx.notify();
     }
 
+    pub(in crate::features) fn prompt_connection_editor_custom_drive_path(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from(
+                t!("dialog.rdpCustomDrivePickPrompt").to_string(),
+            )),
+        };
+        let cancelled_status = t!("dialog.rdpCustomDriveSelectionCancelled").to_string();
+        let receiver = cx.prompt_for_paths(options);
+        self.shell
+            .set_status(t!("dialog.rdpCustomDriveSelecting").to_string());
+        cx.spawn(async move |this, cx| {
+            let selected = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(path) = selected {
+                    let path = path.display().to_string();
+                    this.connection_state
+                        .apply_editor_custom_drive_path(path.clone());
+                    this.connection_state.reset_editor_field(
+                        ConnectionEditorField::RdpCustomDrivePath,
+                        &path,
+                        cx,
+                    );
+                    this.shell
+                        .set_status(t!("dialog.rdpCustomDriveSelected", path = path).to_string());
+                } else {
+                    this.shell.set_status(cancelled_status);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(in crate::features) fn toggle_connection_editor_flag(
         &mut self,
         flag: ConnectionEditorToggle,
@@ -1270,7 +1458,6 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.mark_user_activity();
         let keystroke = &event.keystroke;
         if keystroke.modifiers.alt || keystroke.modifiers.function {
             return false;
@@ -1280,6 +1467,9 @@ impl NyaTermApp {
             "escape" => {
                 if self.connection_state.editor_agent_identity_picker_is_open() {
                     self.set_connection_editor_agent_identity_picker_open(false, cx);
+                    self.connection_state
+                        .editor_focus_handle()
+                        .focus(window, cx);
                     return true;
                 }
                 if let Some(overlay) = self.connection_state.editor_credential_overlay() {
@@ -1623,7 +1813,10 @@ impl NyaTermApp {
                                         .is_some_and(|editor| {
                                             matches!(
                                                 editor.kind,
-                                                ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                                                ConnectionKindTab::Et
+                                                    | ConnectionKindTab::Mosh
+                                                    | ConnectionKindTab::Ssh
+                                                    | ConnectionKindTab::Telnet
                                             )
                                         }) {
                                         ConnectionEditorSelect::Account

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use nyaterm_core::models::networktools::NetworkToolsSettings;
 use nyaterm_core::{
     AiSettings, AssetMetadata, ConnectionType, CredentialCrypto, CredentialCryptoError, Group,
     KeywordHighlightConfig, KeywordHighlightImportResult, KeywordHighlightRule,
@@ -22,6 +23,7 @@ use nyaterm_core::{
     validate_ssh_agent_forwarding_config,
 };
 
+mod ai_attachments;
 mod ai_history;
 mod app_settings;
 pub use app_settings::WorkspaceStartupRestore;
@@ -88,6 +90,7 @@ const LEGACY_TEXT_KNOWN_HOSTS: &str = "known_hosts";
 const SETTINGS_DEFAULT: &str = "settings/default";
 const SETTINGS_AI_FIELD: &str = "ai";
 const SETTINGS_TRANSLATION_FIELD: &str = "translation";
+const SETTINGS_NETWORKTOOLS_FIELD: &str = "networktools";
 const SETTINGS_AI_HISTORY: &str = "settings/doc/ai-history";
 const SETTINGS_AI_AUDIT: &str = "settings/doc/ai-audit";
 const SETTINGS_TUNNEL_GROUPS: &str = "settings/doc/tunnel-groups";
@@ -132,6 +135,23 @@ const PROXY_SECRET_PREFIX: &str = "nyaterm-proxy-secret-v4:";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error(transparent)]
+    CredentialResolution(#[from] nyaterm_core::models::credentials::CredentialResolveError),
+    #[error("database is missing: {0}")]
+    MissingDatabase(PathBuf),
+    #[error("database is empty: {0}")]
+    EmptyDatabase(PathBuf),
+    #[error("invalid redb file header: {0}")]
+    InvalidDatabaseHeader(PathBuf),
+    #[error("database is not a regular file: {0}")]
+    NotRegularDatabase(PathBuf),
+    #[error("unsupported NyaTerm database layout: {0}")]
+    UnsupportedDatabaseLayout(PathBuf),
+    #[error("failed to inspect database {path}: {source}")]
+    InspectDatabase {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("failed to create storage directory {path}: {source}")]
     CreateDir {
         path: PathBuf,
@@ -200,13 +220,30 @@ pub enum StorageError {
     CloudSyncLocalChanged,
 }
 
+/// A stored connection record that this build could not deserialize.
+///
+/// Records are reported instead of aborting the whole list load: a single
+/// unknown protocol (for example a `browser` record written by a newer build)
+/// must not make every other connection unreachable. The raw bytes stay in the
+/// database untouched, so the record remains readable by the build that wrote
+/// it and is never rewritten or dropped by this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedConnectionRecord {
+    /// Storage key of the record, without the connection prefix stripped.
+    pub key: String,
+    /// Deserialization failure, for diagnostics only. Never shown verbatim to users.
+    pub error: String,
+}
+
 #[derive(Debug)]
 pub struct ConnectionStore {
     db: Database,
     db_path: PathBuf,
     portable_key_path: Option<PathBuf>,
     completion_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) credential_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     history_retention: std::sync::Mutex<history_retention::RetentionState>,
+    repaired_on_open: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -252,7 +289,9 @@ impl ConnectionStore {
             db_path,
             portable_key_path,
             completion_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            credential_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             history_retention: std::sync::Mutex::new(history_retention::RetentionState::default()),
+            repaired_on_open: false,
         };
         store.ensure_tables()?;
         store.initialize_completion_history()?;
@@ -266,28 +305,71 @@ impl ConnectionStore {
     /// Opens only existing user data. Never initializes a missing/empty file.
     pub fn open_existing(config_dir: &Path) -> Result<Self, StorageError> {
         let path = config_dir.join(DATABASE_FILE);
-        let db = Self::validate_existing_file(&path)?;
-        Self::from_database(db, path, None)
+        let (db, repaired) = Self::validate_existing_file_status(&path)?;
+        let mut store = Self::from_database(db, path, None)?;
+        store.repaired_on_open = repaired;
+        Ok(store)
+    }
+
+    pub fn repaired_on_open(&self) -> bool {
+        self.repaired_on_open
     }
 
     pub(crate) fn validate_existing_file(path: &Path) -> Result<Database, StorageError> {
-        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
-            return Err(StorageError::InvalidData(
-                "existing database is missing or not a regular file".into(),
-            ));
+        Self::validate_existing_file_status(path).map(|(db, _)| db)
+    }
+
+    fn validate_existing_file_status(path: &Path) -> Result<(Database, bool), StorageError> {
+        let metadata = std::fs::symlink_metadata(path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                StorageError::MissingDatabase(path.into())
+            } else {
+                StorageError::InspectDatabase {
+                    path: path.into(),
+                    source,
+                }
+            }
+        })?;
+        if !metadata.is_file() {
+            return Err(StorageError::NotRegularDatabase(path.into()));
         }
-        let mut db = Database::open(path).map_err(|source| StorageError::Open {
+        if metadata.len() == 0 {
+            return Err(StorageError::EmptyDatabase(path.into()));
+        }
+        let db = Database::open(path).map_err(|source| {
+            // redb reports its magic mismatch as I/O InvalidData. Independently
+            // confirm that fixed file marker rather than matching error strings
+            // or treating every I/O/record decoding failure as corruption.
+            if matches!(&source, redb::DatabaseError::Storage(redb::StorageError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData) {
+                use std::io::Read as _;
+                let header = (|| {
+                    let mut file = std::fs::File::open(path)?;
+                    let mut marker = [0u8; 9];
+                    match file.read_exact(&mut marker) {
+                        Ok(()) => Ok(marker != [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A]),
+                        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(true),
+                        Err(error) => Err(error),
+                    }
+                })();
+                match header {
+                    Ok(true) => return StorageError::InvalidDatabaseHeader(path.into()),
+                    Err(source) => return StorageError::InspectDatabase { path: path.into(), source },
+                    Ok(false) => {}
+                }
+            }
+            StorageError::Open { path: path.into(), source }
+        })?;
+        Self::validate_opened_database(db, path)
+    }
+
+    fn validate_opened_database(
+        mut db: Database,
+        path: &Path,
+    ) -> Result<(Database, bool), StorageError> {
+        let repaired = !db.check_integrity().map_err(|source| StorageError::Open {
             path: path.into(),
             source,
         })?;
-        if !db.check_integrity().map_err(|source| StorageError::Open {
-            path: path.into(),
-            source,
-        })? {
-            return Err(StorageError::InvalidData(
-                "database integrity check required repair".into(),
-            ));
-        }
         let txn = db.begin_read()?;
         let tables = txn
             .list_tables()?
@@ -297,9 +379,7 @@ impl ConnectionStore {
             .iter()
             .any(|name| matches!(name.as_str(), "settings" | "connections" | "text_docs"))
         {
-            return Err(StorageError::InvalidData(
-                "unsupported NyaTerm database layout".into(),
-            ));
+            return Err(StorageError::UnsupportedDatabaseLayout(path.into()));
         }
         for definition in [
             GROUPS_TABLE,
@@ -331,7 +411,7 @@ impl ConnectionStore {
             }
         }
         drop(txn);
-        Ok(db)
+        Ok((db, repaired))
     }
 
     /// Content identity excludes redb's mutable allocator/header bookkeeping.
@@ -406,8 +486,19 @@ impl ConnectionStore {
     }
 
     pub fn load_sessions(&self) -> Result<SessionsConfig, StorageError> {
+        Ok(self.load_sessions_with_report()?.0)
+    }
+
+    /// Loads sessions while reporting connection records this build cannot decode.
+    ///
+    /// A newer build may store a protocol this build does not know. Those records
+    /// must not make the rest of the configuration unreachable, so they are
+    /// skipped, reported, and left in the database byte-for-byte.
+    pub fn load_sessions_with_report(
+        &self,
+    ) -> Result<(SessionsConfig, Vec<SkippedConnectionRecord>), StorageError> {
         let groups = self.list_groups()?;
-        let mut connections = self.list_connections()?;
+        let (mut connections, skipped) = self.list_connections_with_report()?;
         self.hydrate_connection_passwords(&mut connections)?;
         let mut custom_icons = self.list_connection_custom_icons()?;
         for connection in &mut connections {
@@ -429,11 +520,14 @@ impl ConnectionStore {
             }
             connection.icon = Some(icon.id);
         }
-        Ok(SessionsConfig {
-            custom_icons,
-            groups,
-            connections,
-        })
+        Ok((
+            SessionsConfig {
+                custom_icons,
+                groups,
+                connections,
+            },
+            skipped,
+        ))
     }
 
     pub fn list_connection_custom_icons(
@@ -712,12 +806,23 @@ impl ConnectionStore {
     }
 
     pub fn list_connections(&self) -> Result<Vec<SavedConnection>, StorageError> {
-        let mut connections = self.list_json_by_prefix(CONNECTIONS_TABLE, CONNECTION_PREFIX)?;
+        Ok(self.list_connections_with_report()?.0)
+    }
+
+    /// Lists connections while reporting records this build cannot decode.
+    ///
+    /// Callers that surface storage health should use this instead of
+    /// [`Self::list_connections`]; the plain variant drops the report.
+    pub fn list_connections_with_report(
+        &self,
+    ) -> Result<(Vec<SavedConnection>, Vec<SkippedConnectionRecord>), StorageError> {
+        let (mut connections, skipped) =
+            self.list_json_by_prefix_tolerant(CONNECTIONS_TABLE, CONNECTION_PREFIX)?;
         for connection in &mut connections {
             migrate_legacy_ssh_agent_settings(connection);
         }
         sort_connections(&mut connections);
-        Ok(connections)
+        Ok((connections, skipped))
     }
 
     pub fn get_connection(
@@ -1066,6 +1171,42 @@ impl ConnectionStore {
         Ok(merged)
     }
 
+    pub fn load_networktools_settings(&self) -> Result<NetworkToolsSettings, StorageError> {
+        let value = self.load_settings_value()?;
+        let settings = value
+            .get(SETTINGS_NETWORKTOOLS_FIELD)
+            .cloned()
+            .map(serde_json::from_value::<NetworkToolsSettings>)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(settings)
+    }
+
+    /// Merge only the known `networktools` fields, leaving unknown keys inside
+    /// the subtree (and every other settings key) untouched.
+    pub fn save_networktools_settings(
+        &self,
+        next: NetworkToolsSettings,
+    ) -> Result<NetworkToolsSettings, StorageError> {
+        next.validate()
+            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+        let mut value = self.load_settings_value()?;
+        let object = value.as_object_mut().ok_or_else(|| {
+            StorageError::InvalidData("settings document must be an object".into())
+        })?;
+        let subtree = object
+            .entry(SETTINGS_NETWORKTOOLS_FIELD)
+            .or_insert_with(|| serde_json::json!({}));
+        if !subtree.is_object() || subtree.get("tftp").is_some_and(|tftp| !tftp.is_object()) {
+            return Err(StorageError::InvalidData(
+                "unsupported networktools settings format".into(),
+            ));
+        }
+        merge_json_objects(subtree, serde_json::to_value(&next)?);
+        self.save_settings_value(&value)?;
+        Ok(next)
+    }
+
     pub fn load_keyword_highlights(&self) -> Result<KeywordHighlightConfig, StorageError> {
         let value = self.load_settings_value()?;
         let rules = json_path(&value, &["terminal", "keyword_highlights"])
@@ -1223,6 +1364,17 @@ impl ConnectionStore {
                 |error| StorageError::InvalidData(format!("AI provider {}: {error}", index + 1)),
             )?;
         }
+        let mut agent_ids = std::collections::HashSet::new();
+        for profile in merged.external_agents.iter().flatten() {
+            profile
+                .validate()
+                .map_err(|message| StorageError::InvalidData(message.into()))?;
+            if !agent_ids.insert(&profile.id) {
+                return Err(StorageError::InvalidData(
+                    "Duplicate Agent profile identity".into(),
+                ));
+            }
+        }
         let encrypted = self.encrypt_ai_settings(merged.clone())?;
         let mut value = self.load_settings_value()?;
         let mut encrypted_value = serde_json::to_value(encrypted)?;
@@ -1341,6 +1493,40 @@ impl ConnectionStore {
             }
         }
         Ok(values)
+    }
+
+    /// Same as [`Self::list_json_by_prefix`] except that undecodable records are
+    /// skipped and reported rather than failing the whole listing.
+    fn list_json_by_prefix_tolerant<T>(
+        &self,
+        definition: TableDefinition<&str, &[u8]>,
+        prefix: &str,
+    ) -> Result<(Vec<T>, Vec<SkippedConnectionRecord>), StorageError>
+    where
+        T: DeserializeOwned,
+    {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(definition) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), Vec::new())),
+            Err(error) => return Err(error.into()),
+        };
+        let mut values = Vec::new();
+        let mut skipped = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            if !key.value().starts_with(prefix) {
+                continue;
+            }
+            match deserialize_json(value.value()) {
+                Ok(decoded) => values.push(decoded),
+                Err(error) => skipped.push(SkippedConnectionRecord {
+                    key: key.value().to_string(),
+                    error: error.to_string(),
+                }),
+            }
+        }
+        Ok((values, skipped))
     }
 
     fn read_json_table<T>(
@@ -1473,6 +1659,16 @@ impl ConnectionStore {
         &self,
         connections: &[SavedConnection],
     ) -> Result<Vec<PreparedConnectionForStorage>, StorageError> {
+        for connection in connections {
+            if let ConnectionType::Et { et, .. } = &connection.config {
+                et.validate()
+                    .map_err(|error| StorageError::InvalidData(error.into()))?;
+            }
+            if let ConnectionType::Mosh { mosh, .. } = &connection.config {
+                mosh.validate()
+                    .map_err(|error| StorageError::InvalidData(error.into()))?;
+            }
+        }
         let crypto = self.credential_crypto()?;
         let master_key_token = if connections
             .iter()
@@ -1582,6 +1778,16 @@ impl ConnectionStore {
         let crypto = self.credential_crypto()?;
         let master_key_token = self.load_master_key_token()?;
         let master_key_token = master_key_token.as_deref();
+        for profile in settings.external_agents.iter_mut().flatten() {
+            for variable in &mut profile.environment {
+                variable.value = decrypt_optional_secret(
+                    &crypto,
+                    master_key_token,
+                    &Some(variable.value.clone()),
+                )?
+                .unwrap_or_default();
+            }
+        }
         settings.proxy.password =
             decrypt_optional_secret(&crypto, master_key_token, &settings.proxy.password)?;
         for profile in &mut settings.provider_profiles {
@@ -1734,6 +1940,13 @@ fn encrypt_ai_settings_secrets(
     crypto: &CredentialCrypto,
     master_key_token: Option<&str>,
 ) -> Result<(), StorageError> {
+    for profile in settings.external_agents.iter_mut().flatten() {
+        for variable in &mut profile.environment {
+            variable.value =
+                encrypt_optional_secret(crypto, master_key_token, &Some(variable.value.clone()))?
+                    .unwrap_or_default();
+        }
+    }
     settings.proxy.password =
         encrypt_optional_secret(crypto, master_key_token, &settings.proxy.password)?;
     for profile in &mut settings.provider_profiles {
@@ -2011,6 +2224,20 @@ fn save_connection_with_clean_indexes_checked_in_txn(
     // Canonicalize legacy fields before every write so input-only aliases are
     // never silently discarded by unrelated updates.
     migrate_legacy_ssh_agent_settings(&mut connection);
+    if let ConnectionType::Ssh {
+        auth_agent_policy, ..
+    }
+    | ConnectionType::Et {
+        auth_agent_policy, ..
+    }
+    | ConnectionType::Mosh {
+        auth_agent_policy, ..
+    } = &connection.config
+    {
+        auth_agent_policy.validate().map_err(|error| {
+            StorageError::InvalidData(format!("invalid SSH Agent login policy: {error:?}"))
+        })?;
+    }
     if validate_agent
         && let ConnectionType::Ssh {
             agent_forwarding_config: Some(config),
@@ -2357,6 +2584,9 @@ fn default_settings_value() -> serde_json::Value {
         },
         "appearance": {
             "theme": "github-dark",
+            "theme_mode": "manual",
+            "light_theme": "github-light",
+            "dark_theme": "github-dark",
             "font_family": "JetBrains Mono",
             "font_size": 16.0
         },
@@ -2443,6 +2673,26 @@ fn set_nested_json_value(
     }
 }
 
+/// Recursively overlay `source` onto `target`. Known fields from the typed
+/// settings replace their values; keys the current build does not know about
+/// survive so a newer build's data is never silently discarded.
+fn merge_json_objects(target: &mut serde_json::Value, source: serde_json::Value) {
+    let (serde_json::Value::Object(target), serde_json::Value::Object(source)) = (target, source)
+    else {
+        return;
+    };
+    for (key, value) in source {
+        match (target.get_mut(&key), value) {
+            (Some(existing), value) if existing.is_object() && value.is_object() => {
+                merge_json_objects(existing, value);
+            }
+            (_, value) => {
+                target.insert(key, value);
+            }
+        }
+    }
+}
+
 fn padded_i64(value: i64) -> String {
     let shifted = i128::from(value) - i128::from(i64::MIN);
     format!("{shifted:020}")
@@ -2509,5 +2759,7 @@ fn current_time_ms() -> u64 {
 
 #[cfg(test)]
 mod connection_delete_tests;
+#[cfg(test)]
+mod connection_tolerance_tests;
 #[cfg(test)]
 mod tests;

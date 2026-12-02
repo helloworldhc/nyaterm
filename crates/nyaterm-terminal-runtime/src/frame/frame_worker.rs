@@ -37,10 +37,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub struct TerminalFrameSession {
+    prediction: Option<std::sync::Arc<nyaterm_terminal::prediction::TerminalPrediction>>,
+    mosh_sequence: u64,
     pub(super) screen: TerminalScreen,
     pub(super) output_decoder: TerminalOutputDecoder,
     pub(super) recording_decoder: TerminalOutputDecoder,
     pub(super) revision: u64,
+    pub(super) layout_generation: super::frame_pipeline::TerminalLayoutGeneration,
+    find_viewport: usize,
     /// When false, output frames omit full viewport_snapshot (hidden tabs).
     pub(super) include_live_snapshot: bool,
     pub(super) action_link_cache: Option<TerminalFrameActionLinks>,
@@ -57,6 +61,14 @@ impl std::fmt::Debug for TerminalFrameSession {
 }
 
 impl TerminalFrameSession {
+    fn with_prediction(
+        &self,
+        mut snapshot: std::sync::Arc<nyaterm_terminal::TerminalSnapshot>,
+    ) -> std::sync::Arc<nyaterm_terminal::TerminalSnapshot> {
+        std::sync::Arc::make_mut(&mut snapshot).prediction = self.prediction.clone();
+        snapshot
+    }
+
     pub(super) fn new(encoding: &str, scrollback_limit: usize) -> Self {
         let mut screen = TerminalScreen::default();
         if let Err(error) = screen.set_encoding(encoding) {
@@ -73,9 +85,13 @@ impl TerminalFrameSession {
         }
         Self {
             screen,
+            prediction: None,
+            mosh_sequence: 0,
             output_decoder,
             recording_decoder,
             revision: 0,
+            layout_generation: Default::default(),
+            find_viewport: 0,
             // New sessions start high-priority until UI reports visibility.
             include_live_snapshot: true,
             action_link_cache: None,
@@ -96,6 +112,9 @@ impl TerminalFrameSession {
     }
 
     pub(super) fn reset_reconnect_stream(&mut self, encoding: &str, scrollback_limit: usize) {
+        self.screen.retire_local_progress();
+        self.prediction = None;
+        self.mosh_sequence = 0;
         self.screen.reset_stream_state();
         self.screen.reset_session_input_protocols();
         self.output_decoder.reset_decoder();
@@ -107,8 +126,11 @@ impl TerminalFrameSession {
 
     pub(super) fn seed(&mut self, output: String, encoding: &str, scrollback_limit: usize) {
         let palette = self.screen.color_palette();
+        let ignore_alternate_screen = self.screen.ignores_alternate_screen();
         self.screen = TerminalScreen::default();
         self.screen.set_color_palette(palette);
+        self.screen
+            .set_ignore_alternate_screen(ignore_alternate_screen);
         self.screen.advance(output.as_bytes());
         if let Err(error) = self.screen.set_encoding(encoding) {
             tracing::warn!(%error, "terminal encoding configuration rejected");
@@ -142,9 +164,10 @@ impl TerminalFrameSession {
         let (snapshot, snapshot_duration, snapshot_stats) =
             terminal_frame_snapshot_with_scroll_window_and_stats(&self.screen, 0, false);
         TerminalFrameSnapshotEvent {
+            layout_generation: self.layout_generation,
             session_id,
             offset: 0,
-            snapshot,
+            snapshot: self.with_prediction(snapshot),
             action_links: None,
             revision: self.revision,
             purpose: TerminalFrameSnapshotPurpose::Paint,
@@ -155,7 +178,6 @@ impl TerminalFrameSession {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn process_output(
         &mut self,
         session_id: String,
@@ -214,10 +236,11 @@ impl TerminalFrameSession {
             (None, Duration::ZERO, TerminalSnapshotBuildStats::default())
         };
         TerminalFrameOutputEvent {
+            layout_generation: self.layout_generation,
             session_id,
             visible_text: batch.visible_text,
             recording_text_bytes: batch.recording_text_bytes,
-            snapshot,
+            snapshot: snapshot.map(|value| self.with_prediction(value)),
             action_links: None,
             protocol_state,
             effects: batch.effects,
@@ -273,9 +296,10 @@ impl TerminalFrameSession {
             self.action_link_cache.clone_from(&action_links);
         }
         TerminalFrameSnapshotEvent {
+            layout_generation: self.layout_generation,
             session_id,
             offset: snapshot.display_offset,
-            snapshot,
+            snapshot: self.with_prediction(snapshot),
             action_links,
             revision: self.revision,
             purpose,
@@ -307,7 +331,7 @@ impl TerminalFrameSession {
         } = purpose
         {
             let visible_query = TerminalSearchQuery {
-                limit: key.limit.saturating_add(1),
+                limit: usize::MAX,
                 ..query
             };
             let occurrences = self
@@ -318,10 +342,27 @@ impl TerminalFrameSession {
                     TerminalSearchRangeMode::Intersects,
                 )
                 .map_err(|error| error.to_string());
+            let overflow = occurrences
+                .as_ref()
+                .ok()
+                .filter(|hits| hits.len() > key.limit)
+                .map(|hits| {
+                    hits.iter()
+                        .flat_map(|hit| &hit.segments)
+                        .filter(|seg| (absolute_start..absolute_end).contains(&seg.line_index))
+                        .map(|seg| nyaterm_terminal::search::TerminalBufferMatch {
+                            line_index: seg.line_index,
+                            start_col: seg.start_col,
+                            end_col: seg.end_col,
+                        })
+                        .collect::<std::sync::Arc<[_]>>()
+                });
+            let mut result = TerminalFrameSearchResult::new_find(key, self.revision, occurrences);
+            result.viewport_highlights = overflow;
             return TerminalFrameSearchEvent {
                 session_id,
                 purpose,
-                result: TerminalFrameSearchResult::new_find(key, self.revision, occurrences),
+                result,
                 process_duration: started_at.elapsed(),
             };
         }
@@ -456,6 +497,8 @@ pub(super) fn run_terminal_frame_processor(
     let mut sessions: HashMap<String, TerminalFrameSession> = HashMap::new();
     let mut color_palette = TerminalColorPalette::default();
     let mut logical_line_snapshots = false;
+    let mut layout_generation = super::frame_pipeline::TerminalLayoutGeneration::default();
+    let mut ignore_alternate_screen = false;
     let mut rekeyed_old_ids: HashSet<String> = HashSet::new();
     let mut rekeyed_old_order = VecDeque::new();
     // Sessions that should include full live viewport snapshots on every output.
@@ -464,6 +507,7 @@ pub(super) fn run_terminal_frame_processor(
     let mut snapshot_priority: HashSet<String> = HashSet::new();
     let mut priority_initialized = false;
     let mut pending_commands = VecDeque::new();
+    let mut commands_since_find = 0usize;
     let mut find_search_jobs = VecDeque::new();
     let mut selected_occurrence_search_jobs = VecDeque::new();
     loop {
@@ -475,6 +519,20 @@ pub(super) fn run_terminal_frame_processor(
             command = command_rx.recv();
             if command.is_none() {
                 break;
+            }
+        }
+        if command.is_some() && !find_search_jobs.is_empty() {
+            commands_since_find += 1;
+            if commands_since_find >= 8 {
+                commands_since_find = 0;
+                if let Some(event) =
+                    process_next_find_search_chunk(&mut find_search_jobs, &sessions)
+                {
+                    push_terminal_frame_worker_event(
+                        &event_queue,
+                        TerminalFrameEvent::Search(event),
+                    );
+                }
             }
         }
         let Some(command) = command else {
@@ -515,9 +573,21 @@ pub(super) fn run_terminal_frame_processor(
                 }
             }
 
-            TerminalFrameCommand::SetLogicalLineSnapshots { enabled } => {
+            TerminalFrameCommand::SetIgnoreAlternateScreen { enabled } => {
+                ignore_alternate_screen = enabled;
+                for session in sessions.values_mut() {
+                    session.screen.set_ignore_alternate_screen(enabled);
+                }
+            }
+
+            TerminalFrameCommand::SetLogicalLineSnapshots {
+                enabled,
+                generation,
+            } => {
+                layout_generation = generation;
                 logical_line_snapshots = enabled;
                 for (session_id, session) in &mut sessions {
+                    session.layout_generation = generation;
                     session.screen.set_logical_line_snapshots(enabled);
                     session.revision = session.revision.saturating_add(1);
                     session.action_link_cache = None;
@@ -552,6 +622,10 @@ pub(super) fn run_terminal_frame_processor(
                 session
                     .screen
                     .set_logical_line_snapshots(logical_line_snapshots);
+                session.layout_generation = layout_generation;
+                session
+                    .screen
+                    .set_ignore_alternate_screen(ignore_alternate_screen);
                 session.include_live_snapshot = include;
             }
             TerminalFrameCommand::SeedSession {
@@ -574,10 +648,17 @@ pub(super) fn run_terminal_frame_processor(
                     .entry(session_id.clone())
                     .or_insert_with(|| TerminalFrameSession::new(&encoding, scrollback_limit));
                 session.screen.set_color_palette(color_palette);
+                session
+                    .screen
+                    .set_ignore_alternate_screen(ignore_alternate_screen);
                 session.seed(output, &encoding, scrollback_limit);
                 session
                     .screen
                     .set_logical_line_snapshots(logical_line_snapshots);
+                session.layout_generation = layout_generation;
+                session
+                    .screen
+                    .set_ignore_alternate_screen(ignore_alternate_screen);
                 session.include_live_snapshot = include;
             }
             TerminalFrameCommand::RemoveSession { session_id } => {
@@ -621,6 +702,20 @@ pub(super) fn run_terminal_frame_processor(
                     session.action_link_cache = None;
                     let event = session.resized_live_snapshot_event(session_id, started_at);
                     push_event(&event_queue, TerminalFrameEvent::Snapshot(event));
+                }
+            }
+            TerminalFrameCommand::LocalProgress {
+                session_id,
+                command,
+            } => {
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    let started_at = Instant::now();
+                    if session.screen.apply_local_progress(*command) {
+                        session.revision = session.revision.saturating_add(1);
+                        session.action_link_cache = None;
+                        let event = session.resized_live_snapshot_event(session_id, started_at);
+                        push_event(&event_queue, TerminalFrameEvent::Snapshot(event));
+                    }
                 }
             }
             TerminalFrameCommand::SystemRecording { session_id, text } => {
@@ -690,11 +785,14 @@ pub(super) fn run_terminal_frame_processor(
             TerminalFrameCommand::CommandInput {
                 session_id,
                 fallback,
+                input_activity,
             } => {
                 if let Some(session) = sessions.get_mut(&session_id) {
-                    let changed = session.screen.reset_command_navigation();
-                    if let Some(anchor) = fallback {
-                        session.screen.record_fallback_command_at(anchor);
+                    let mut changed = session.screen.reset_command_navigation();
+                    if let Some(submission) = fallback {
+                        changed |= session.screen.note_command_submission(submission);
+                    } else if input_activity {
+                        session.screen.note_command_input_activity();
                     }
                     if changed {
                         session.revision = session.revision.saturating_add(1);
@@ -784,11 +882,54 @@ pub(super) fn run_terminal_frame_processor(
                     session
                         .screen
                         .set_logical_line_snapshots(logical_line_snapshots);
+                    session.layout_generation = layout_generation;
+                    session
+                        .screen
+                        .set_ignore_alternate_screen(ignore_alternate_screen);
                     session.include_live_snapshot = terminal_frame_live_snapshot_enabled(
                         !priority_initialized || snapshot_priority.contains(&session_id),
                     );
                     sessions.insert(session_id, session);
                 }
+            }
+            TerminalFrameCommand::MoshFrame {
+                session_id,
+                frame,
+                scrollback_limit,
+            } => {
+                if rekeyed_old_ids.contains(&session_id) {
+                    continue;
+                }
+                let session = sessions
+                    .entry(session_id.clone())
+                    .or_insert_with(|| TerminalFrameSession::new("UTF-8", scrollback_limit));
+                if frame.sequence <= session.mosh_sequence {
+                    continue;
+                }
+                if let Some(stale) = cancel_selected_occurrence_search_job_for_session(
+                    &mut selected_occurrence_search_jobs,
+                    &session_id,
+                    "selected occurrence search was cancelled by terminal output",
+                ) {
+                    push_event(&event_queue, TerminalFrameEvent::Search(stale));
+                }
+                session.mosh_sequence = frame.sequence;
+                session.screen.set_color_palette(color_palette);
+                session.screen.set_ignore_alternate_screen(false);
+                session.screen.set_logical_line_snapshots(false);
+                session.layout_generation = layout_generation;
+                session.include_live_snapshot =
+                    !priority_initialized || snapshot_priority.contains(&session_id);
+                session.resize(frame.cols, frame.rows);
+                session.prediction = Some(frame.prediction);
+                let event = session.process_output(
+                    session_id,
+                    frame.data,
+                    "UTF-8".into(),
+                    scrollback_limit,
+                    &recording_writer,
+                );
+                push_event(&event_queue, TerminalFrameEvent::Output(event));
             }
             TerminalFrameCommand::ResizeSession {
                 session_id,
@@ -804,6 +945,7 @@ pub(super) fn run_terminal_frame_processor(
                 }
                 if let Some(session) = sessions.get_mut(&session_id) {
                     let started_at = Instant::now();
+                    session.prediction = None;
                     session.resize(cols, rows);
                     let event = session.resized_live_snapshot_event(session_id, started_at);
                     push_event(&event_queue, TerminalFrameEvent::Snapshot(event));
@@ -835,6 +977,10 @@ pub(super) fn run_terminal_frame_processor(
                 session
                     .screen
                     .set_logical_line_snapshots(logical_line_snapshots);
+                session.layout_generation = layout_generation;
+                session
+                    .screen
+                    .set_ignore_alternate_screen(ignore_alternate_screen);
                 session.include_live_snapshot = include_live_snapshot;
                 process_terminal_frame_output_burst(
                     &command_rx,
@@ -895,8 +1041,18 @@ pub(super) fn run_terminal_frame_processor(
             } => {
                 if let Some(session) = sessions.get_mut(&session_id) {
                     if purpose == TerminalFrameSearchPurpose::Find {
-                        find_search_jobs.clear();
-                        find_search_jobs.push_back(FindSearchJob::new(session_id, key, session));
+                        if !find_search_jobs
+                            .iter()
+                            .any(|job| job.session_id == session_id && job.key == key)
+                        {
+                            find_search_jobs.retain(|job| job.session_id != session_id);
+                            find_search_jobs.push_back(FindSearchJob::from_anchor(
+                                session_id,
+                                key,
+                                session,
+                                session.find_viewport,
+                            ));
+                        }
                     } else if purpose == TerminalFrameSearchPurpose::SelectedOccurrence {
                         let job = SelectedOccurrenceSearchJob::new(session_id, key, session);
                         if let Some(stale) = replace_selected_occurrence_search_job(
@@ -906,9 +1062,12 @@ pub(super) fn run_terminal_frame_processor(
                             push_event(&event_queue, TerminalFrameEvent::Search(stale));
                         }
                     } else {
-                        if matches!(purpose, TerminalFrameSearchPurpose::FindVisible { .. }) {
+                        if let TerminalFrameSearchPurpose::FindVisible { absolute_start, .. } =
+                            purpose
+                        {
+                            session.find_viewport = absolute_start;
                             find_search_jobs
-                                .retain(|job| job.session_id == session_id && job.key == key);
+                                .retain(|job| job.session_id != session_id || job.key == key);
                         }
                         let event = session.search_event(session_id, purpose, key);
                         push_event(&event_queue, TerminalFrameEvent::Search(event));

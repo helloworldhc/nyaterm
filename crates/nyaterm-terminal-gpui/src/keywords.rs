@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use nyaterm_core::ResolvedKeywordHighlightRule;
+use nyaterm_core::{KeywordHighlightScope, ResolvedKeywordHighlightRule};
 use nyaterm_terminal::{TerminalSnapshot, TerminalSnapshotRow, terminal_cell_col_for_byte_index};
 
 use crate::element::{TerminalBufferMatch, TerminalSearchFlags};
+use crate::keywords::matching::keyword_pattern_source;
 use crate::semantic::{SemanticContext, SemanticHighlighter, extend_region, fallback_prompt};
 use crate::types::{TerminalHighlightSpan, TerminalKeywordRange};
 use nyaterm_core::keyword_highlight_presets::builtin_keyword_matcher;
@@ -19,6 +20,7 @@ pub(super) type CompiledKeywordRules = Vec<CompiledKeywordRule>;
 pub(super) struct CompiledKeywordRule {
     pub(super) regex: regex::Regex,
     pub(super) color: u32,
+    pub(super) background: Option<u32>,
     pub(super) priority: usize,
 }
 
@@ -26,6 +28,8 @@ pub(super) struct CompiledKeywordRule {
 struct CompiledLiteralKeywordRule {
     pattern: String,
     color: u32,
+    /// The background of the rule this pattern belongs to.
+    background: Option<u32>,
     priority: usize,
 }
 
@@ -45,12 +49,38 @@ impl Default for TerminalKeywordHighlightConfig {
     }
 }
 
-pub struct TerminalKeywordHighlighter {
-    config: TerminalKeywordHighlightConfig,
-    rules_key: u64,
+/// The compiled rules of one layer.
+///
+/// The layers never compete inside the matcher: a session rule and a global
+/// rule are compiled separately so that every layer keeps its own
+/// leftmost-longest scan. Which layer owns a piece of text is decided later,
+/// when the layers are laid over each other.
+#[derive(Debug, Default)]
+pub(super) struct CompiledKeywordLayer {
     regex_rules: CompiledKeywordRules,
     literal_rules: Vec<CompiledLiteralKeywordRule>,
     literal_automaton: Option<AhoCorasick>,
+    unicode_literal_rules: OnceLock<CompiledKeywordRules>,
+}
+
+impl CompiledKeywordLayer {
+    fn is_empty(&self) -> bool {
+        self.regex_rules.is_empty() && self.literal_rules.is_empty()
+    }
+}
+
+/// The compiled rules of every user layer, one automaton per layer.
+#[derive(Debug, Default)]
+struct CompiledKeywordLayers {
+    session: CompiledKeywordLayer,
+    global: CompiledKeywordLayer,
+}
+
+pub struct TerminalKeywordHighlighter {
+    config: TerminalKeywordHighlightConfig,
+    rules_key: u64,
+    session: CompiledKeywordLayer,
+    global: CompiledKeywordLayer,
     semantic: SemanticHighlighter,
 }
 
@@ -957,8 +987,8 @@ fn terminal_keyword_ranges_for_wrapped_group(
     let row_count = rows.end.saturating_sub(rows.start);
     let mut row_ranges = vec![Vec::new(); row_count];
     if row_count == 0
-        || (highlighter.regex_rules.is_empty()
-            && highlighter.literal_rules.is_empty()
+        || (highlighter.session.is_empty()
+            && highlighter.global.is_empty()
             && highlighter.semantic.is_empty())
     {
         return row_ranges;
@@ -1041,7 +1071,7 @@ fn terminal_keyword_ranges_for_wrapped_group(
     let matches = keyword_matches_with_context(&line, highlighter, &context);
     let match_duration = match_started.elapsed();
     let range_map_started = Instant::now();
-    for (start, end, color) in matches {
+    for (start, end, color, background) in matches {
         if start >= end || end > line.len() {
             continue;
         }
@@ -1054,6 +1084,7 @@ fn terminal_keyword_ranges_for_wrapped_group(
             if let Some(ranges) = row_ranges.get_mut(row_idx) {
                 if let Some(previous) = ranges.last_mut()
                     && previous.color == color
+                    && previous.background == background
                     && previous.end_col >= cell.start_col
                 {
                     previous.end_col = previous.end_col.max(cell.end_col);
@@ -1063,6 +1094,7 @@ fn terminal_keyword_ranges_for_wrapped_group(
                     start_col: cell.start_col,
                     end_col: cell.end_col,
                     color,
+                    background,
                 });
             }
         }
@@ -1090,15 +1122,21 @@ fn keyword_matches_highlighter(
     highlighter: &TerminalKeywordHighlighter,
 ) -> Vec<(usize, usize, u32)> {
     keyword_matches_with_context(line, highlighter, &SemanticContext::default())
+        .into_iter()
+        .map(|(start, end, color, _)| (start, end, color))
+        .collect()
 }
 
 fn keyword_matches_with_context(
     line: &str,
     highlighter: &TerminalKeywordHighlighter,
     context: &SemanticContext,
-) -> Vec<(usize, usize, u32)> {
-    let user_matches = user_keyword_matches(line, highlighter);
-    highlighter.semantic.ranges(line, context, &user_matches)
+) -> Vec<(usize, usize, u32, Option<u32>)> {
+    let session = keyword_layer_matches(line, &highlighter.session);
+    let global = keyword_layer_matches(line, &highlighter.global);
+    highlighter
+        .semantic
+        .ranges_with_background(line, context, &session, &global)
 }
 
 fn row_semantic_key(row: &TerminalSnapshotRow) -> u64 {
@@ -1113,39 +1151,79 @@ fn row_semantic_key(row: &TerminalSnapshotRow) -> u64 {
     hasher.finish()
 }
 
-fn user_keyword_matches(
+/// Match one layer of the user rules against a line.
+///
+/// Every layer runs its own leftmost-longest scan, so a global pattern can
+/// never hide a session pattern that starts at the same place. Which layer
+/// wins a contested range is decided when the layers are laid over each other.
+fn keyword_layer_matches(
     line: &str,
-    highlighter: &TerminalKeywordHighlighter,
-) -> Vec<(usize, usize, u32)> {
-    if line.is_empty()
-        || (highlighter.regex_rules.is_empty() && highlighter.literal_rules.is_empty())
-    {
+    layer: &CompiledKeywordLayer,
+) -> Vec<(usize, usize, u32, Option<u32>)> {
+    if line.is_empty() || layer.is_empty() {
         return Vec::new();
     }
 
-    let mut regex_pending = highlighter
-        .regex_rules
-        .iter()
+    // ASCII literals can also match Unicode case-fold equivalents (K/K and
+    // S/ſ). Other Unicode output (e.g. Chinese logs containing ASCII keywords)
+    // still uses the automaton. Compile the fallback only on the first row
+    // containing one of these equivalents, then reuse it with the layer.
+    let unicode_rules = if layer.literal_rules.is_empty() || !line.contains(['K', 'ſ']) {
+        &[][..]
+    } else {
+        layer
+            .unicode_literal_rules
+            .get_or_init(|| {
+                layer
+                    .literal_rules
+                    .iter()
+                    .filter(|rule| {
+                        rule.pattern
+                            .bytes()
+                            .any(|byte| matches!(byte, b'k' | b'K' | b's' | b'S'))
+                    })
+                    .filter_map(|rule| {
+                        regex::Regex::new(&keyword_pattern_source(
+                            &rule.pattern,
+                            false,
+                            false,
+                            false,
+                        ))
+                        .ok()
+                        .map(|regex| CompiledKeywordRule {
+                            regex,
+                            color: rule.color,
+                            background: rule.background,
+                            priority: rule.priority,
+                        })
+                    })
+                    .collect()
+            })
+            .as_slice()
+    };
+    let regex_rules = || layer.regex_rules.iter().chain(unicode_rules);
+    let mut regex_pending = regex_rules()
         .map(|rule| pending_regex_match(rule, line, 0))
         .collect::<Vec<_>>();
     let mut matches = Vec::new();
     let mut cursor = 0usize;
     loop {
-        for (rule, pending) in highlighter.regex_rules.iter().zip(&mut regex_pending) {
+        for (rule, pending) in regex_rules().zip(&mut regex_pending) {
             if pending.is_some_and(|candidate| candidate.start < cursor) {
                 *pending = pending_regex_match(rule, line, cursor);
             }
         }
-        let literal = highlighter
+        let literal = layer
             .literal_automaton
             .as_ref()
             .and_then(|automaton| automaton.find(&line[cursor..]))
             .and_then(|found| {
-                let rule = highlighter.literal_rules.get(found.pattern().as_usize())?;
+                let rule = layer.literal_rules.get(found.pattern().as_usize())?;
                 Some(PendingKeywordMatch {
                     start: cursor.saturating_add(found.start()),
                     end: cursor.saturating_add(found.end()),
                     color: rule.color,
+                    background: rule.background,
                     priority: rule.priority,
                 })
             });
@@ -1164,7 +1242,7 @@ fn user_keyword_matches(
         let Some(best) = best else {
             break;
         };
-        matches.push((best.start, best.end, best.color));
+        matches.push((best.start, best.end, best.color, best.background));
         cursor = best.end;
         if cursor >= line.len() {
             break;
@@ -1182,6 +1260,7 @@ fn pending_regex_match(
         start,
         end,
         color: rule.color,
+        background: rule.background,
         priority: rule.priority,
     })
 }
@@ -1189,7 +1268,7 @@ fn pending_regex_match(
 pub(super) fn keyword_matches_compiled(
     line: &str,
     compiled: &[CompiledKeywordRule],
-) -> Vec<(usize, usize, u32)> {
+) -> Vec<(usize, usize, u32, Option<u32>)> {
     let mut pending = compiled
         .iter()
         .map(|rule| {
@@ -1198,6 +1277,7 @@ pub(super) fn keyword_matches_compiled(
                     start,
                     end,
                     color: rule.color,
+                    background: rule.background,
                     priority: rule.priority,
                 }
             })
@@ -1215,6 +1295,7 @@ pub(super) fn keyword_matches_compiled(
                             start,
                             end,
                             color: rule.color,
+                            background: rule.background,
                             priority: rule.priority,
                         }
                     });
@@ -1238,7 +1319,7 @@ pub(super) fn keyword_matches_compiled(
 
         debug_assert!(best.start >= cursor);
         debug_assert!(best.end > best.start);
-        matches.push((best.start, best.end, best.color));
+        matches.push((best.start, best.end, best.color, best.background));
         cursor = best.end;
         if cursor >= line.len() {
             break;
@@ -1253,6 +1334,10 @@ struct PendingKeywordMatch {
     start: usize,
     end: usize,
     color: u32,
+    /// The background of the rule that matched. The paint needs the background
+    /// of the rule itself: two rules can share a text colour and then a
+    /// colour keyed lookup hands the wrong background to one of them.
+    background: Option<u32>,
     priority: usize,
 }
 
@@ -1297,13 +1382,12 @@ pub fn compile_terminal_keyword_highlighter(
     rules: &[ResolvedKeywordHighlightRule],
     config: TerminalKeywordHighlightConfig,
 ) -> TerminalKeywordHighlighter {
-    let (regex_rules, literal_rules, literal_automaton) = compile_keyword_rule_sets(rules);
+    let layers = compile_keyword_rule_sets(rules);
     TerminalKeywordHighlighter {
         config,
         rules_key: terminal_keyword_highlight_config_key(rules, config),
-        regex_rules,
-        literal_rules,
-        literal_automaton,
+        session: layers.session,
+        global: layers.global,
         semantic: SemanticHighlighter::compile(rules, config),
     }
 }
@@ -1328,12 +1412,40 @@ pub fn terminal_keyword_rules_key(rules: &[ResolvedKeywordHighlightRule]) -> u64
     let mut hasher = DefaultHasher::new();
     for rule in rules {
         rule.id.hash(&mut hasher);
-        rule.name.hash(&mut hasher);
         rule.patterns.hash(&mut hasher);
         rule.color.hash(&mut hasher);
+        rule.background.hash(&mut hasher);
         rule.enabled.hash(&mut hasher);
+        // The matching options change what the patterns match, so they belong
+        // into the cache key.
+        rule.case_sensitive.hash(&mut hasher);
+        rule.whole_word.hash(&mut hasher);
+        rule.use_regex.hash(&mut hasher);
+        // The scope decides which layer owns a range, so a rule that changes
+        // layer has to invalidate the cached rows.
+        rule.scope.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// Names are editor metadata; changing them must retain compiled matchers and
+/// ready rows, including work already running against the previous projection.
+pub fn terminal_keyword_rules_equal_for_paint(
+    left: &[ResolvedKeywordHighlightRule],
+    right: &[ResolvedKeywordHighlightRule],
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.id == right.id
+                && left.patterns == right.patterns
+                && left.color == right.color
+                && left.background == right.background
+                && left.enabled == right.enabled
+                && left.case_sensitive == right.case_sensitive
+                && left.whole_word == right.whole_word
+                && left.use_regex == right.use_regex
+                && left.scope == right.scope
+        })
 }
 
 pub(super) fn keyword_highlight_spans_compiled(
@@ -1371,7 +1483,7 @@ pub(super) fn keyword_highlight_spans_compiled(
 
     let mut spans = Vec::new();
     let mut cursor = 0;
-    for (start, end, color) in matches {
+    for (start, end, color, background) in matches {
         if start > cursor {
             spans.push(TerminalHighlightSpan {
                 text: line[cursor..start].to_string(),
@@ -1388,7 +1500,7 @@ pub(super) fn keyword_highlight_spans_compiled(
         spans.push(TerminalHighlightSpan {
             text: line[start..end].to_string(),
             color: Some(color),
-            bg: None,
+            bg: background,
             keyword: true,
             underline: false,
             strikeout: false,
@@ -1421,20 +1533,40 @@ pub(super) fn compile_keyword_rules(
     compile_keyword_rules_with_filter(rules, |_| true)
 }
 
-fn compile_keyword_rule_sets(
-    rules: &[ResolvedKeywordHighlightRule],
-) -> (
-    CompiledKeywordRules,
-    Vec<CompiledLiteralKeywordRule>,
-    Option<AhoCorasick>,
-) {
+/// Compile the user rules of every layer separately.
+///
+/// Each layer gets its own automaton. A single leftmost-longest automaton
+/// would let a longer global pattern shadow a session pattern that starts at
+/// the same place, which is exactly the conflict the layers exist to resolve.
+fn compile_keyword_rule_sets(rules: &[ResolvedKeywordHighlightRule]) -> CompiledKeywordLayers {
+    let mut session = Vec::new();
+    let mut global = Vec::new();
+    for rule in rules {
+        match rule.scope {
+            KeywordHighlightScope::Session => session.push(rule),
+            KeywordHighlightScope::Global => global.push(rule),
+            // The built-in rules are painted by the semantic pipeline, which is
+            // the lowest layer by construction.
+            KeywordHighlightScope::System => {}
+        }
+    }
+    CompiledKeywordLayers {
+        session: compile_keyword_layer(&session),
+        global: compile_keyword_layer(&global),
+    }
+}
+
+fn compile_keyword_layer(rules: &[&ResolvedKeywordHighlightRule]) -> CompiledKeywordLayer {
     let mut regex_rules = Vec::new();
     let mut literal_rules = Vec::new();
-    for rule in rules
+    for (priority, rule) in rules
         .iter()
+        .copied()
         .filter(|rule| rule.enabled && builtin_keyword_matcher(&rule.id).is_none())
+        .enumerate()
     {
         let color = parse_hex_rgb(&rule.color).unwrap_or(0x79c0ff);
+        let background = rule.background.as_deref().and_then(parse_hex_rgb);
         let alts = rule
             .patterns
             .iter()
@@ -1445,19 +1577,31 @@ fn compile_keyword_rule_sets(
         if alts.is_empty() {
             continue;
         }
-        let priority = regex_rules.len().saturating_add(literal_rules.len());
-        if alts
-            .iter()
-            .all(|pattern| is_literal_keyword_pattern(pattern))
-        {
-            literal_rules.extend(alts.into_iter().map(|pattern| CompiledLiteralKeywordRule {
-                pattern,
-                color,
-                priority,
-            }));
-            continue;
+        let mut regex_alts = Vec::new();
+        for pattern in alts {
+            let literal = (!rule.case_sensitive && !rule.whole_word)
+                .then(|| literal_keyword_pattern(&pattern, rule.use_regex))
+                .flatten()
+                .filter(|literal| literal.is_ascii());
+            if let Some(pattern) = literal {
+                literal_rules.push(CompiledLiteralKeywordRule {
+                    pattern,
+                    color,
+                    background,
+                    priority,
+                });
+            } else {
+                regex_alts.push(pattern);
+            }
         }
-        compile_keyword_regex_alternatives(alts, color, priority, &mut regex_rules);
+        compile_keyword_regex_alternatives(
+            regex_alts,
+            color,
+            background,
+            priority,
+            rule,
+            &mut regex_rules,
+        );
     }
     literal_rules.sort_by(|left, right| {
         right
@@ -1479,7 +1623,12 @@ fn compile_keyword_rule_sets(
                 .ok()
         })
         .flatten();
-    (regex_rules, literal_rules, literal_automaton)
+    CompiledKeywordLayer {
+        regex_rules,
+        literal_rules,
+        literal_automaton,
+        unicode_literal_rules: OnceLock::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1490,6 +1639,7 @@ fn compile_keyword_rules_with_filter(
     let mut compiled = Vec::new();
     for rule in rules.iter().filter(|rule| rule.enabled) {
         let color = parse_hex_rgb(&rule.color).unwrap_or(0x79c0ff);
+        let background = rule.background.as_deref().and_then(parse_hex_rgb);
         let alts = rule
             .patterns
             .iter()
@@ -1504,7 +1654,7 @@ fn compile_keyword_rules_with_filter(
             continue;
         }
         let priority = compiled.len();
-        compile_keyword_regex_alternatives(alts, color, priority, &mut compiled);
+        compile_keyword_regex_alternatives(alts, color, background, priority, rule, &mut compiled);
     }
     compiled
 }
@@ -1512,60 +1662,72 @@ fn compile_keyword_rules_with_filter(
 fn compile_keyword_regex_alternatives(
     alts: Vec<String>,
     color: u32,
+    background: Option<u32>,
     priority: usize,
+    rule: &ResolvedKeywordHighlightRule,
     out: &mut CompiledKeywordRules,
 ) {
-    let combined = if alts.len() == 1 {
-        alts[0].clone()
-    } else {
-        alts.iter()
-            .map(|p| format!("(?:{p})"))
-            .collect::<Vec<_>>()
-            .join("|")
-    };
-    let pattern = keyword_pattern_with_default_case(&combined);
-    match regex::Regex::new(&pattern) {
-        Ok(regex) => out.push(CompiledKeywordRule {
-            regex,
-            color,
-            priority,
-        }),
-        Err(_) => {
-            for alt in alts {
-                let pattern = keyword_pattern_with_default_case(&alt);
-                if let Ok(regex) = regex::Regex::new(&pattern) {
-                    let priority = out.len();
-                    out.push(CompiledKeywordRule {
-                        regex,
-                        color,
-                        priority,
-                    });
-                }
-            }
+    // Each line is an independent candidate in the leftmost/longest choice.
+    // Joining with `|` would let an earlier short line hide a longer match.
+    // Alternation written *within* one line retains normal regex semantics.
+    for alt in alts {
+        let source =
+            keyword_pattern_source(&alt, rule.case_sensitive, rule.whole_word, rule.use_regex);
+        if let Ok(regex) = regex::Regex::new(&source) {
+            out.push(CompiledKeywordRule {
+                regex,
+                color,
+                background,
+                priority,
+            });
         }
     }
 }
 
-fn is_literal_keyword_pattern(pattern: &str) -> bool {
-    !pattern.is_empty()
-        && !pattern.chars().any(|ch| {
-            matches!(
-                ch,
-                '\\' | '.' | '^' | '$' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-        })
-}
-
-fn keyword_pattern_with_default_case(pattern: &str) -> String {
-    if keyword_pattern_has_inline_case_flag(pattern) {
-        pattern.to_string()
-    } else {
-        format!("(?i){pattern}")
+fn literal_keyword_pattern(pattern: &str, use_regex: bool) -> Option<String> {
+    if !use_regex {
+        return Some(pattern.to_string());
     }
-}
-
-fn keyword_pattern_has_inline_case_flag(pattern: &str) -> bool {
-    pattern.contains("(?i)") || pattern.contains("(?-i)")
+    let mut literal = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let escaped = chars.next()?;
+            // Decode only punctuation emitted by regex::escape. Regex escapes
+            // such as \b, \d, \xNN and flags must stay on the regex path.
+            if !matches!(
+                escaped,
+                '\\' | '.'
+                    | '+'
+                    | '*'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '|'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '^'
+                    | '$'
+                    | '#'
+                    | '&'
+                    | '-'
+                    | '~'
+            ) {
+                return None;
+            }
+            literal.push(escaped);
+        } else if matches!(
+            ch,
+            '.' | '^' | '$' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            return None;
+        } else {
+            literal.push(ch);
+        }
+    }
+    Some(literal)
 }
 
 pub fn terminal_buffer_matches(
@@ -1656,26 +1818,325 @@ pub(super) fn parse_hex_rgb(value: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
+/// The background the quick-pick palette pairs with a text colour.
+///
+/// The paint no longer derives a background from a colour: every rule
+/// carries its own background from the rule set to the cell block. This
+/// helper only documents the palette pairing that the quick rules bake
+/// into their stored background.
+#[cfg(test)]
+pub(super) fn quick_highlight_background(text_color: u32) -> Option<u32> {
+    nyaterm_core::KEYWORD_HIGHLIGHT_QUICK_COLORS
+        .iter()
+        .find_map(|(dark, light, background)| {
+            if parse_hex_rgb(dark) == Some(text_color) || parse_hex_rgb(light) == Some(text_color) {
+                parse_hex_rgb(background)
+            } else {
+                None
+            }
+        })
+}
+
+#[cfg(test)]
+mod layer_tests;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use nyaterm_core::ResolvedKeywordHighlightRule;
+    use nyaterm_core::{KeywordHighlightScope, ResolvedKeywordHighlightRule};
     use nyaterm_terminal::{
         TerminalScreen, TerminalSnapshot, terminal_char_cell_width, terminal_is_zero_width_mark,
     };
 
     use super::{
-        CompiledKeywordRule, MAX_KEYWORD_WRAPPED_GROUP_ROWS, TerminalKeywordHighlightLookup,
-        TerminalKeywordHighlightSnapshot, compile_keyword_rules,
+        CompiledKeywordRule, MAX_KEYWORD_WRAPPED_GROUP_ROWS, TerminalKeywordHighlightConfig,
+        TerminalKeywordHighlightLookup, TerminalKeywordHighlightSnapshot, compile_keyword_rules,
         compile_terminal_keyword_highlighter, keyword_highlight_spans_compiled,
-        keyword_matches_compiled, keyword_matches_highlighter,
-        precompute_terminal_keyword_highlights, precompute_terminal_keyword_highlights_for_rows,
-        precompute_terminal_keyword_highlights_for_rows_with_stats, terminal_buffer_matches,
-        terminal_keyword_row_reuse_keys,
+        keyword_matches_compiled, keyword_matches_highlighter, keyword_matches_with_context,
+        parse_hex_rgb, precompute_terminal_keyword_highlights,
+        precompute_terminal_keyword_highlights_for_rows,
+        precompute_terminal_keyword_highlights_for_rows_with_stats, quick_highlight_background,
+        terminal_buffer_matches, terminal_keyword_row_reuse_keys, terminal_keyword_rules_key,
     };
+    use crate::contrast::contrast_ratio;
     use crate::element::TerminalSearchFlags;
+    use crate::semantic::SemanticContext;
     use crate::types::TerminalKeywordRange;
+    use nyaterm_core::KEYWORD_HIGHLIGHT_QUICK_COLORS;
+
+    /// A rule in the given layer.
+    fn scoped_rule(
+        id: &str,
+        scope: KeywordHighlightScope,
+        patterns: &[&str],
+        color: &str,
+        background: Option<&str>,
+    ) -> ResolvedKeywordHighlightRule {
+        ResolvedKeywordHighlightRule {
+            id: id.into(),
+            name: id.into(),
+            patterns: patterns
+                .iter()
+                .map(|pattern| (*pattern).to_string())
+                .collect(),
+            color: color.into(),
+            background: background.map(Into::into),
+            enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope,
+        }
+    }
+
+    /// The matches of the highlighter on a line, with the background of the
+    /// rule that produced them.
+    fn layered_matches(
+        line: &str,
+        rules: &[ResolvedKeywordHighlightRule],
+    ) -> Vec<(usize, usize, u32, Option<u32>)> {
+        let highlighter =
+            compile_terminal_keyword_highlighter(rules, TerminalKeywordHighlightConfig::default());
+        keyword_matches_with_context(line, &highlighter, &SemanticContext::default())
+    }
+
+    /// The golden case of the layer order: a session rule, a global rule and a
+    /// built-in rule all cover the same line.
+    ///
+    /// The session rule wins on the bytes it covers, the global rule keeps the
+    /// part in front of it and the built-in rule keeps the part behind both.
+    #[test]
+    fn layers_paint_every_byte_with_the_highest_layer_that_covers_it() {
+        let rules = vec![
+            scoped_rule(
+                "session-rule",
+                KeywordHighlightScope::Session,
+                &["bar"],
+                "#ff0000",
+                None,
+            ),
+            scoped_rule(
+                "global-rule",
+                KeywordHighlightScope::Global,
+                &["foo bar"],
+                "#00ff00",
+                None,
+            ),
+            // A built-in id reaches the semantic pipeline, which is the lowest
+            // layer, so this rule plays the part of a system rule.
+            scoped_rule(
+                "builtin-string",
+                KeywordHighlightScope::System,
+                &["foo bar test"],
+                "#0000ff",
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            layered_matches("foo bar test", &rules),
+            vec![
+                (0, 4, 0x00ff00, None),
+                (4, 7, 0xff0000, None),
+                (7, 12, 0x0000ff, None),
+            ]
+        );
+    }
+
+    /// A session rule cuts a longer global rule: the layer order decides, not
+    /// the length of the match.
+    #[test]
+    fn a_session_rule_cuts_a_longer_global_rule() {
+        let rules = vec![
+            scoped_rule(
+                "session-rule",
+                KeywordHighlightScope::Session,
+                &["bar"],
+                "#ff0000",
+                None,
+            ),
+            scoped_rule(
+                "global-rule",
+                KeywordHighlightScope::Global,
+                &["foo bar"],
+                "#00ff00",
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            layered_matches("foo bar", &rules),
+            vec![(0, 4, 0x00ff00, None), (4, 7, 0xff0000, None)]
+        );
+    }
+
+    /// A global rule cuts a built-in rule the same way.
+    #[test]
+    fn a_global_rule_cuts_a_builtin_rule() {
+        let rules = vec![
+            scoped_rule(
+                "global-rule",
+                KeywordHighlightScope::Global,
+                &["foo"],
+                "#00ff00",
+                None,
+            ),
+            scoped_rule(
+                "builtin-string",
+                KeywordHighlightScope::System,
+                &["foo bar"],
+                "#0000ff",
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            layered_matches("foo bar", &rules),
+            vec![(0, 3, 0x00ff00, None), (3, 7, 0x0000ff, None)]
+        );
+    }
+
+    /// List order breaks ties between identical ranges in the same layer.
+    #[test]
+    fn identical_ranges_in_one_layer_keep_list_order() {
+        let rules = vec![
+            scoped_rule(
+                "first",
+                KeywordHighlightScope::Global,
+                &["foo"],
+                "#00ff00",
+                None,
+            ),
+            scoped_rule(
+                "second",
+                KeywordHighlightScope::Global,
+                &["foo"],
+                "#0000ff",
+                None,
+            ),
+        ];
+
+        assert_eq!(layered_matches("foo", &rules), vec![(0, 3, 0x00ff00, None)]);
+    }
+
+    /// Every piece keeps the background of the rule it came from.
+    #[test]
+    fn a_cut_keeps_the_background_of_its_own_rule() {
+        let rules = vec![
+            scoped_rule(
+                "session-rule",
+                KeywordHighlightScope::Session,
+                &["bar"],
+                "#ff0000",
+                Some("#101010"),
+            ),
+            scoped_rule(
+                "global-rule",
+                KeywordHighlightScope::Global,
+                &["foo bar"],
+                "#00ff00",
+                Some("#202020"),
+            ),
+        ];
+
+        assert_eq!(
+            layered_matches("foo bar", &rules),
+            vec![
+                (0, 4, 0x00ff00, Some(0x202020)),
+                (4, 7, 0xff0000, Some(0x101010)),
+            ]
+        );
+    }
+
+    /// The layer belongs into the cache key, otherwise a rule that changes its
+    /// layer would keep painting the old rows.
+    #[test]
+    fn the_cache_key_covers_the_layer_of_a_rule() {
+        let session = scoped_rule(
+            "rule",
+            KeywordHighlightScope::Session,
+            &["foo"],
+            "#00ff00",
+            None,
+        );
+        let global = scoped_rule(
+            "rule",
+            KeywordHighlightScope::Global,
+            &["foo"],
+            "#00ff00",
+            None,
+        );
+
+        assert_ne!(
+            terminal_keyword_rules_key(std::slice::from_ref(&session)),
+            terminal_keyword_rules_key(&[global])
+        );
+    }
+
+    #[test]
+    fn quick_highlight_pairs_use_dark_backgrounds_and_light_text() {
+        for (dark, light, background) in KEYWORD_HIGHLIGHT_QUICK_COLORS {
+            let background = parse_hex_rgb(background).expect("quick background");
+            for text in [dark, light] {
+                let text = parse_hex_rgb(text).expect("quick text color");
+                assert!(
+                    contrast_ratio(text, background) >= 5.5,
+                    "{text:06x} on {background:06x} must stay highly legible"
+                );
+                assert_eq!(quick_highlight_background(text), Some(background));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_rule_background_overrides_quick_highlight_background() {
+        let compiled = compile_keyword_rules(&[ResolvedKeywordHighlightRule {
+            id: "custom".into(),
+            name: "Custom".into(),
+            patterns: vec!["error".into()],
+            color: "#fff0ee".into(),
+            background: Some("#123456".into()),
+            enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
+        }]);
+        let spans = keyword_highlight_spans_compiled("an error occurred", &compiled);
+        let highlighted = spans
+            .iter()
+            .find(|span| span.keyword)
+            .expect("keyword span");
+        assert_eq!(highlighted.color, Some(0xfff0ee));
+        assert_eq!(
+            highlighted.bg,
+            Some(0x123456),
+            "explicit rule background wins over quick-highlight lookup"
+        );
+
+        let compiled_no_bg = compile_keyword_rules(&[ResolvedKeywordHighlightRule {
+            id: "custom".into(),
+            name: "Custom".into(),
+            patterns: vec!["error".into()],
+            color: "#fff0ee".into(),
+            background: None,
+            enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
+        }]);
+        let spans = keyword_highlight_spans_compiled("an error occurred", &compiled_no_bg);
+        let highlighted = spans
+            .iter()
+            .find(|span| span.keyword)
+            .expect("keyword span");
+        assert_eq!(
+            highlighted.bg, None,
+            "a rule without a background stays transparent"
+        );
+    }
 
     fn set_snapshot_row(
         snapshot: &mut TerminalSnapshot,
@@ -1775,6 +2236,15 @@ mod tests {
         shifted
     }
 
+    /// The matches without their background, for the assertions that only
+    /// care about the range and the colour.
+    fn match_colors(matches: Vec<(usize, usize, u32, Option<u32>)>) -> Vec<(usize, usize, u32)> {
+        matches
+            .into_iter()
+            .map(|(start, end, color, _)| (start, end, color))
+            .collect()
+    }
+
     fn keyword_matches_reference(
         line: &str,
         compiled: &[CompiledKeywordRule],
@@ -1817,6 +2287,7 @@ mod tests {
             .map(|(priority, (pattern, color))| CompiledKeywordRule {
                 regex: regex::Regex::new(pattern).unwrap(),
                 color: *color,
+                background: None,
                 priority,
             })
             .collect()
@@ -1827,7 +2298,7 @@ mod tests {
         let compiled = compiled_rules(&[("ERR", 1), ("ERROR", 2), ("ERROR", 3)]);
 
         assert_eq!(
-            keyword_matches_compiled("x ERROR ERR", &compiled),
+            match_colors(keyword_matches_compiled("x ERROR ERR", &compiled)),
             vec![(2, 7, 2), (8, 11, 1)]
         );
 
@@ -1849,7 +2320,7 @@ mod tests {
         let compiled = compiled_rules(&[("ERROR", 0xff2244)]);
 
         assert_eq!(
-            keyword_matches_compiled("ERROR ERROR ERROR", &compiled),
+            match_colors(keyword_matches_compiled("ERROR ERROR ERROR", &compiled)),
             vec![(0, 5, 0xff2244), (6, 11, 0xff2244), (12, 17, 0xff2244)]
         );
     }
@@ -1859,7 +2330,7 @@ mod tests {
         let compiled = compiled_rules(&[("ERR", 1), ("ERROR", 2)]);
 
         assert_eq!(
-            keyword_matches_compiled("ERROR", &compiled),
+            match_colors(keyword_matches_compiled("ERROR", &compiled)),
             vec![(0, 5, 2)]
         );
     }
@@ -1869,9 +2340,330 @@ mod tests {
         let compiled = compiled_rules(&[("ERROR", 1), ("ERROR", 2)]);
 
         assert_eq!(
-            keyword_matches_compiled("ERROR", &compiled),
+            match_colors(keyword_matches_compiled("ERROR", &compiled)),
             vec![(0, 5, 1)]
         );
+    }
+
+    /// A rule with the given matching options, ready for the paint path.
+    fn rule_with_options(
+        patterns: &[&str],
+        case_sensitive: bool,
+        whole_word: bool,
+        use_regex: bool,
+    ) -> ResolvedKeywordHighlightRule {
+        ResolvedKeywordHighlightRule {
+            id: "r".into(),
+            name: "r".into(),
+            patterns: patterns.iter().map(|pattern| pattern.to_string()).collect(),
+            color: "#ffffff".into(),
+            background: None,
+            enabled: true,
+            case_sensitive,
+            whole_word,
+            use_regex,
+            scope: KeywordHighlightScope::Global,
+        }
+    }
+
+    /// The matches of a single rule on `line`.
+    fn matches_of(rule: &ResolvedKeywordHighlightRule, line: &str) -> Vec<(usize, usize, u32)> {
+        let highlighter = compile_terminal_keyword_highlighter(
+            std::slice::from_ref(rule),
+            TerminalKeywordHighlightConfig::default(),
+        );
+        keyword_matches_highlighter(line, &highlighter)
+    }
+
+    #[test]
+    fn case_sensitive_option_narrows_the_match() {
+        let insensitive = rule_with_options(&["ERROR"], false, false, true);
+        assert_eq!(
+            matches_of(&insensitive, "error"),
+            vec![(0, 5, 0xffffff)],
+            "the default match ignores the case"
+        );
+
+        let sensitive = rule_with_options(&["ERROR"], true, false, true);
+        assert!(
+            matches_of(&sensitive, "error").is_empty(),
+            "a case sensitive rule ignores the other case"
+        );
+        assert_eq!(
+            matches_of(&sensitive, "ERROR"),
+            vec![(0, 5, 0xffffff)],
+            "a case sensitive rule still matches its own case"
+        );
+    }
+
+    #[test]
+    fn case_folding_is_unicode_consistent_across_literal_and_regex_paths() {
+        for (pattern, text) in [("Ä", "ä"), ("Σ", "ς"), ("K", "K"), ("S", "ſ")] {
+            for use_regex in [false, true] {
+                for whole_word in [false, true] {
+                    let rule = rule_with_options(&[pattern], false, whole_word, use_regex);
+                    assert_eq!(
+                        matches_of(&rule, text),
+                        vec![(0, text.len(), 0xffffff)],
+                        "{pattern} / {text}"
+                    );
+                    let sensitive = rule_with_options(&[pattern], true, whole_word, use_regex);
+                    assert!(matches_of(&sensitive, text).is_empty());
+                }
+            }
+        }
+        let mixed = rule_with_options(&["Ä", r"unrelated\d+", "ERROR"], false, false, true);
+        assert_eq!(matches_of(&mixed, "ä"), vec![(0, 2, 0xffffff)]);
+    }
+
+    #[test]
+    fn unicode_fallback_is_lazy_and_retains_literal_rule_priority() {
+        let mut first = rule_with_options(&["S"], false, false, true);
+        first.color = "#123456".into();
+        let second = rule_with_options(&["(?i)ſ"], false, false, true);
+        let highlighter =
+            compile_terminal_keyword_highlighter(&[first, second], Default::default());
+        assert_eq!(
+            keyword_matches_highlighter("s", &highlighter),
+            vec![(0, 1, 0x123456)]
+        );
+        assert!(highlighter.global.unicode_literal_rules.get().is_none());
+        assert_eq!(
+            keyword_matches_highlighter("中文s", &highlighter),
+            vec![(6, 7, 0x123456)]
+        );
+        assert!(highlighter.global.unicode_literal_rules.get().is_none());
+        assert_eq!(
+            keyword_matches_highlighter("ſ", &highlighter),
+            vec![(0, 2, 0x123456)]
+        );
+        assert_eq!(
+            highlighter
+                .global
+                .unicode_literal_rules
+                .get()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unicode_fallback_keeps_session_priority_over_a_longer_global_match() {
+        let session = ResolvedKeywordHighlightRule {
+            id: "session".into(),
+            scope: nyaterm_core::KeywordHighlightScope::Session,
+            color: "#ff0000".into(),
+            ..rule_with_options(&["K"], false, false, false)
+        };
+        let global = ResolvedKeywordHighlightRule {
+            id: "global".into(),
+            color: "#0000ff".into(),
+            ..rule_with_options(&["preKpost"], false, false, false)
+        };
+        let highlighter =
+            compile_terminal_keyword_highlighter(&[global, session], Default::default());
+        assert_eq!(
+            keyword_matches_highlighter("preKpost", &highlighter),
+            vec![(0, 3, 0x0000ff), (3, 6, 0xff0000), (6, 10, 0x0000ff)]
+        );
+        assert!(highlighter.session.unicode_literal_rules.get().is_some());
+    }
+
+    #[test]
+    fn pattern_lines_choose_longest_match_independently_of_line_order() {
+        for (patterns, text, use_regex) in [
+            ([r"10\.0\.0\.1", r"10\.0\.0\.10"], "10.0.0.10", true),
+            (["10.0.0.1", "10.0.0.10"], "10.0.0.10", false),
+            ([r"a{2}", r"a{4}"], "aaaa", true),
+            (["ä", "äö"], "äö", true),
+            (["aa", r"a{4}"], "aaaa", true),
+        ] {
+            for ordered in [patterns, [patterns[1], patterns[0]]] {
+                let rule = rule_with_options(&ordered, false, false, use_regex);
+                assert_eq!(
+                    matches_of(&rule, text),
+                    vec![(0, text.len(), 0xffffff)],
+                    "{ordered:?}"
+                );
+            }
+        }
+        // Do not change alternation or lazy quantifiers authored on one line.
+        let rule = rule_with_options(&["aa|aaaa"], false, false, true);
+        let highlighter = compile_terminal_keyword_highlighter(&[rule], Default::default());
+        assert_eq!(
+            super::keyword_layer_matches("aaaa", &highlighter.global),
+            vec![(0, 2, 0xffffff, None), (2, 4, 0xffffff, None)]
+        );
+    }
+
+    #[test]
+    fn escaped_selections_use_the_automaton_without_changing_regex_escapes() {
+        for text in [
+            "10.0.0.10",
+            "[ERROR]",
+            r"C:\work\file",
+            "a+b",
+            "#&~-",
+            "a b",
+        ] {
+            let escaped = regex::escape(text);
+            let rule = rule_with_options(&[&escaped], false, false, true);
+            let highlighter = compile_terminal_keyword_highlighter(&[rule], Default::default());
+            assert!(highlighter.global.regex_rules.is_empty(), "{text}");
+            assert_eq!(
+                keyword_matches_highlighter(text, &highlighter),
+                vec![(0, text.len(), 0xffffff)]
+            );
+        }
+        for (pattern, text) in [
+            (r"\d+", "123"),
+            (r"\bERROR\b", "ERROR"),
+            (r"\x41", "A"),
+            ("(?-i)ERROR", "ERROR"),
+        ] {
+            let rule = rule_with_options(&[pattern], false, false, true);
+            assert_eq!(matches_of(&rule, text), vec![(0, text.len(), 0xffffff)]);
+        }
+    }
+
+    #[test]
+    fn metadata_changes_preserve_paint_identity_but_visual_changes_do_not() {
+        use super::terminal_keyword_rules_equal_for_paint;
+        let base = rule_with_options(&["ERROR"], false, false, true);
+        let mut renamed = base.clone();
+        renamed.name = "renamed".into();
+        assert!(terminal_keyword_rules_equal_for_paint(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&renamed)
+        ));
+        assert_eq!(
+            terminal_keyword_rules_key(std::slice::from_ref(&base)),
+            terminal_keyword_rules_key(&[renamed])
+        );
+        let variants = [
+            ResolvedKeywordHighlightRule {
+                id: "builtin-error".into(),
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                patterns: vec!["WARN".into()],
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                color: "#123456".into(),
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                background: Some("#123456".into()),
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                enabled: false,
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                case_sensitive: true,
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                whole_word: true,
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                use_regex: false,
+                ..base.clone()
+            },
+            ResolvedKeywordHighlightRule {
+                scope: nyaterm_core::KeywordHighlightScope::Session,
+                ..base.clone()
+            },
+        ];
+        for variant in variants {
+            assert!(!terminal_keyword_rules_equal_for_paint(
+                std::slice::from_ref(&base),
+                std::slice::from_ref(&variant)
+            ));
+            assert_ne!(
+                terminal_keyword_rules_key(std::slice::from_ref(&base)),
+                terminal_keyword_rules_key(&[variant])
+            );
+        }
+    }
+
+    #[test]
+    fn whole_word_option_requires_word_boundaries() {
+        let partial = rule_with_options(&["err"], false, false, true);
+        assert_eq!(
+            matches_of(&partial, "an error"),
+            vec![(3, 6, 0xffffff)],
+            "without the option the pattern matches inside a word"
+        );
+
+        let whole = rule_with_options(&["err"], false, true, true);
+        assert!(
+            matches_of(&whole, "an error").is_empty(),
+            "a whole word rule does not match inside a word"
+        );
+        assert_eq!(
+            matches_of(&whole, "err!"),
+            vec![(0, 3, 0xffffff)],
+            "a whole word rule matches at a word boundary"
+        );
+    }
+
+    #[test]
+    fn literal_option_treats_metacharacters_as_text() {
+        let regex_rule = rule_with_options(&["a.c"], false, false, true);
+        assert_eq!(
+            matches_of(&regex_rule, "abc"),
+            vec![(0, 3, 0xffffff)],
+            "a regular expression treats the dot as a wildcard"
+        );
+
+        let literal = rule_with_options(&["a.c"], false, false, false);
+        assert!(
+            matches_of(&literal, "abc").is_empty(),
+            "a literal pattern does not treat the dot as a wildcard"
+        );
+        assert_eq!(
+            matches_of(&literal, "a.c"),
+            vec![(0, 3, 0xffffff)],
+            "a literal pattern matches its own text"
+        );
+    }
+
+    #[test]
+    fn the_options_combine() {
+        let rule = rule_with_options(&["err"], true, true, false);
+        assert!(
+            matches_of(&rule, "ERR").is_empty(),
+            "a case sensitive whole word literal ignores the other case"
+        );
+        assert_eq!(
+            matches_of(&rule, "err"),
+            vec![(0, 3, 0xffffff)],
+            "a case sensitive whole word literal matches its own case"
+        );
+    }
+
+    #[test]
+    fn the_options_change_the_cache_key() {
+        let base = rule_with_options(&["ERROR"], false, false, true);
+        let sensitive = rule_with_options(&["ERROR"], true, false, true);
+        let whole = rule_with_options(&["ERROR"], false, true, true);
+        let literal = rule_with_options(&["ERROR"], false, false, false);
+        let keys = [
+            terminal_keyword_rules_key(&[base]),
+            terminal_keyword_rules_key(&[sensitive]),
+            terminal_keyword_rules_key(&[whole]),
+            terminal_keyword_rules_key(&[literal]),
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            for other in keys.iter().skip(index + 1) {
+                assert_ne!(key, other, "the matching options must change the cache key");
+            }
+        }
     }
 
     #[test]
@@ -1879,7 +2671,7 @@ mod tests {
         let compiled = compiled_rules(&[("XXa12", 1), ("a.*?b", 2)]);
 
         assert_eq!(
-            keyword_matches_compiled("XXa12a3b", &compiled),
+            match_colors(keyword_matches_compiled("XXa12a3b", &compiled)),
             vec![(0, 5, 1), (5, 8, 2)]
         );
     }
@@ -1888,7 +2680,7 @@ mod tests {
     fn keyword_matches_preserve_unicode_byte_boundaries() {
         let line = "前ERROR后";
         let compiled = compiled_rules(&[("ERROR", 0xff2244)]);
-        let matches = keyword_matches_compiled(line, &compiled);
+        let matches = match_colors(keyword_matches_compiled(line, &compiled));
 
         assert_eq!(matches, vec![(3, 8, 0xff2244)]);
         for (start, end, _) in matches {
@@ -1901,7 +2693,7 @@ mod tests {
         let compiled = compiled_rules(&[("^", 1), (r"\b", 2), ("a*", 3), ("ERROR", 4)]);
 
         assert_eq!(
-            keyword_matches_compiled("b ERROR", &compiled),
+            match_colors(keyword_matches_compiled("b ERROR", &compiled)),
             vec![(2, 7, 4)]
         );
     }
@@ -1910,7 +2702,7 @@ mod tests {
     fn keyword_highlight_spans_follow_compiled_matches() {
         let line = "pre ERROR mid WARN end";
         let compiled = compiled_rules(&[("ERROR", 0xff2244), ("WARN", 0xffcc00)]);
-        let matches = keyword_matches_compiled(line, &compiled);
+        let matches = match_colors(keyword_matches_compiled(line, &compiled));
         let spans = keyword_highlight_spans_compiled(line, &compiled);
 
         assert_eq!(matches, vec![(4, 9, 0xff2244), (14, 18, 0xffcc00)]);
@@ -1948,12 +2740,13 @@ mod tests {
                 .map(|(priority, (pattern, color))| CompiledKeywordRule {
                     regex: regex::Regex::new(pattern).unwrap(),
                     color,
+                    background: None,
                     priority,
                 })
                 .collect::<Vec<_>>();
 
             assert_eq!(
-                keyword_matches_compiled(line, &compiled),
+                match_colors(keyword_matches_compiled(line, &compiled)),
                 keyword_matches_reference(line, &compiled),
                 "line: {line}"
             );
@@ -1968,21 +2761,36 @@ mod tests {
                 name: "Short".to_string(),
                 patterns: vec!["ERR".to_string()],
                 color: "#111111".to_string(),
+                background: None,
                 enabled: true,
+                case_sensitive: false,
+                whole_word: false,
+                use_regex: true,
+                scope: KeywordHighlightScope::Global,
             },
             ResolvedKeywordHighlightRule {
                 id: "long".to_string(),
                 name: "Long".to_string(),
                 patterns: vec!["ERROR".to_string()],
                 color: "#222222".to_string(),
+                background: None,
                 enabled: true,
+                case_sensitive: false,
+                whole_word: false,
+                use_regex: true,
+                scope: KeywordHighlightScope::Global,
             },
             ResolvedKeywordHighlightRule {
                 id: "regex".to_string(),
                 name: "Regex".to_string(),
                 patterns: vec![r"WARN\d+".to_string()],
                 color: "#333333".to_string(),
+                background: None,
                 enabled: true,
+                case_sensitive: false,
+                whole_word: false,
+                use_regex: true,
+                scope: KeywordHighlightScope::Global,
             },
         ];
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2006,13 +2814,18 @@ mod tests {
             name: "Mixed".to_string(),
             patterns: vec!["ERROR".to_string(), "(".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let compiled = compile_keyword_rules(&rules);
 
         assert_eq!(compiled.len(), 1);
         assert_eq!(
-            keyword_matches_compiled("prefix ERROR suffix", &compiled),
+            match_colors(keyword_matches_compiled("prefix ERROR suffix", &compiled)),
             vec![(7, 12, 0xff2244)]
         );
     }
@@ -2133,7 +2946,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2222,7 +3040,12 @@ mod tests {
             name: "Options".into(),
             patterns: vec!["-[a-z]+".into()],
             color: "#ff2244".into(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         precompute_terminal_keyword_highlights(
             snapshot,
@@ -2375,7 +3198,12 @@ mod tests {
             name: "Cross row".to_string(),
             patterns: vec!["aa".to_string()],
             color: "#ff0000".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(
             &rules,
@@ -2414,7 +3242,12 @@ mod tests {
             name: "Errors".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2439,11 +3272,13 @@ mod tests {
                     start_col: 0,
                     end_col: 5,
                     color: 0xff2244,
+                    background: None,
                 },
                 TerminalKeywordRange {
                     start_col: 6,
                     end_col: 11,
                     color: 0xff2244,
+                    background: None,
                 }
             ]
         );
@@ -2485,11 +3320,13 @@ mod tests {
                     start_col: "Ubuntu ".len(),
                     end_col: "Ubuntu 24.04.4".len(),
                     color: 0xff9e64,
+                    background: None,
                 },
                 TerminalKeywordRange {
                     start_col: "Ubuntu 24.04.4 ".len(),
                     end_col: line.len(),
                     color: 0x8be9fd,
+                    background: None,
                 }
             ]
         );
@@ -2504,7 +3341,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2537,7 +3379,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(
             &rules,
@@ -2584,7 +3431,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(
             &rules,
@@ -2629,7 +3481,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2673,7 +3530,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2712,7 +3574,12 @@ mod tests {
             name: "Error".into(),
             patterns: vec!["ERROR".into()],
             color: "#ff2244".into(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(
             &rules,
@@ -2746,7 +3613,12 @@ mod tests {
             name: "Error".into(),
             patterns: vec!["ERROR".into()],
             color: "#ff2244".into(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(
             &rules,
@@ -2801,7 +3673,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2833,6 +3710,7 @@ mod tests {
                 start_col: 0,
                 end_col: 3,
                 color: 0xff2244,
+                background: None,
             }]
         );
         assert_eq!(
@@ -2841,6 +3719,7 @@ mod tests {
                 start_col: 0,
                 end_col: 2,
                 color: 0xff2244,
+                background: None,
             }]
         );
     }
@@ -2890,7 +3769,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -2941,7 +3825,12 @@ mod tests {
             name: "Error".to_string(),
             patterns: vec!["ERROR".to_string()],
             color: "#ff2244".to_string(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
 
         let highlighter = compile_terminal_keyword_highlighter(
@@ -3040,6 +3929,7 @@ mod configuration_tests {
         precompute_terminal_keyword_highlights,
         precompute_terminal_keyword_highlights_for_rows_with_stats, terminal_keyword_row_reuse_key,
     };
+    use nyaterm_core::KeywordHighlightScope;
     use nyaterm_core::keyword_highlight_presets::get_builtin_keyword_rules;
     use nyaterm_terminal::{ShellCommandMark, TerminalScreen};
     use std::sync::Arc;
@@ -3189,7 +4079,12 @@ mod configuration_tests {
             name: "error".into(),
             patterns: vec!["ERROR".into()],
             color: "#ff2244".into(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(&rules, Default::default());
         let palette = nyaterm_ui::theme_palette("github-dark");
@@ -3223,7 +4118,12 @@ mod configuration_tests {
             name: "error".into(),
             patterns: vec!["ERROR".into()],
             color: "#ff2244".into(),
+            background: None,
             enabled: true,
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+            scope: KeywordHighlightScope::Global,
         }];
         let highlighter = compile_terminal_keyword_highlighter(&rules, Default::default());
         for logical in [false, true] {
@@ -3334,3 +4234,5 @@ mod configuration_tests {
         assert!(second.lookup(20, &snapshot).unwrap().is_known_empty());
     }
 }
+mod matching;
+pub mod validation;

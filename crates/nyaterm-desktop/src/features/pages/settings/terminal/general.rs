@@ -42,20 +42,31 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_6()
             .child(settings_form_section(
                 palette,
-                None,
+                Some(t!("settings.sessionBehavior")),
                 None,
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_0()
                     .child(settings_form_row(
                         palette,
                         t!("settings.scrollbackLines"),
-                        Some(SharedString::from(t!("settings.scrollbackLinesDesc"))),
+                        None,
                         self.existing_number_input_box("settings.number.terminal-scrollback-lines"),
+                    ))
+                    .child(settings_form_row(
+                        palette,
+                        t!("settings.terminalBell"),
+                        Some(SharedString::from(t!("settings.terminalBellDesc"))),
+                        settings_switch(
+                            palette,
+                            "terminal-bell",
+                            self.settings.summary().terminal_bell_enabled,
+                            cx.listener(|this, _, _, cx| this.toggle_terminal_bell(cx)),
+                        ),
                     ))
                     .child(settings_form_row(
                         palette,
@@ -87,6 +98,40 @@ impl SettingsPanel {
                             "settings.number.terminal-keep-alive-interval",
                         ),
                     ))
+                    .child(settings_form_row(
+                        palette,
+                        t!("x11.mode"),
+                        Some(SharedString::from(t!("x11.sharedDescription"))),
+                        self.settings_select_control(
+                            "settings.terminal.x11-mode",
+                            {
+                                let mut modes = vec![
+                                    NyaSelectOption::new("auto", t!("x11.auto")),
+                                    NyaSelectOption::new("external", t!("x11.external")),
+                                ];
+                                if cfg!(all(windows, target_arch = "x86_64")) {
+                                    modes.push(NyaSelectOption::new("managed", t!("x11.managed")));
+                                }
+                                modes
+                            },
+                            self.settings.summary().x11_mode.as_str().to_owned(),
+                            false,
+                            cx,
+                        ),
+                    ))
+                    .when(cfg!(all(windows, target_arch = "x86_64")), |this| {
+                        this.child(settings_form_row(
+                            palette,
+                            t!("x11.clipboard"),
+                            Some(SharedString::from(t!("x11.clipboardDescription"))),
+                            settings_switch(
+                                palette,
+                                "x11-clipboard",
+                                self.settings.summary().x11_clipboard,
+                                cx.listener(|this, _, _, cx| this.toggle_x11_clipboard(cx)),
+                            ),
+                        ))
+                    })
                     .child(
                         div()
                             .flex()
@@ -124,9 +169,7 @@ impl SettingsPanel {
                                     .child(settings_form_row(
                                         palette,
                                         t!("settings.zebraStripesByRow"),
-                                        Some(SharedString::from(t!(
-                                            "settings.zebraStripesByRowDesc"
-                                        ))),
+                                        None,
                                         settings_switch(
                                             palette,
                                             "terminal-zebra-stripes-by-row",
@@ -139,19 +182,6 @@ impl SettingsPanel {
                             )
                         },
                     )
-                    .child(settings_form_row(
-                        palette,
-                        t!("settings.showWorkspacePadding"),
-                        Some(SharedString::from(t!("settings.showWorkspacePaddingDesc"))),
-                        settings_switch(
-                            palette,
-                            "terminal-workspace-padding",
-                            self.settings.summary().terminal_show_workspace_padding,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_terminal_workspace_padding(cx);
-                            }),
-                        ),
-                    ))
                     .child(settings_form_row(
                         palette,
                         t!("settings.terminalWrapMode"),
@@ -174,61 +204,20 @@ impl SettingsPanel {
                             cx,
                         ),
                     ))
-                    .child(settings_form_row(
-                        palette,
-                        t!("settings.showWrapMarkers"),
-                        Some(SharedString::from(t!("settings.showWrapMarkersDesc"))),
-                        settings_switch(
-                            palette,
-                            "terminal-wrap-markers",
-                            self.settings.summary().terminal_show_wrap_markers,
-                            cx.listener(|this, _, _, cx| this.toggle_terminal_wrap_markers(cx)),
-                        ),
-                    ))
-                    .child(settings_form_row(
-                        palette,
-                        t!("settings.showLineNumbers"),
-                        None,
-                        settings_switch(
-                            palette,
-                            "terminal-line-numbers",
-                            self.settings.summary().terminal_show_line_numbers,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_terminal_line_numbers(cx);
-                            }),
-                        ),
-                    ))
-                    .child(settings_form_row(
-                        palette,
-                        t!("settings.showTimestamps"),
-                        None,
-                        settings_switch(
-                            palette,
-                            "terminal-timestamps",
-                            self.settings.summary().terminal_show_timestamps,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_terminal_timestamps(cx);
-                            }),
-                        ),
-                    ))
-                    .when(self.settings.summary().terminal_show_timestamps, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(terminal_settings_field_meta(
-                                    palette,
-                                    "settings-timestamp-format-help",
-                                    t!("settings.timestampFormat"),
-                                    t!("settings.timestampFormatDesc"),
-                                    t!("settings.timestampFormatHelp"),
-                                ))
-                                .child(
-                                    div().w_full().max_w(px(520.)).child(timestamp_format_input),
-                                ),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(terminal_settings_field_meta(
+                                palette,
+                                "settings-timestamp-format-help",
+                                t!("settings.timestampFormat"),
+                                t!("settings.timestampFormatDesc"),
+                                t!("settings.timestampFormatHelp"),
+                            ))
+                            .child(div().w_full().max_w(px(520.)).child(timestamp_format_input)),
+                    )
                     .child(settings_form_row(
                         palette,
                         t!("terminal.showMultiLinePasteDialog"),
@@ -271,6 +260,19 @@ impl SettingsPanel {
                                 this.toggle_terminal_reconnect_restore_cwd(cx);
                             }),
                         ),
+                    ))
+                    .child(settings_form_row(
+                        palette,
+                        t!("settings.serialReconnectEnter"),
+                        None,
+                        settings_switch(
+                            palette,
+                            "terminal-serial-reconnect-send-enter",
+                            self.settings.summary().terminal_serial_reconnect_send_enter,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_terminal_serial_reconnect_send_enter(cx);
+                            }),
+                        ),
                     )),
             ))
             .child(settings_form_section(
@@ -280,7 +282,7 @@ impl SettingsPanel {
                 self.settings_select_field(
                     "settings.interaction.default-encoding",
                     t!("settings.defaultEncoding"),
-                    Some(SharedString::from(t!("settings.defaultEncodingDesc"))),
+                    None,
                     (
                         nyaterm_core::character_encoding::CharacterEncoding::ALL
                             .into_iter()
@@ -296,12 +298,12 @@ impl SettingsPanel {
             ))
             .child(settings_form_section(
                 palette,
-                None,
+                Some(t!("settings.actionLinks")),
                 None,
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_0()
                     .child(settings_form_row(
                         palette,
                         t!("settings.actionLinks"),
@@ -312,6 +314,24 @@ impl SettingsPanel {
                             action_links_enabled,
                             cx.listener(|this, _, _, cx| {
                                 this.toggle_terminal_action_links(cx);
+                            }),
+                        ),
+                    ))
+                    .child(settings_form_row(
+                        palette,
+                        t!("settings.actionLinksInsertCommands"),
+                        Some(SharedString::from(t!(
+                            "settings.actionLinksInsertCommandsDesc"
+                        ))),
+                        settings_switch_with_enabled(
+                            palette,
+                            "terminal-action-links-insert-commands",
+                            self.settings
+                                .summary()
+                                .terminal_action_links_insert_commands,
+                            action_links_enabled,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_terminal_action_links_insert_commands(cx);
                             }),
                         ),
                     ))
@@ -458,56 +478,15 @@ fn terminal_action_matcher_row(
         checked,
         enabled,
     } = presentation;
-    div()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.input))
-        .px_3()
-        .py_2()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(rgb(palette.text))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py(px(1.))
-                                .rounded_sm()
-                                .bg(rgb(palette.surface_elevated))
-                                .font_family(crate::features::shell::gpui_code_font_family())
-                                .text_size(px(10.))
-                                .text_color(rgb(palette.text_muted))
-                                .child(example),
-                        ),
-                )
-                .child(
-                    div()
-                        .mt_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.text_dimmed))
-                        .child(description),
-                ),
-        )
-        .child(settings_switch_with_enabled(
-            palette, id, checked, enabled, on_click,
-        ))
+
+    let control = settings_switch_with_enabled(palette, id, checked, enabled, on_click);
+    nyaterm_ui::presentation::forms::terminal_action_matcher_row_body(
+        palette,
+        label.into(),
+        example.into(),
+        description.into(),
+        control.into_any_element(),
+    )
 }
 
 struct TerminalActionMatcherPresentation {

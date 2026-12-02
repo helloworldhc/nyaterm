@@ -371,7 +371,6 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.mark_user_activity();
         let keystroke = &event.keystroke;
         if keystroke.key != "escape" {
             self.connection_state.expand_list_search();
@@ -534,6 +533,7 @@ mod tests {
             auth: None,
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,

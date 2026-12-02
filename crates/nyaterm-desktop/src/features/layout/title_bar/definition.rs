@@ -1,6 +1,7 @@
 use gpui::{Action, Context, SharedString};
 use nyaterm_ui::NyaMenuItem;
 
+use super::session_toolbar::SessionToolbarAction;
 use crate::features::NyaTermApp;
 use crate::models::{HeaderStatusMode, SmartSplitMode};
 use crate::shortcuts;
@@ -23,6 +24,7 @@ pub(crate) enum TitleMenuCommand {
     ToggleTerminalZoom,
     ToggleBroadcast,
     TerminalClear,
+    TerminalLocalMode,
     RefitTerminals,
     Unsplit,
     Documentation,
@@ -30,15 +32,23 @@ pub(crate) enum TitleMenuCommand {
     ViewLogs,
     About,
     SetTheme(String),
+    FollowSystemTheme,
     SetTerminalTheme(Option<String>),
     SetLanguage(String),
     HideHeaderStatus,
+    ShowHeaderStatus,
     SetHeaderStatus(HeaderStatusMode),
+    SessionToolbarAction {
+        session_id: String,
+        action: SessionToolbarAction,
+    },
     TogglePanelFloating,
     TogglePanelMultiOpen,
     ResetPanelLayout,
     TogglePanelVisibility(String),
     TogglePadding,
+    ToggleWrapMarkers,
+    ToggleCommandBlocks,
     ToggleLineNumbers,
     ToggleTimestamps,
     SmartSplit(SmartSplitMode),
@@ -69,6 +79,7 @@ impl TitleMenuCommand {
             Self::ResetZoom => Box::new(shortcuts::ResetZoom),
             Self::QuickSwitch => Box::new(shortcuts::QuickSwitch),
             Self::TerminalClear => Box::new(shortcuts::TerminalClear),
+            Self::TerminalLocalMode => Box::new(shortcuts::TerminalLocalMode),
             Self::ManageSyncGroups => Box::new(shortcuts::ManageSyncGroups),
             Self::OpenSettings => Box::new(shortcuts::OpenSettings),
             Self::ToggleLeftSidebar => Box::new(shortcuts::ToggleLeftSidebar),
@@ -96,6 +107,7 @@ impl TitleMenuCommand {
                 | Self::ExportConfig
                 | Self::OpenSettings
                 | Self::SetTheme(_)
+                | Self::FollowSystemTheme
                 | Self::SetTerminalTheme(_)
                 | Self::SetLanguage(_)
         )

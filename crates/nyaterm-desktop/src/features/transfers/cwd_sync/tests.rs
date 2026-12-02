@@ -98,6 +98,7 @@ fn finish(
             let output = result
                 .map(|name| {
                     let entries = vec![SftpFileEntry {
+                        mtp_object: None,
                         name: name.into(),
                         path: format!("{target}/{name}"),
                         file_type: SftpFileType::File,
@@ -173,6 +174,7 @@ fn assert_directory(
 
 fn entry(name: &str, path: &str, file_type: SftpFileType) -> SftpFileEntry {
     SftpFileEntry {
+        mtp_object: None,
         name: name.into(),
         path: path.into(),
         file_type,
@@ -539,6 +541,61 @@ fn unknown_cwd_preserves_a_loaded_directory_until_the_first_report() {
         assert_directory(app, cx, &path(root, "shell"), "initial");
         report(app, cx, path(root, "reported"));
         assert_eq!(request_count(app, cx), count + 1);
+    });
+}
+
+#[test]
+fn local_tracking_becomes_ready_from_external_reports_without_enabling_auto_follow() {
+    use crate::models::transfer_ui::TransferCwdTracking;
+
+    with_browser(|app, cx, root| {
+        let count = request_count(app, cx);
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_transfer_browser_auto_sync_cwd(cx);
+                app.session.clear_cwd(SESSION);
+                assert_eq!(
+                    app.transfer_cwd_tracking(SESSION),
+                    TransferCwdTracking::Unconfigured
+                );
+                app.toggle_transfer_browser_auto_sync_cwd(cx);
+                assert!(!app.transfer_browser_auto_sync_cwd_enabled());
+                app.apply_session_cwd(SESSION, path(root, "literal trailing "), cx);
+                assert_eq!(
+                    app.transfer_cwd_tracking(SESSION),
+                    TransferCwdTracking::Ready
+                );
+                assert_eq!(
+                    app.transfer_browser_cwd_for_session(SESSION),
+                    Some(path(root, "literal trailing "))
+                );
+                assert!(!app.transfer_browser_auto_sync_cwd_enabled());
+                app.flush_transfer_panel_snapshot(cx);
+            })
+        });
+        assert_eq!(request_count(app, cx), count);
+    });
+}
+
+#[test]
+fn disabled_remote_tracking_does_not_become_ready_from_a_cached_directory() {
+    use crate::models::transfer_ui::TransferCwdTracking;
+
+    with_browser(|app, cx, _| {
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                let mut config = SshSessionConfig::default();
+                config.sftp.cwd_follow_mode = SftpCwdFollowMode::Off;
+                let metadata = app.session.metadata_mut(SESSION).unwrap();
+                metadata.ssh_config = Some(config.clone());
+                metadata.launch_config = SessionLaunchConfig::Ssh(Box::new(config));
+                app.session.update_cwd(SESSION, "/srv/cached".into());
+                assert_eq!(
+                    app.transfer_cwd_tracking(SESSION),
+                    TransferCwdTracking::Unavailable
+                );
+            })
+        });
     });
 }
 
@@ -929,6 +986,7 @@ fn tree_mode_follows_cwd_and_seeds_the_target_directory_listing() {
                         FileBrowserBackendKind::Local,
                         RemoteFilePath::new(parent.to_string_lossy().into_owned()),
                         Arc::new(vec![SftpFileEntry {
+                            mtp_object: None,
                             name: name.to_string_lossy().into_owned(),
                             path: child.to_string_lossy().into_owned(),
                             file_type: SftpFileType::Directory,

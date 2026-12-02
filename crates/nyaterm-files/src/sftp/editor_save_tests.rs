@@ -5,7 +5,8 @@ use super::{
 use nyaterm_transport::{SftpSettings, SshSessionConfig};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{
-    Attrs, Data, FileAttributes, Handle, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, FileAttributes, Handle, OpenFlags, Packet, SftpHandle, SftpString, Status,
+    StatusCode, Version,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ pub(super) struct MockFiles {
     fail_cleanup: bool,
     bad_replacement_size: bool,
     atomic_replace: bool,
+    omit_mtime: bool,
 }
 
 struct Peer {
@@ -87,12 +89,13 @@ impl russh_sftp::server::Handler for Peer {
     async fn open(
         &mut self,
         id: u32,
-        filename: String,
+        filename: SftpString,
         flags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        let filename = std::str::from_utf8(filename.as_bytes()).unwrap().to_owned();
         let mut files = self.files.lock().unwrap();
-        if flags.contains(OpenFlags::CREATE) {
+        if flags.contains(OpenFlags::CREATE) && !files.files.contains_key(&filename) {
             files.files.insert(filename.clone(), Vec::new());
             let (uid, gid) = files.temporary_owner.unwrap_or((1000, 1000));
             files.attributes.insert(
@@ -107,19 +110,23 @@ impl russh_sftp::server::Handler for Peer {
         } else if !files.files.contains_key(&filename) {
             return Err(StatusCode::NoSuchFile);
         }
+        if flags.contains(OpenFlags::TRUNCATE) {
+            files.files.get_mut(&filename).unwrap().clear();
+        }
         Ok(Handle {
             id,
-            handle: filename,
+            handle: filename.into(),
         })
     }
 
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        let handle = std::str::from_utf8(handle.as_bytes()).unwrap().to_owned();
         let mut files = self.files.lock().unwrap();
         let content = files.files.get_mut(&handle).ok_or(StatusCode::NoSuchFile)?;
         let offset = offset as usize;
@@ -131,10 +138,11 @@ impl russh_sftp::server::Handler for Peer {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        let handle = std::str::from_utf8(handle.as_bytes()).unwrap().to_owned();
         let files = self.files.lock().unwrap();
         let content = files.files.get(&handle).ok_or(StatusCode::NoSuchFile)?;
         let offset = offset as usize;
@@ -148,11 +156,12 @@ impl russh_sftp::server::Handler for Peer {
         })
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         Ok(ok(id))
     }
 
-    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let path = std::str::from_utf8(path.as_bytes()).unwrap().to_owned();
         let files = self.files.lock().unwrap();
         let content = files.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         Ok(Attrs {
@@ -168,7 +177,7 @@ impl russh_sftp::server::Handler for Peer {
                         content.len() as u64
                     },
                 ),
-                mtime: Some(1),
+                mtime: (!files.omit_mtime).then_some(1),
                 ..files.attributes[&path].clone()
             },
         })
@@ -177,9 +186,10 @@ impl russh_sftp::server::Handler for Peer {
     async fn setstat(
         &mut self,
         id: u32,
-        path: String,
+        path: SftpString,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        let path = std::str::from_utf8(path.as_bytes()).unwrap().to_owned();
         let mut files = self.files.lock().unwrap();
         if attrs.uid.is_some() || attrs.gid.is_some() {
             files.ownership_changes += 1;
@@ -212,14 +222,17 @@ impl russh_sftp::server::Handler for Peer {
     async fn rename(
         &mut self,
         id: u32,
-        oldpath: String,
-        newpath: String,
+        oldpath: SftpString,
+        newpath: SftpString,
     ) -> Result<Status, Self::Error> {
+        let oldpath = std::str::from_utf8(oldpath.as_bytes()).unwrap().to_owned();
+        let newpath = std::str::from_utf8(newpath.as_bytes()).unwrap().to_owned();
         rename(&mut self.files.lock().unwrap(), &oldpath, &newpath, false)?;
         Ok(ok(id))
     }
 
-    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        let filename = std::str::from_utf8(filename.as_bytes()).unwrap().to_owned();
         let mut files = self.files.lock().unwrap();
         if files.fail_cleanup && filename.contains(".nyaterm-backup-") {
             return Err(StatusCode::Failure);
@@ -311,6 +324,7 @@ fn save(service: &SftpService) -> anyhow::Result<RemoteTextWriteResult> {
     );
     service.write_text_document_path(
         &RemoteFilePath {
+            mtp_object: None,
             display_path: "/file.txt".into(),
             raw_path_token: None,
         },
@@ -595,4 +609,59 @@ fn write_text_file_reports_a_conflict_when_an_expected_file_is_missing() {
         .unwrap();
     assert!(matches!(result, SftpWriteTextResult::Conflict { .. }));
     assert!(!files.lock().unwrap().files.contains_key("/new.txt"));
+}
+
+#[test]
+fn encoded_sftp_documents_keep_bom_and_raw_revision_through_replacement() {
+    use nyaterm_core::file_encoding::{FileEncoding, FileReadEncoding, FileTextFormat};
+    for (atomic, omit_mtime) in [(true, false), (false, false), (true, true)] {
+        let (service, files) = seeded_service(atomic);
+        files.lock().unwrap().omit_mtime = omit_mtime;
+        let path = RemoteFilePath::new("/file.txt");
+        let format = FileTextFormat {
+            encoding: FileEncoding::Utf16Le,
+            bom: true,
+        };
+        let original = format.encode("中文\r\n", 1024).unwrap();
+        files
+            .lock()
+            .unwrap()
+            .files
+            .insert("/file.txt".into(), original.clone());
+        let document = service
+            .read_document_bytes(&path, 1024)
+            .unwrap()
+            .decode(FileReadEncoding::Auto)
+            .unwrap();
+        assert_eq!(document.format, format);
+        assert_eq!(
+            document.document.revision.content_sha256,
+            RemoteTextRevision::from_bytes(&original, document.document.revision.metadata.clone())
+                .content_sha256
+        );
+        let edited = format.encode("修改\r\n", 1024).unwrap();
+        let result = service
+            .write_document_bytes(&path, &edited, Some(document.document.revision), false)
+            .unwrap();
+        let RemoteTextWriteResult::Saved { revision } = result else {
+            panic!("expected saved document");
+        };
+        assert_eq!(files.lock().unwrap().files["/file.txt"], edited);
+        assert_eq!(files.lock().unwrap().files.len(), 1);
+        assert_eq!(
+            service.read_document_bytes(&path, 1024).unwrap().revision,
+            revision
+        );
+        files
+            .lock()
+            .unwrap()
+            .files
+            .insert("/file.txt".into(), original);
+        assert_eq!(
+            service
+                .write_document_bytes(&path, &edited, Some(revision), false)
+                .unwrap(),
+            RemoteTextWriteResult::Conflict
+        );
+    }
 }

@@ -5,13 +5,34 @@ use crate::features::NyaTermApp;
 use super::general_interaction::SettingsSaveKind;
 
 impl NyaTermApp {
-    pub(in crate::features) fn apply_android_adb_path(
+    pub(in crate::features) fn set_x11_mode(
         &mut self,
-        text: String,
+        mode: nyaterm_core::x11::X11Mode,
         cx: &mut Context<Self>,
     ) {
-        self.settings.set_android_adb_path(text);
-        self.save_general_settings(cx);
+        self.settings.set_x11_mode(mode);
+        self.save_terminal_settings(cx);
+        cx.notify();
+    }
+    pub(in crate::features) fn toggle_x11_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.settings.toggle_x11_clipboard();
+        self.save_terminal_settings(cx);
+        if let Some(controller) = self
+            .desktop_controller
+            .as_ref()
+            .and_then(|controller| controller.upgrade())
+        {
+            let service = controller.read(cx).x11_service();
+            if service.manager.is_running() {
+                self.notify_operation_at(
+                    self.shell.main_window().map(Into::into),
+                    "x11-clipboard-next-start",
+                    nyaterm_ui::notification::NyaNotificationKind::Warning,
+                    rust_i18n::t!("x11.clipboardNextStart").to_string(),
+                    cx,
+                );
+            }
+        }
         cx.notify();
     }
     /// Apply an edit from the X11 display box.
@@ -21,6 +42,12 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.set_terminal_x11_display(text);
+        cx.notify();
+    }
+
+    pub(in crate::features) fn toggle_terminal_bell(&mut self, cx: &mut Context<Self>) {
+        self.settings.toggle_terminal_bell();
+        self.save_terminal_settings(cx);
         cx.notify();
     }
 
@@ -97,6 +124,13 @@ impl NyaTermApp {
         self.save_terminal_settings(cx);
     }
 
+    pub(in crate::features) fn toggle_terminal_command_blocks(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.settings.summary().terminal_show_command_blocks;
+        self.settings.set_terminal_command_blocks(enabled);
+        self.apply_terminal_command_blocks_setting(cx);
+        self.save_terminal_settings(cx);
+    }
+
     pub(in crate::features) fn toggle_terminal_line_numbers(&mut self, cx: &mut Context<Self>) {
         self.settings.toggle_terminal_line_numbers();
         self.save_terminal_settings(cx);
@@ -107,19 +141,12 @@ impl NyaTermApp {
         mode: nyaterm_core::models::settings::TerminalWrapMode,
         cx: &mut Context<Self>,
     ) {
-        if mode == nyaterm_core::models::settings::TerminalWrapMode::None {
-            self.clear_terminal_block_selection(cx);
+        if self.settings.summary().terminal_wrap_mode == mode {
+            return;
         }
         self.settings.set_terminal_wrap_mode(mode);
+        self.sync_terminal_wrap_mode(cx);
         self.save_terminal_settings(cx);
-        let session_ids = self
-            .visible_terminal_session_ids()
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        for session_id in session_ids {
-            self.notify_terminal_surface_only(Some(&session_id), cx);
-        }
     }
 
     pub(in crate::features) fn toggle_terminal_wrap_markers(&mut self, cx: &mut Context<Self>) {
@@ -145,6 +172,17 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.toggle_terminal_reconnect_restore_cwd();
+        self.save_terminal_settings(cx);
+    }
+
+    pub(in crate::features) fn toggle_terminal_serial_reconnect_send_enter(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.toggle_terminal_serial_reconnect_send_enter();
+        if !self.settings.summary().terminal_serial_reconnect_send_enter {
+            self.terminal.cancel_all_serial_reconnect_enters();
+        }
         self.save_terminal_settings(cx);
     }
 
@@ -209,21 +247,11 @@ impl NyaTermApp {
         self.save_terminal_settings(cx);
     }
 
-    pub(in crate::features) fn reset_remote_monitoring_intervals(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) {
-        let defaults = nyaterm_core::AppSettingsSummary::default();
-        self.settings
-            .set_remote_stats_interval(defaults.ui_remote_stats_interval);
-        self.settings
-            .set_gpu_monitor_interval(defaults.ui_gpu_monitor_interval);
-        self.settings
-            .set_ascend_npu_monitor_interval(defaults.ui_ascend_npu_monitor_interval);
-        self.settings
-            .set_process_manager_interval(defaults.ui_process_manager_interval);
-        self.settings
-            .set_docker_manager_interval(defaults.ui_docker_manager_interval);
+    pub(in crate::features) fn reset_remote_monitoring(&mut self, cx: &mut Context<Self>) {
+        let users_changed = self.settings.reset_remote_monitoring();
+        if users_changed {
+            self.remote_stats_users_setting_changed(cx);
+        }
         self.sync_remote_monitoring_inputs(cx);
         self.save_terminal_settings(cx);
     }

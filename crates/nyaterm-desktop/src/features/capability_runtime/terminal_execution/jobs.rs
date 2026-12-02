@@ -376,6 +376,21 @@ impl NyaTermApp {
     ) -> Option<String> {
         if matches!(
             request.tool.as_str(),
+            nyaterm_mcp_protocol::tool::SFTP_TRANSFER_STATUS
+                | nyaterm_mcp_protocol::tool::SFTP_TRANSFER_CANCEL
+        ) {
+            let target = self
+                .mcp
+                .capabilities
+                .file_transfers
+                .target(&request.connection_id, request.arguments["jobId"].as_str()?)?;
+            return target
+                .connection_id()
+                .or_else(|| target.session_id())
+                .map(str::to_owned);
+        }
+        if matches!(
+            request.tool.as_str(),
             nyaterm_mcp_protocol::tool::TERMINAL_POLL | nyaterm_mcp_protocol::tool::TERMINAL_STOP
         ) {
             let id = request.arguments.get("jobId")?.as_str()?;
@@ -625,6 +640,8 @@ impl NyaTermApp {
                 .metadata(&session_id)
                 .and_then(|m| match &m.launch_config {
                     SessionLaunchConfig::Ssh(config) => Some(config.as_ref().clone()),
+                    SessionLaunchConfig::Et(config) => Some(config.ssh.clone()),
+                    SessionLaunchConfig::Mosh(config) => Some(config.ssh.clone()),
                     _ => None,
                 })
                 .ok_or_else(|| {

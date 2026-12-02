@@ -4,7 +4,7 @@
 //! selected, where the surface was painted. Parsing, snapshots and the wire
 //! protocol stay in `nyaterm-terminal` and `nyaterm-transport`.
 
-use nyaterm_terminal::selection::TerminalSelectionEndpoint;
+use nyaterm_terminal::selection::{TerminalBufferCellPos, TerminalSelectionEndpoint};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,20 +15,22 @@ use nyaterm_terminal::{TerminalOutputDecoder, TerminalScreen};
 use nyaterm_ui::NyaDocumentEditorState;
 
 use super::assist_state::TerminalAssistState;
+use super::bell::TerminalBellState;
 use super::command_suggestions::paste::SuggestionPasteContext;
 use super::editing_state::TerminalEditingState;
 use super::ime_state::TerminalImeState;
+use super::keyword_highlight_popup::KeywordHighlightPopupState;
 use super::terminal_surface::TerminalScrollbarDragState;
 use super::terminal_surface_entity::TerminalSurface;
 use crate::features::{FontResolutionStatus, terminal::ResolvedAppearanceFont};
 use crate::models::recording::ExecutionRecordingEvent;
 use crate::models::{
-    ActionLinkMenuState, ActionLinkTooltipState, RecordingHistorySearchEvent,
-    RecordingHistorySearchKey, TerminalFrameEvent, TerminalFramePipeline, TerminalSearchMode,
+    ActionLinkMenuState, ActionLinkTooltipState, TerminalFrameEvent, TerminalFramePipeline,
     TerminalSelection, TerminalSelectionTextError, TerminalViewState,
 };
 
 pub(in crate::features) struct TerminalFeatureState {
+    pub(super) bell: TerminalBellState,
     pub(super) search: TerminalSearchState,
     pub(super) view: TerminalViewRuntimeState,
     pub(super) input: TerminalInputState,
@@ -39,6 +41,30 @@ pub(in crate::features) struct TerminalFeatureState {
     pub(super) layout: TerminalLayoutState,
     pub(super) menus: TerminalMenuState,
     pub(super) paint: TerminalPaintCacheState,
+    pub(super) keyword_popup: KeywordHighlightPopupState,
+    pub(super) local_mode: TerminalLocalModeState,
+}
+
+/// Keyboard-driven local selection mode.
+///
+/// Only one focused session can be in local mode at a time. The cursor is an
+/// absolute-buffer position; the mouse selection state remains the single
+/// source of truth for copied text and painted selection.
+pub(super) struct TerminalLocalModeState {
+    pub(super) session_id: Option<String>,
+    pub(super) cursor: TerminalBufferCellPos,
+    pub(super) anchor: Option<TerminalBufferCellPos>,
+    pub(super) history: nyaterm_terminal::TerminalHistoryState,
+    pub(super) preferred_col: usize,
+    pub(super) pending_end: bool,
+}
+
+impl TerminalLocalModeState {
+    pub(super) fn is_active_for(&self, session_id: Option<&str>) -> bool {
+        self.session_id
+            .as_deref()
+            .is_some_and(|active| Some(active) == session_id)
+    }
 }
 
 /// Focus handles the terminal feature needs at construction time.
@@ -47,20 +73,19 @@ pub(in crate::features) struct TerminalFeatureFocus {
     pub terminal: FocusHandle,
 }
 
-/// In-terminal find bar and recording history search.
+/// In-terminal find bar. Inactive panes retain their query when switching tabs.
 pub(super) struct TerminalSearchState {
     pub(super) open: bool,
     pub(super) query: String,
-    pub(super) mode: TerminalSearchMode,
     pub(super) case_sensitive: bool,
     pub(super) regex: bool,
     pub(super) whole_word: bool,
-    /// Runtime-only per-session preference; missing sessions use the default `true`.
-    pub(super) wrap_around_by_session: HashMap<String, bool>,
     pub(super) active_index: usize,
+    pub(super) inactive_queries: HashMap<String, String>,
+    pub(super) refresh_task: Option<Task<()>>,
+    pub(super) generation: u64,
+    pub(super) initial_anchor: Option<(usize, usize)>,
     pub(super) full_search_ready_at: Instant,
-    pub(super) history_pending_key: Option<RecordingHistorySearchKey>,
-    pub(super) history_result: Option<RecordingHistorySearchEvent>,
 }
 
 /// Live terminal views, their surfaces, and the frame/scroll pipeline.
@@ -87,6 +112,38 @@ pub(super) struct TerminalInputState {
     pub(super) focus_active: bool,
     pub(super) focus_subscriptions: Vec<Subscription>,
     pub(super) ime: TerminalImeState,
+    serial_reconnect_enters: HashMap<String, u64>,
+    next_serial_reconnect_enter: u64,
+}
+
+impl TerminalFeatureState {
+    pub(in crate::features) fn begin_serial_reconnect_enter(&mut self, session_id: String) -> u64 {
+        self.input.next_serial_reconnect_enter =
+            self.input.next_serial_reconnect_enter.wrapping_add(1);
+        let token = self.input.next_serial_reconnect_enter;
+        self.input.serial_reconnect_enters.insert(session_id, token);
+        token
+    }
+
+    pub(in crate::features) fn take_serial_reconnect_enter(
+        &mut self,
+        session_id: &str,
+        token: u64,
+    ) -> bool {
+        if self.input.serial_reconnect_enters.get(session_id) != Some(&token) {
+            return false;
+        }
+        self.input.serial_reconnect_enters.remove(session_id);
+        true
+    }
+
+    pub(in crate::features) fn cancel_serial_reconnect_enter(&mut self, session_id: &str) {
+        self.input.serial_reconnect_enters.remove(session_id);
+    }
+
+    pub(in crate::features) fn cancel_all_serial_reconnect_enters(&mut self) {
+        self.input.serial_reconnect_enters.clear();
+    }
 }
 
 /// Dedicated multi-line paste editor state backed by gpui-kit's editor.
@@ -279,6 +336,8 @@ pub(super) struct TerminalLayoutState {
     pub(super) scale_factor: f32,
     pub(super) cell_metrics: Option<(f32, f32)>,
     pub(super) font_metrics_cache: Option<TerminalFontMetricsCache>,
+    /// Window-local zoom; the configured font size remains the reset baseline.
+    zoom_font_size: Option<u16>,
     /// Runtime-only fallback used when the configured font is unavailable or proportional.
     pub(super) terminal_font_override: Option<ResolvedAppearanceFont>,
     pub(super) terminal_font_resolution: Option<FontResolutionStatus>,
@@ -300,10 +359,18 @@ pub(super) struct TerminalFontMetricsCache {
     pub(super) cell_width: f32,
 }
 
+/// Word resolved from the right-click position for highlight-only menu entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalContextWord {
+    pub(super) session_id: String,
+    pub(super) text: String,
+}
+
 /// Terminal actions overlay and context menu.
 pub(super) struct TerminalMenuState {
     pub(super) actions_open: bool,
     pub(super) actions_focus: FocusHandle,
+    pub(super) context_word: Option<TerminalContextWord>,
     pub(super) action_link_menu: Option<ActionLinkMenuState>,
     pub(super) action_link_menu_generation: u64,
     pub(super) action_link_tooltip: Option<ActionLinkTooltipState>,
@@ -404,18 +471,19 @@ impl TerminalFeatureState {
         focus: TerminalFeatureFocus,
     ) -> Self {
         Self {
+            bell: TerminalBellState::default(),
             search: TerminalSearchState {
                 open: false,
                 query: String::new(),
-                mode: TerminalSearchMode::Buffer,
                 case_sensitive: false,
                 regex: false,
                 whole_word: false,
-                wrap_around_by_session: HashMap::new(),
                 active_index: 0,
+                inactive_queries: HashMap::new(),
+                refresh_task: None,
+                generation: 0,
+                initial_anchor: None,
                 full_search_ready_at: Instant::now(),
-                history_pending_key: None,
-                history_result: None,
             },
             view: TerminalViewRuntimeState {
                 views: HashMap::new(),
@@ -437,6 +505,8 @@ impl TerminalFeatureState {
                 focus_active: false,
                 focus_subscriptions: Vec::new(),
                 ime: TerminalImeState::default(),
+                serial_reconnect_enters: HashMap::new(),
+                next_serial_reconnect_enter: 0,
             },
             paste: TerminalPasteReviewState::new(),
             assist: TerminalAssistState::new(),
@@ -472,12 +542,14 @@ impl TerminalFeatureState {
                 scale_factor,
                 cell_metrics: None,
                 font_metrics_cache: None,
+                zoom_font_size: None,
                 terminal_font_override: None,
                 terminal_font_resolution: None,
             },
             menus: TerminalMenuState {
                 actions_open: false,
                 actions_focus: focus.actions,
+                context_word: None,
                 action_link_menu: None,
                 action_link_menu_generation: 0,
                 action_link_tooltip: None,
@@ -487,43 +559,21 @@ impl TerminalFeatureState {
             paint: TerminalPaintCacheState {
                 cached_keyword_highlight_rules: None,
             },
+            keyword_popup: KeywordHighlightPopupState::default(),
+            local_mode: TerminalLocalModeState {
+                session_id: None,
+                cursor: TerminalBufferCellPos::new(0, 0),
+                anchor: None,
+                history: Default::default(),
+                preferred_col: 0,
+                pending_end: false,
+            },
         }
-    }
-
-    pub(in crate::features) fn set_search_mode(&mut self, mode: TerminalSearchMode) {
-        self.search.mode = mode;
-    }
-
-    pub(in crate::features) fn search_wrap_around(&self, session_id: Option<&str>) -> bool {
-        session_id
-            .filter(|session_id| !session_id.is_empty())
-            .and_then(|session_id| self.search.wrap_around_by_session.get(session_id).copied())
-            .unwrap_or(true)
-    }
-
-    pub(in crate::features) fn toggle_search_wrap_around(
-        &mut self,
-        session_id: Option<&str>,
-    ) -> bool {
-        let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) else {
-            return true;
-        };
-        let enabled = !self.search_wrap_around(Some(session_id));
-        if enabled {
-            self.search.wrap_around_by_session.remove(session_id);
-        } else {
-            self.search
-                .wrap_around_by_session
-                .insert(session_id.to_string(), false);
-        }
-        enabled
     }
 
     pub(in crate::features) fn move_search_session_state(&mut self, from: &str, to: &str) {
-        if let Some(wrap_around) = self.search.wrap_around_by_session.remove(from) {
-            self.search
-                .wrap_around_by_session
-                .insert(to.to_string(), wrap_around);
+        if let Some(query) = self.search.inactive_queries.remove(from) {
+            self.search.inactive_queries.insert(to.into(), query);
         }
     }
 
@@ -532,19 +582,11 @@ impl TerminalFeatureState {
             .commands
             .path_completion
             .cancel_session(session_id);
-        self.search.wrap_around_by_session.remove(session_id);
     }
 
     #[cfg(test)]
     pub(in crate::features) fn buffer_search_is_open(&self) -> bool {
-        self.search.open && self.search.mode == TerminalSearchMode::Buffer
-    }
-
-    /// Raise the find-bar flag without the focus and text-input choreography
-    /// `NyaTermApp::open_terminal_search` performs, which needs a `Window`.
-    #[cfg(test)]
-    pub(in crate::features) fn open_search_for_test(&mut self) {
-        self.search.open = true;
+        self.search.open
     }
 
     pub(in crate::features) fn input_focus(&self) -> &FocusHandle {
@@ -599,6 +641,7 @@ impl TerminalFeatureState {
         self.selection.click_anchor = None;
         let had_interaction = self.selection.selection.take().is_some()
             || self.selection.dragging
+            || self.menus.context_word.is_some()
             || self.menus.action_link_menu.is_some()
             || self.menus.action_link_tooltip.is_some();
         self.selection.text.invalidate();
@@ -611,6 +654,7 @@ impl TerminalFeatureState {
         self.menus.action_link_menu = None;
         self.menus.action_link_tooltip = None;
         self.menus.action_link_hover_pending = None;
+        self.menus.context_word = None;
         had_interaction
     }
 
@@ -644,6 +688,24 @@ impl TerminalFeatureState {
 
     pub(in crate::features) fn cell_metrics(&self) -> Option<(f32, f32)> {
         self.layout.cell_metrics
+    }
+
+    pub(in crate::features) fn effective_font_size(&self, configured: u16) -> u16 {
+        self.layout.zoom_font_size.unwrap_or(configured)
+    }
+
+    pub(in crate::features) fn adjust_font_zoom(&mut self, configured: u16, delta: i16) -> bool {
+        let current = self.effective_font_size(configured);
+        let next = (i32::from(current) + i32::from(delta)).clamp(8, 72) as u16;
+        if next == current {
+            return false;
+        }
+        self.layout.zoom_font_size = (next != configured).then_some(next);
+        true
+    }
+
+    pub(in crate::features) fn reset_font_zoom(&mut self) -> bool {
+        self.layout.zoom_font_size.take().is_some()
     }
 
     pub(in crate::features) fn invalidate_cell_metrics(&mut self) {
@@ -774,7 +836,7 @@ mod tests {
     use nyaterm_terminal::{TerminalOutputDecoder, TerminalScreen};
 
     use super::{LostTerminalSelectionRecovery, TerminalFeatureFocus, TerminalFeatureState};
-    use crate::models::{TerminalFramePipeline, TerminalSearchMode};
+    use crate::models::TerminalFramePipeline;
 
     fn terminal_state() -> TerminalFeatureState {
         let cx = TestAppContext::single();
@@ -795,38 +857,25 @@ mod tests {
     }
 
     #[test]
+    fn local_mode_state_tracks_the_active_session() {
+        let mut state = terminal_state();
+        assert!(!state.local_mode.is_active_for(Some("s1")));
+        state.local_mode.session_id = Some("s1".to_string());
+        assert!(state.local_mode.is_active_for(Some("s1")));
+        assert!(!state.local_mode.is_active_for(Some("s2")));
+        assert!(!state.local_mode.is_active_for(None));
+    }
+
+    #[test]
     fn terminal_owner_projects_overlay_visibility_and_search_mode() {
         let mut state = terminal_state();
         state.menus.actions_open = true;
         state.search.open = true;
-        state.set_search_mode(TerminalSearchMode::History);
 
         let overlays = state.overlay_visibility();
         assert!(!overlays.paste_review);
         assert!(overlays.actions);
-        assert!(!state.buffer_search_is_open());
-
-        state.set_search_mode(TerminalSearchMode::Buffer);
         assert!(state.buffer_search_is_open());
-    }
-
-    #[test]
-    fn terminal_search_wrap_around_is_session_local_and_runtime_only() {
-        let mut state = terminal_state();
-
-        assert!(state.search_wrap_around(Some("session-a")));
-        assert!(state.search_wrap_around(Some("session-b")));
-        assert!(!state.toggle_search_wrap_around(Some("session-a")));
-        assert!(!state.search_wrap_around(Some("session-a")));
-        assert!(state.search_wrap_around(Some("session-b")));
-
-        state.move_search_session_state("session-a", "session-c");
-        assert!(state.search_wrap_around(Some("session-a")));
-        assert!(!state.search_wrap_around(Some("session-c")));
-
-        state.remove_search_session_state("session-c");
-        assert!(state.search_wrap_around(Some("session-c")));
-        assert!(state.search_wrap_around(None));
     }
 
     #[test]

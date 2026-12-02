@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import plistlib
+import hashlib
+import json
 import os
 import io
 import shutil
@@ -25,6 +27,8 @@ import verify_native_package  # noqa: E402
 
 @contextmanager
 def staged_package(target: str):
+    import spice_release
+    from scripts.tests.test_verify_native_package import stage_spice_fixture, fixture_spice_locked_files
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         binary = root / "build" / "nyaterm"
@@ -56,6 +60,10 @@ def staged_package(target: str):
             mock.patch.object(package_native.windows_msi, "find_wix", return_value="wix"),
             mock.patch.object(package_native, "run", side_effect=run),
             mock.patch.object(package_native, "linux_deb_dependencies", return_value="libc6"),
+            mock.patch.object(package_native.linux_appimage, "bundle_openssl"),
+            mock.patch.object(package_native, "spice_glibc_requirement", return_value="2.35"),
+            mock.patch.object(package_native, "copy_spice_resources", side_effect=stage_spice_fixture),
+            mock.patch.object(spice_release, "locked_files", side_effect=fixture_spice_locked_files),
         ):
             package_native.WORK_DIR.mkdir()
             package_native.DIST_DIR.mkdir()
@@ -64,9 +72,11 @@ def staged_package(target: str):
 
 class PackageNativeTests(unittest.TestCase):
     def setUp(self):
-        from scripts.tests.test_verify_native_package import stage_android_fixture
+        from scripts.tests.test_verify_native_package import stage_android_fixture, stage_spice_fixture
         patcher = mock.patch.object(package_native, "copy_android_resources", side_effect=stage_android_fixture)
         patcher.start(); self.addCleanup(patcher.stop)
+        spice_patcher = mock.patch.object(package_native, "copy_spice_resources", side_effect=stage_spice_fixture)
+        spice_patcher.start(); self.addCleanup(spice_patcher.stop)
 
     @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
     def test_real_deb_icons_are_readable_root_owned_and_repaired_on_configure(self) -> None:
@@ -127,7 +137,7 @@ class PackageNativeTests(unittest.TestCase):
                         self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"],
                                          "-C\x1fdebuginfo=1\x1f-C\x1ftarget-feature=+crt-static")
                     else:
-                        self.assertIsNone(environment)
+                        self.assertEqual(environment["NYATERM_COMPONENT_TARGET"], target)
 
     def test_portable_packages_match_shared_contract_for_both_architectures(self) -> None:
         for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
@@ -207,11 +217,36 @@ class PackageNativeTests(unittest.TestCase):
                 self.assertEqual(plist["CFBundleName"], identity.display_name)
                 self.assertEqual(plist["CFBundleIdentifier"], identity.macos_identifier)
                 self.assertEqual(plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"], list(identity.url_schemes))
+                document = plist["CFBundleDocumentTypes"][0]
+                self.assertEqual(document["LSHandlerRank"], "Alternate")
+                self.assertEqual(document["CFBundleTypeRole"], "Viewer")
+                declaration = plist["UTImportedTypeDeclarations"][0]
+                self.assertEqual(document["LSItemContentTypes"], [declaration["UTTypeIdentifier"]])
+                self.assertEqual(declaration["UTTypeTagSpecification"]["public.filename-extension"], ["vv"])
+                self.assertEqual(declaration["UTTypeTagSpecification"]["public.mime-type"], "application/x-virt-viewer")
                 self.assertTrue((root / "work" / "dmg" / identity.macos_bundle_name).is_dir())
                 self.assertEqual((root / "work" / "dmg" / "Applications").readlink().as_posix(), "/Applications")
                 archive = next((root / "dist").glob("*.tar.gz"))
                 with tarfile.open(archive) as handle:
                     self.assertIn(f"{identity.macos_bundle_name}/Contents/MacOS/NyaTerm", handle.getnames())
+
+    def test_base_macos_bundle_signs_mcp_without_optional_native_resources(self) -> None:
+        with staged_package("aarch64-apple-darwin") as (root, binary, info):
+            with mock.patch.object(package_native, "run") as run:
+                package_native.create_macos_packages(binary, info, "2.0.0", "2.0.0")
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertTrue(any(command[0] == "codesign" and command[-1].endswith("nyaterm-mcp") for command in commands))
+            with tarfile.open(next((root / "dist").glob("*.tar.gz"))) as archive:
+                self.assertFalse(any("/spice/" in name or "/adb/" in name or "-helper" in name for name in archive.getnames()))
+
+    def test_nsis_base_installer_does_not_own_optional_component_directories(self) -> None:
+        with staged_package("x86_64-pc-windows-msvc") as (root, binary, info):
+            package_native.create_windows_packages(binary, info, "2.0.0", "2.0.0")
+            script = (root / "work/nyaterm-installer.nsi").read_text(encoding="utf-8")
+            self.assertNotIn('File "spice', script)
+            self.assertNotIn('RMDir "$INSTDIR\\spice', script)
+            self.assertFalse((root / "work/windows-installer/spice").exists())
+            self.assertFalse((root / "work/windows-installer/adb").exists())
 
     def test_run_with_retry_retries_transient_command_failures(self) -> None:
         failure = subprocess.CalledProcessError(1, ["hdiutil", "create"])
@@ -239,6 +274,8 @@ class PackageNativeTests(unittest.TestCase):
                     desktop = payload / "usr" / "share" / "applications" / identity.linux_desktop_file
                     executable = "nyaterm" if payload.name == "NyaTerm.AppDir" else f"/opt/{identity.desktop_id}/nyaterm"
                     verify_native_package.verify_linux_desktop(desktop.read_text(), executable, str(desktop), identity)
+                    package_native.spice_associations.verify_linux_mime(
+                        (payload / "usr/share/mime/packages" / f"{identity.desktop_id}-spice.xml").read_bytes())
                     for size in package_native.linux_icons.ICON_SIZES:
                         icon = payload / "usr/share/icons/hicolor" / size / "apps" / f"{identity.desktop_id}.png"
                         self.assertTrue(icon.is_file())
@@ -329,7 +366,7 @@ class PackageNativeTests(unittest.TestCase):
         )
 
     def test_helper_binaries_resolve_beside_the_application(self) -> None:
-        self.assertIn("nyaterm-rdp-helper", package_native.HELPER_BINS)
+        self.assertNotIn("nyaterm-rdp-helper", package_native.HELPER_BINS)
         self.assertIn("nyaterm-mcp", package_native.HELPER_BINS)
         with mock.patch.dict("os.environ", {}, clear=True):
             linux = package_native.helper_binary_paths("x86_64-unknown-linux-gnu")
@@ -438,7 +475,7 @@ class PackageNativeTests(unittest.TestCase):
             r'DeleteRegKey HKCU "Software\Classes\nyaterm"',
             script,
         )
-        for scheme in ("nyaterm", "ssh", "telnet"):
+        for scheme in ("nyaterm", "ssh", "mosh", "et", "telnet"):
             self.assertIn(f'ReadRegStr $0 HKCU "Software\\Classes\\{scheme}\\shell\\open\\command" ""', script)
             self.assertIn(f'DeleteRegKey HKCU "Software\\Classes\\{scheme}"', script)
         self.assertIn('StrCmp $0', script)
@@ -449,7 +486,7 @@ class PackageNativeTests(unittest.TestCase):
             package_native.write_desktop_file(path, "/opt/nyaterm/nyaterm")
             desktop = path.read_text(encoding="utf-8")
         self.assertIn("Exec=/opt/nyaterm/nyaterm %U\n", desktop)
-        self.assertIn("MimeType=x-scheme-handler/nyaterm;x-scheme-handler/ssh;x-scheme-handler/telnet;\n", desktop)
+        self.assertIn("MimeType=x-scheme-handler/nyaterm;x-scheme-handler/ssh;x-scheme-handler/mosh;x-scheme-handler/et;x-scheme-handler/telnet;application/x-virt-viewer;\n", desktop)
 
     def test_deb_dependencies_cover_helper_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

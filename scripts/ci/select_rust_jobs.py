@@ -16,16 +16,23 @@ OUTPUTS = ("run_rust", "run_tmux", "run_plugin_sdk", "run_python", "run_workflow
 
 # Explicit registration makes a new crate fail closed until its CI impact is reviewed.
 KNOWN_CRATES = frozenset({
+    "nyaterm-remote-monitor-gpui",
+    "nyaterm-connections-gpui",
+    "nyaterm-file-browser-gpui",
+    "nyaterm-ai-gpui",
+    "nyaterm-notes-gpui",
+    "nyaterm-browser",
+    "nyaterm-executor", "nyaterm-host-tools-gpui",
     "nyaterm-i18n", "nyaterm-completion-runtime",
     "nyaterm-ai-client", "nyaterm-cloud-storage", "nyaterm-updater", "nyaterm-preview", "nyaterm-translation-client",
     "nyaterm-agent-client", "nyaterm-app", "nyaterm-core",
     "nyaterm-android", "nyaterm-desktop", "nyaterm-mcp",
+    "nyaterm-mosh", "nyaterm-et", "nyaterm-x11",
     "nyaterm-files", "nyaterm-recording", "nyaterm-remote-ops",
     "nyaterm-mcp-host", "nyaterm-mcp-protocol", "nyaterm-otp", "nyaterm-plugin-api",
-    "nyaterm-plugin-host", "nyaterm-rdp-helper", "nyaterm-windows-rdp",
+    "nyaterm-plugin-host", "nyaterm-windows-rdp",
     "nyaterm-remote-desktop", "nyaterm-store", "nyaterm-sync", "nyaterm-terminal",
-    "nyaterm-terminal-gpui", "nyaterm-terminal-runtime", "nyaterm-transport", "nyaterm-ui", "nyaterm-vnc-helper",
-    "nyaterm-android-helper",
+    "nyaterm-terminal-gpui", "nyaterm-terminal-runtime", "nyaterm-transport", "nyaterm-ui",
 })
 
 # Include transitive local dependencies, not reverse dependencies. The real tmux
@@ -33,7 +40,7 @@ KNOWN_CRATES = frozenset({
 # Manifest-closure tests guard both sets against dependency drift.
 TMUX_CRATES = frozenset({
     "nyaterm-transport", "nyaterm-terminal", "nyaterm-core", "nyaterm-android",
-    "nyaterm-plugin-api", "nyaterm-mcp-protocol",
+    "nyaterm-plugin-api", "nyaterm-mcp-protocol", "nyaterm-mosh", "nyaterm-et",
 })
 PLUGIN_SDK_CRATES = frozenset({
     "nyaterm-plugin-api", "nyaterm-plugin-host", "nyaterm-core",

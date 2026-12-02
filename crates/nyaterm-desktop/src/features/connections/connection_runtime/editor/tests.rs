@@ -8,6 +8,51 @@ use crate::features::connections::connection_runtime::helpers::{
 };
 use crate::models::{ConnectionEditorPasswordSource, ConnectionPasswordEdit};
 
+#[test]
+fn connection_type_preferences_initialize_protocol_defaults_and_route_narrow_selections() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::models::ConnectionKindTab;
+    use crate::test_support::TestAppCleanup;
+    use gpui::TestAppContext;
+
+    let root = TestTempDir::new("nyaterm-preferred-connection-type");
+    let mut cx = TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "local");
+    app.update(&mut cx, |app, cx| {
+        for (kind, port) in [
+            (ConnectionKindTab::Ssh, "22"),
+            (ConnectionKindTab::Telnet, "23"),
+            (ConnectionKindTab::Rdp, "3389"),
+            (ConnectionKindTab::Vnc, "5900"),
+            (ConnectionKindTab::Adb, "5555"),
+            (ConnectionKindTab::Ftp, "21"),
+        ] {
+            app.settings.reset_connection_type_layout();
+            while app.settings.move_connection_type(kind, false) {}
+            let draft = app.new_preferred_connection_editor_state(None, false, cx);
+            assert_eq!(draft.kind, kind);
+            assert_eq!(draft.port, port);
+        }
+        let draft = app.new_preferred_connection_editor_state(None, false, cx);
+        app.connection_state.begin_editor(draft);
+        // These two protocols previously had no narrow-selector event routing.
+        for kind in [ConnectionKindTab::Adb, ConnectionKindTab::Ftp] {
+            app.on_select_changed("connection-editor-kind", Some(kind.persistence_id()), cx);
+            assert_eq!(
+                app.connection_state.active_editor_draft().unwrap().kind,
+                kind
+            );
+        }
+        app.settings
+            .set_connection_type_visible(ConnectionKindTab::Ftp, false);
+        assert_eq!(
+            app.connection_state.active_editor_draft().unwrap().kind,
+            ConnectionKindTab::Ftp
+        );
+    });
+}
+
 fn connection(id: &str, group_id: Option<&str>, sort_order: i32) -> SavedConnection {
     // The older saved format omits timestamps and optional editor metadata.
     serde_json::from_value(json!({
@@ -917,4 +962,274 @@ fn saving_default_sessions_persists_all_modified_protocols_before_closing() {
     assert!(app.read_with(cx, |app, _| {
         app.connection_state.active_editor_draft().is_none()
     }));
+}
+
+#[test]
+fn open_new_connection_after_save_applies_only_to_new_connections() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::test_support::TestAppCleanup;
+    let root = TestTempDir::new("nyaterm-open-new-connection");
+    let mut cx = gpui::TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "local");
+    app.update(&mut cx, |app, _| {
+        // Explicit entry points keep working, and editing an existing
+        // connection never starts it after the preference is enabled.
+        assert!(!app.connection_editor_connect_after_save(None, false));
+        assert!(app.connection_editor_connect_after_save(None, true));
+        assert!(!app.connection_editor_connect_after_save(Some("saved"), false));
+        assert!(app.connection_editor_connect_after_save(Some("saved"), true));
+
+        let mut settings = app.settings.summary().clone();
+        settings.open_new_connection_after_save = true;
+        app.settings.replace_summary(settings);
+
+        assert!(app.connection_editor_connect_after_save(None, false));
+        assert!(app.connection_editor_connect_after_save(None, true));
+        assert!(!app.connection_editor_connect_after_save(Some("saved"), false));
+    });
+}
+
+#[test]
+fn connection_test_slot_is_generation_scoped_and_cancelled_on_close() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::test_support::TestAppCleanup;
+
+    let root = TestTempDir::new("nyaterm-connection-test-slot");
+    let mut cx = gpui::TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "local");
+    app.update(&mut cx, |app, cx| {
+        let draft = app.new_preferred_connection_editor_state(None, false, cx);
+        app.connection_state.begin_editor(draft);
+        let (generation, attempt) = app
+            .connection_state
+            .begin_editor_test()
+            .expect("an open draft can be tested");
+        assert!(app.connection_state.editor_test_in_flight());
+        assert!(
+            app.connection_state.begin_editor_test().is_none(),
+            "only one test may run at a time"
+        );
+
+        app.connection_state.cancel_editor_test();
+        assert!(attempt.is_cancelled());
+        assert!(!app.connection_state.editor_test_in_flight());
+        assert!(
+            !app.connection_state.finish_editor_test(generation),
+            "a cancelled generation cannot publish a late result"
+        );
+    });
+}
+
+#[test]
+fn explicit_adb_discovery_is_scoped_to_the_android_editor_tab() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::models::ConnectionKindTab;
+    use crate::test_support::TestAppCleanup;
+    use gpui::TestAppContext;
+
+    let root = TestTempDir::new("nyaterm-android-discovery-lease");
+    let mut cx = TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "local");
+    app.update(&mut cx, |app, cx| {
+        // Nothing consumes discovery before an Android tab or view exists.
+        assert!(!app.android_discovery_needed());
+        assert!(!app.android.holds_discovery());
+
+        let draft = app.new_preferred_connection_editor_state(None, false, cx);
+        app.connection_state.begin_editor(draft);
+        app.connection_state.set_editor_kind(ConnectionKindTab::Ssh);
+        app.sync_android_discovery();
+        assert!(!app.android.holds_discovery());
+
+        // The new Android editor must allow choosing MTP before installing ADB.
+        let installed_component = app.plugins.native_launch_fixture.take();
+        app.connection_state.set_editor_kind(ConnectionKindTab::Adb);
+        app.prepare_android_editor_tracker(cx);
+        app.sync_android_discovery();
+        assert!(!app.android.holds_discovery());
+        // Explicit ADB refresh acquires discovery while this editor is visible.
+        app.plugins.native_launch_fixture = installed_component;
+        app.prepare_android_tracker(cx);
+        app.sync_android_discovery();
+        assert!(app.android.holds_discovery());
+
+        // Switching the tab away releases it, so adb does not outlive the tab.
+        app.connection_state.set_editor_kind(ConnectionKindTab::Ssh);
+        app.sync_android_discovery();
+        assert!(!app.android.holds_discovery());
+
+        // Closing the editor is the other exit.
+        app.connection_state.set_editor_kind(ConnectionKindTab::Adb);
+        app.prepare_android_tracker(cx);
+        app.sync_android_discovery();
+        assert!(app.android.holds_discovery());
+        app.close_connection_editor(cx);
+        assert!(!app.android_discovery_needed());
+        assert!(!app.android.holds_discovery());
+    });
+}
+
+#[test]
+fn discovery_without_a_tracker_is_restarted_after_a_release() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::test_support::TestAppCleanup;
+    use gpui::TestAppContext;
+
+    let root = TestTempDir::new("nyaterm-android-tracker-restart");
+    let mut cx = TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "local");
+    app.update(&mut cx, |app, _cx| {
+        // Nothing consumes discovery, so nothing may start a tracker.
+        assert!(!app.android.holds_discovery());
+        assert!(!app.android_needs_tracker());
+
+        // A consumer without an editor tab (a saved connection opening a view)
+        // still needs a tracker of its own.
+        app.android.sync_discovery(true);
+        assert!(app.android.holds_discovery());
+        assert!(!app.android.tracker.is_active());
+        assert!(app.android_needs_tracker());
+
+        // Releasing stops it; a later consumer must be able to start it again.
+        app.android.sync_discovery(false);
+        assert!(!app.android_needs_tracker());
+        app.android.sync_discovery(true);
+        assert!(app.android_needs_tracker());
+    });
+}
+
+#[test]
+fn mosh_editor_save_preserves_credentials_settings_and_unknown_extensions() {
+    let original: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"mosh", "name":"Mosh", "type":"mosh", "host":"example.test",
+        "username":"alice", "port":2222,
+        "mosh":{"server_path":"/opt/mosh-server", "udp_port_start":60100,
+            "udp_port_end":60105, "prediction":"never", "future":42},
+        "auth":{"mode":"password", "password":"fixture-password"},
+        "future_top_level":true
+    }))
+    .unwrap();
+    let root = TestTempDir::new("nyaterm-mosh-editor");
+    let store = ConnectionStore::open(&root).unwrap();
+    store.save_connection(&original).unwrap();
+    let mut editor = connection_editor_from_saved(original, false);
+    assert_eq!(editor.kind, crate::models::ConnectionKindTab::Mosh);
+    assert_eq!(editor.mosh.port_start, "60100");
+    editor.mosh.udp_host = "udp.example.test".into();
+    let saved = build_saved_connection_from_editor(&editor).unwrap();
+    assert!(
+        matches!(&saved.config, nyaterm_core::ConnectionType::Mosh { port: 2222, mosh, .. }
+        if mosh.udp_host == "udp.example.test")
+    );
+    save_editor_connection(&store, saved, None, Some(ConnectionPasswordEdit::Keep)).unwrap();
+    let saved = store.get_connection("mosh").unwrap().unwrap();
+    let value = serde_json::to_value(&saved).unwrap();
+    assert_eq!(value["mosh"]["future"], 42);
+    assert_eq!(value["future_top_level"], true);
+    let reopened = connection_editor_from_saved(saved, false);
+    assert_eq!(reopened.password, "fixture-password");
+    assert_eq!(reopened.mosh, editor.mosh);
+    editor.mosh.port_end = "60000".into();
+    assert!(matches!(
+        build_saved_connection_from_editor(&editor),
+        Err(crate::features::connections::connection_runtime::helpers::ConnectionEditorValidationError::MoshInvalid(_))
+    ));
+}
+
+#[test]
+fn et_editor_save_preserves_credentials_settings_and_unknown_extensions() {
+    let original: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"et", "name":"Et", "type":"et", "host":"example.test",
+        "username":"alice", "port":2222,
+        "et":{"server_path":"/opt/etterminal", "tcp_port":2023, "future":42},
+        "auth":{"mode":"password", "password":"fixture-password"},
+        "future_top_level":true
+    }))
+    .unwrap();
+    let root = TestTempDir::new("nyaterm-et-editor");
+    let store = ConnectionStore::open(&root).unwrap();
+    store.save_connection(&original).unwrap();
+    let mut editor = connection_editor_from_saved(original, false);
+    assert_eq!(editor.kind, crate::models::ConnectionKindTab::Et);
+    assert_eq!(editor.et.tcp_port, "2023");
+    editor.et.tcp_host = "et.example.test".into();
+    let saved = build_saved_connection_from_editor(&editor).unwrap();
+    assert!(
+        matches!(&saved.config, nyaterm_core::ConnectionType::Et { port: 2222, et, .. }
+        if et.tcp_host == "et.example.test")
+    );
+    save_editor_connection(&store, saved, None, Some(ConnectionPasswordEdit::Keep)).unwrap();
+    let saved = store.get_connection("et").unwrap().unwrap();
+    let value = serde_json::to_value(&saved).unwrap();
+    assert_eq!(value["et"]["future"], 42);
+    assert_eq!(value["future_top_level"], true);
+    let reopened = connection_editor_from_saved(saved, false);
+    assert_eq!(reopened.password, "fixture-password");
+    assert_eq!(reopened.et, editor.et);
+    editor.et.tcp_port = "0".into();
+    assert!(matches!(
+        build_saved_connection_from_editor(&editor),
+        Err(crate::features::connections::connection_runtime::helpers::ConnectionEditorValidationError::EtInvalid(_))
+    ));
+}
+
+#[test]
+fn browser_connection_stores_a_normalized_address_and_its_open_mode() {
+    let root = TestTempDir::new("nyaterm-browser-round-trip");
+    let store = ConnectionStore::open(&root).unwrap();
+    // A stored connection can carry a value written by any build, so the editor
+    // reads the raw string and only normalizes what it writes back.
+    let original: SavedConnection = serde_json::from_value(json!({
+        "id":"web", "name":"ESXi", "type":"browser",
+        "url":"https://esxi.lan:8443/ui", "open_mode":"external"
+    }))
+    .unwrap();
+    store.save_connection(&original).unwrap();
+    let mut editor =
+        connection_editor_from_saved(store.get_connection("web").unwrap().unwrap(), false);
+    assert_eq!(editor.browser_url, "https://esxi.lan:8443/ui");
+    assert_eq!(editor.browser_open_mode, "external");
+
+    // A bare host is what a user actually types; the scheme is added on save and
+    // the path after it survives untouched.
+    editor.browser_url = "esxi.lan/ui".into();
+    editor.browser_open_mode = nyaterm_core::browser::BrowserOpenMode::STORED_EMBEDDED.into();
+    let saved = build_saved_connection_from_editor(&editor).unwrap();
+    let stored_url = saved.config.browser_url().unwrap().to_string();
+    assert_eq!(stored_url, "https://esxi.lan/ui");
+    save_editor_connection(&store, saved, None, Some(ConnectionPasswordEdit::Keep)).unwrap();
+
+    let reopened =
+        connection_editor_from_saved(store.get_connection("web").unwrap().unwrap(), false);
+    assert_eq!(reopened.browser_url, "https://esxi.lan/ui");
+    assert_eq!(reopened.browser_open_mode, "embedded");
+}
+
+#[test]
+fn browser_connection_rejects_an_address_it_could_not_open() {
+    let editor_source: SavedConnection = serde_json::from_value(json!({
+        "id":"web", "name":"Web", "type":"browser", "url":"https://example.com"
+    }))
+    .unwrap();
+    for (candidate, reason) in [
+        ("", "URL is empty"),
+        ("javascript:alert(1)", "scheme `javascript` is not allowed"),
+        ("https://user:pass@example.com", "url embeds credentials"),
+    ] {
+        let mut editor = connection_editor_from_saved(editor_source.clone(), false);
+        editor.browser_url = candidate.into();
+        match build_saved_connection_from_editor(&editor) {
+            Err(crate::features::connections::connection_runtime::helpers::ConnectionEditorValidationError::BrowserUrl(message)) => {
+                assert!(
+                    message.to_lowercase().contains(&reason.to_lowercase()),
+                    "{candidate:?} produced {message:?}"
+                );
+            }
+            other => panic!("{candidate:?} was accepted: {other:?}"),
+        }
+    }
 }

@@ -16,12 +16,87 @@ use super::{
     rdp_error_is_retryable, rdp_key_modifiers, rdp_reconnect_delay,
     record_remote_cursor_position_if_sent, remote_committed_text_supported,
     remote_cursor_repaint_interval, remote_desktop_authentication_disabled,
-    remote_desktop_drain_delay, remote_desktop_password_id, remote_desktop_periodic_delay,
-    remote_modifier_transitions, remote_state_clears_input, secure_attention_available,
+    remote_desktop_frame_interval, remote_desktop_password_id, remote_desktop_periodic_delay,
+    remote_modifier_transitions, remote_state_clears_input,
     vnc_auth_failure_accepts_password_prompt, vnc_capabilities_for_state, vnc_input_allowed,
     vnc_keysym_for_key, vnc_retry_requires_password,
 };
 use crate::features::remote_desktop::state::RemoteDesktopSessionState;
+
+#[test]
+fn session_toolbar_remote_actions_follow_runtime_state_and_backend_capabilities() {
+    use crate::features::layout::title_bar::definition::TitleMenuCommand;
+    use crate::features::layout::title_bar::session_toolbar::SessionToolbarAction;
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::models::SessionLaunchConfig;
+    use crate::test_support::{TestAppCleanup, TestConfigDir};
+
+    let root = TestConfigDir::new("nyaterm-session-toolbar-remote-states");
+    let mut cx = gpui::TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "remote");
+    app.update(&mut cx, |app, cx| {
+        let fullscreen = TitleMenuCommand::SessionToolbarAction {
+            session_id: "remote".into(),
+            action: SessionToolbarAction::Fullscreen,
+        };
+        let vnc = VncSessionConfig {
+            username: String::new(),
+            relay: None,
+            name: "VNC fixture".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            password: None,
+            security: Default::default(),
+            display: Default::default(),
+            clipboard: Default::default(),
+            reconnect: Default::default(),
+            shared: true,
+            view_only: true,
+        };
+        for config in [
+            SessionLaunchConfig::Rdp(fit_window_rdp_config("RDP fixture")),
+            SessionLaunchConfig::Vnc(vnc),
+        ] {
+            let is_rdp = matches!(config, SessionLaunchConfig::Rdp(_));
+            app.session.metadata_mut("remote").unwrap().launch_config = config;
+            app.remote_desktop.insert_disconnected("remote".into());
+            for state in [
+                RemoteDesktopViewState::Connecting,
+                RemoteDesktopViewState::Connected,
+                RemoteDesktopViewState::Reconnecting,
+                RemoteDesktopViewState::Disconnecting,
+                RemoteDesktopViewState::Failed,
+                RemoteDesktopViewState::Disconnected,
+            ] {
+                app.remote_desktop.sessions.get_mut("remote").unwrap().state = state;
+                assert_eq!(
+                    app.title_menu_command_enabled(&fullscreen, cx),
+                    is_rdp && state == RemoteDesktopViewState::Connected,
+                    "{state:?}"
+                );
+            }
+            app.remote_desktop.sessions.get_mut("remote").unwrap().state =
+                RemoteDesktopViewState::Connected;
+            app.remote_desktop
+                .helper_launches
+                .insert("remote".into(), "pending".into());
+            assert!(!app.title_menu_command_enabled(&fullscreen, cx));
+            app.remote_desktop.helper_launches.clear();
+            app.remote_desktop.remove_session("remote");
+            assert!(!app.title_menu_command_enabled(&fullscreen, cx));
+        }
+        app.session.metadata_mut("remote").unwrap().launch_config =
+            SessionLaunchConfig::Rdp(fit_window_rdp_config("RDP fixture"));
+        app.remote_desktop.insert_disconnected("remote".into());
+        app.remote_desktop.fullscreen_session = Some("remote".into());
+        assert!(
+            app.title_menu_command_enabled(&fullscreen, cx),
+            "exit fullscreen remains available after a disconnect"
+        );
+        app.remote_desktop.fullscreen_session = None;
+    });
+}
 
 #[test]
 fn saved_rdp_retry_rebuilds_target_and_drops_previous_inline_password() {
@@ -251,6 +326,7 @@ fn fit_window_rdp_config(name: &str) -> nyaterm_remote_desktop::RdpSessionConfig
         },
         clipboard: RdpClipboardConfig::default(),
         reconnect: RdpReconnectConfig::default(),
+        redirection: Default::default(),
     }
 }
 
@@ -907,31 +983,14 @@ fn cursor_repaints_follow_the_renderer_budget() {
 }
 
 #[test]
-fn continuous_frame_drains_wait_for_the_next_display_frame() {
+fn background_publication_follows_the_renderer_budget() {
     assert_eq!(
-        remote_desktop_drain_delay(Duration::ZERO, false),
+        remote_desktop_frame_interval(false),
         Duration::from_millis(16)
     );
     assert_eq!(
-        remote_desktop_drain_delay(Duration::from_millis(5), false),
-        Duration::from_millis(11)
-    );
-    assert_eq!(
-        remote_desktop_drain_delay(Duration::from_millis(20), false),
-        Duration::from_millis(1),
-        "a drain that already spent a frame's budget must still yield the UI"
-    );
-}
-
-#[test]
-fn software_renderers_get_a_lower_frame_delivery_rate() {
-    assert_eq!(
-        remote_desktop_drain_delay(Duration::ZERO, true),
+        remote_desktop_frame_interval(true),
         Duration::from_millis(33)
-    );
-    assert_eq!(
-        remote_desktop_drain_delay(Duration::from_millis(10), true),
-        Duration::from_millis(23)
     );
 }
 
@@ -1002,8 +1061,11 @@ fn cancelling_a_pending_retry_keeps_the_error_being_shown() {
 #[test]
 fn committed_text_requires_the_confirmed_protocol_capability() {
     let rdp_supported = RdpServerCapabilities {
+        managed_clipboard: true,
         committed_unicode_text: true,
         secure_attention: false,
+        frame_update_complete: false,
+        server_redirection: false,
     };
     let vnc_supported = VncServerCapabilities {
         committed_unicode_keysyms: true,
@@ -1123,39 +1185,6 @@ fn vnc_view_only_is_rejected_before_manager_dispatch() {
 }
 
 #[test]
-fn secure_attention_requires_rdp_connected_state_and_confirmed_capability() {
-    let supported = Some(RdpServerCapabilities {
-        committed_unicode_text: true,
-        secure_attention: true,
-    });
-    assert!(secure_attention_available(
-        true,
-        &RemoteDesktopViewState::Connected,
-        supported,
-    ));
-    assert!(!secure_attention_available(
-        false,
-        &RemoteDesktopViewState::Connected,
-        supported,
-    ));
-    assert!(!secure_attention_available(
-        true,
-        &RemoteDesktopViewState::Connecting,
-        supported,
-    ));
-    assert!(!secure_attention_available(
-        true,
-        &RemoteDesktopViewState::Connected,
-        None,
-    ));
-    assert!(!secure_attention_available(
-        true,
-        &RemoteDesktopViewState::Connected,
-        Some(RdpServerCapabilities::default()),
-    ));
-}
-
-#[test]
 fn disconnecting_states_clear_local_composition_and_key_suppression() {
     assert!(!remote_state_clears_input(
         &RemoteDesktopViewState::Connected
@@ -1272,7 +1301,7 @@ fn closing_a_native_rdp_session_skips_the_helper_manager() {
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "local");
     cx.update(|cx| {
-        app.update(cx, |app, _| {
+        app.update(cx, |app, cx| {
             let session = RemoteDesktopSessionState {
                 native_rdp_config: Some(fit_window_rdp_config("native")),
                 ..Default::default()
@@ -1281,10 +1310,146 @@ fn closing_a_native_rdp_session_skips_the_helper_manager() {
                 .sessions
                 .insert("native-close".into(), session);
             assert!(
-                app.close_rdp_runtime("native-close").is_ok(),
+                app.close_rdp_runtime("native-close", cx).is_ok(),
                 "native sessions have no helper session to close"
             );
             assert!(!app.remote_desktop.sessions.contains_key("native-close"));
+        });
+    });
+}
+
+pub(super) fn rdp_presentation(
+    epoch: u64,
+    sequence: u64,
+    value: u8,
+) -> nyaterm_remote_desktop::presentation::RdpPresentation {
+    use nyaterm_remote_desktop::presentation::{
+        RemotePresentation, RemotePresentationId, RemoteUploadRegion,
+    };
+    RemotePresentation {
+        id: RemotePresentationId {
+            epoch,
+            generation: 1,
+            sequence,
+        },
+        width: 8,
+        height: 8,
+        full: true,
+        regions: vec![RemoteUploadRegion {
+            rect: nyaterm_remote_desktop::DirtyRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            pixels: vec![value; 8 * 8 * 4].into(),
+        }],
+        completed_at: Instant::now(),
+        prepared_at: Instant::now(),
+    }
+}
+
+#[test]
+fn delayed_reset_keeps_an_already_uploaded_remote_surface() {
+    use crate::features::remote_desktop::state::frame_source::RemoteDesktopFrameSource;
+    use crate::features::test_support::app_with_visible_local_session;
+    use gpui::TestAppContext;
+    use nyaterm_core::test_support::TestTempDir;
+    use nyaterm_remote_desktop::RDP_FRAMEBUFFER_LIMITS;
+
+    let root = TestTempDir::new("nyaterm-delayed-remote-reset");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "remote");
+    let (_, cx) = cx.add_window_view(|_, _| gpui::EmptyView);
+    cx.update(|window, cx| {
+        app.update(cx, |app, _| {
+            app.remote_desktop.insert_connecting("remote".into());
+            for vnc in [false, true] {
+                if vnc {
+                    app.reset_vnc_surface("remote", 1, 8, 8, window);
+                    app.apply_vnc_presentation("remote", rdp_presentation(2, 1, 7), window);
+                } else {
+                    app.reset_rdp_framebuffer("remote", 1, 8, 8, RDP_FRAMEBUFFER_LIMITS, window);
+                    app.apply_rdp_presentation("remote", rdp_presentation(2, 1, 7), window);
+                }
+                let texture = app.remote_desktop.sessions["remote"].texture;
+                assert!(texture.is_some());
+                for epoch in [2, 1] {
+                    if vnc {
+                        app.reset_vnc_surface("remote", epoch, 8, 8, window);
+                    } else {
+                        app.reset_rdp_framebuffer("remote", epoch, 8, 8, RDP_FRAMEBUFFER_LIMITS, window);
+                    }
+                    let session = &app.remote_desktop.sessions["remote"];
+                    assert_eq!(session.texture, texture, "a delayed reset must retain the acknowledged texture");
+                    assert!(matches!(session.framebuffer,
+                        Some(RemoteDesktopFrameSource::Rdp { id, .. } | RemoteDesktopFrameSource::Vnc { id, .. }) if id.epoch == 2));
+                    assert!(!session.texture_dirty);
+                }
+            }
+        });
+    });
+}
+
+#[test]
+fn returning_from_ssh_to_vnc_wakes_restoration_without_protocol_events() {
+    use crate::features::test_support::app_with_visible_ssh_session;
+    use crate::models::SessionLaunchConfig;
+    use gpui::TestAppContext;
+    use nyaterm_core::test_support::TestTempDir;
+
+    let root = TestTempDir::new("nyaterm-vnc-tab-restoration");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let app = app_with_visible_ssh_session(&mut cx, root.path(), "ssh");
+    let (_, cx) = cx.add_window_view(|_, _| gpui::EmptyView);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let mut metadata = app.session.metadata("ssh").unwrap().clone();
+            metadata.ssh_config = None;
+            metadata.launch_config = SessionLaunchConfig::Vnc(VncSessionConfig {
+                name: "VNC fixture".into(),
+                host: "127.0.0.1".into(),
+                port: 1,
+                username: String::new(),
+                password: None,
+                relay: None,
+                security: Default::default(),
+                display: Default::default(),
+                clipboard: Default::default(),
+                reconnect: Default::default(),
+                shared: true,
+                view_only: true,
+            });
+            app.session.register_session_metadata("vnc", metadata);
+            app.remote_desktop.insert_connecting("vnc".into());
+            let mut wake = app.remote_desktop.take_wake_receiver().unwrap();
+            app.activate_session_id("vnc", cx);
+            app.apply_vnc_presentation("vnc", rdp_presentation(1, 1, 7), window);
+            assert!(app.remote_desktop.sessions["vnc"].texture.is_some());
+
+            app.remote_desktop.arm_event_wake();
+            app.activate_session_id("ssh", cx);
+            assert!(
+                wake.try_recv().is_ok(),
+                "switching away wakes texture disposal"
+            );
+            assert!(app.remote_desktop.sessions["vnc"].texture.is_none());
+            assert!(app.remote_desktop.sessions["vnc"].texture_dirty);
+            // Model the event drain finishing while SSH remains active. No
+            // disposal or protocol event is left to incidentally wake the UI.
+            app.drain_remote_desktop_queues(window, cx);
+            assert!(app.remote_desktop.pending_texture_removals.is_empty());
+            assert!(wake.try_recv().is_err());
+
+            app.remote_desktop.arm_event_wake();
+            app.activate_session_id("vnc", cx);
+            assert_eq!(app.session.active_id(), Some("vnc"));
+            assert!(
+                wake.try_recv().is_ok(),
+                "returning to VNC must wake visibility sync without a server event"
+            );
         });
     });
 }
@@ -1314,17 +1479,12 @@ fn texture_failure_isolated_and_inactive_framebuffer_can_rebuild() {
     }
     let (_, cx) = cx.add_window_view(|_, _| EmptyView);
     cx.update(|window, cx| {
-        app.update(cx, |app, _| {
+        app.update(cx, |app, cx| {
             app.remote_desktop.insert_connecting("healthy".into());
             app.remote_desktop.insert_connecting("broken".into());
             app.reset_rdp_framebuffer("healthy", 1, 8, 8, RDP_FRAMEBUFFER_LIMITS, window);
+            app.apply_rdp_presentation("healthy", rdp_presentation(1, 1, 0), window);
             let texture = app.remote_desktop.sessions["healthy"].texture.unwrap();
-            let pixels = app.remote_desktop.sessions["healthy"]
-                .framebuffer
-                .as_ref()
-                .unwrap()
-                .pixels()
-                .as_ptr();
             app.remote_desktop.release_inactive_textures("local");
             assert!(app.remote_desktop.sessions["healthy"].texture.is_none());
             assert!(app.remote_desktop.sessions["healthy"].texture_dirty);
@@ -1333,14 +1493,14 @@ fn texture_failure_isolated_and_inactive_framebuffer_can_rebuild() {
                     .framebuffer
                     .as_ref()
                     .unwrap()
-                    .pixels()
-                    .as_ptr(),
-                pixels
+                    .width(),
+                8
             );
             for old in app.remote_desktop.pending_texture_removals.drain(..) {
-                window.remove_dynamic_texture(old);
+                old.remove(window, cx);
             }
-            app.prepare_remote_desktop_textures("healthy", window);
+            app.sync_remote_presentation_visibility(window);
+            app.apply_rdp_presentation("healthy", rdp_presentation(1, 2, 1), window);
             assert_ne!(
                 app.remote_desktop.sessions["healthy"].texture,
                 Some(texture)
@@ -1378,11 +1538,11 @@ fn texture_failure_isolated_and_inactive_framebuffer_can_rebuild() {
 }
 
 #[test]
-fn hidden_window_defers_remote_desktop_uploads_until_it_is_presented_again() {
+fn hidden_window_defers_prepared_remote_desktop_uploads() {
     use crate::features::test_support::app_with_visible_local_session;
     use gpui::{TestAppContext, WindowVisibility};
     use nyaterm_core::test_support::TestTempDir;
-    use nyaterm_remote_desktop::{PixelFormat, RDP_FRAMEBUFFER_LIMITS, RdpFrameEvent};
+    use nyaterm_remote_desktop::RDP_FRAMEBUFFER_LIMITS;
 
     let root = TestTempDir::new("nyaterm-remote-hidden-upload");
     let mut cx = TestAppContext::single();
@@ -1404,6 +1564,7 @@ fn hidden_window_defers_remote_desktop_uploads_until_it_is_presented_again() {
             app.remote_desktop.insert_connecting("remote".into());
             app.observe_remote_desktop_window_visibility(window, cx);
             app.reset_rdp_framebuffer("remote", 1, 8, 8, RDP_FRAMEBUFFER_LIMITS, window);
+            app.apply_rdp_presentation("remote", rdp_presentation(1, 1, 0), window);
             assert!(app.remote_desktop.sessions["remote"].texture.is_some());
             assert!(!app.remote_desktop.sessions["remote"].texture_dirty);
         });
@@ -1415,27 +1576,11 @@ fn hidden_window_defers_remote_desktop_uploads_until_it_is_presented_again() {
     cx.update(|window, cx| {
         assert!(!window.is_visible());
         app.update(cx, |app, _| {
-            app.apply_rdp_frame_batch(
-                "remote",
-                vec![RdpFrameEvent::Bitmap {
-                    epoch: 1,
-                    full: false,
-                    x: 0,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                    stride: 8,
-                    format: PixelFormat::Bgra8,
-                    pixels: vec![1; 16].into(),
-                }],
-                window,
-            );
+            app.apply_rdp_presentation("remote", rdp_presentation(1, 2, 1), window);
             let session = &app.remote_desktop.sessions["remote"];
             assert!(session.texture.is_some());
-            assert!(
-                session.texture_dirty,
-                "a hidden window must defer the upload instead of queueing it"
-            );
+            assert!(!session.texture_dirty);
+            assert!(matches!(session.framebuffer, Some(crate::features::remote_desktop::state::frame_source::RemoteDesktopFrameSource::Rdp { id, .. }) if id.sequence == 1), "hidden updates must stay in the background worker");
         });
     });
 
@@ -1443,6 +1588,7 @@ fn hidden_window_defers_remote_desktop_uploads_until_it_is_presented_again() {
     cx.update(|window, cx| {
         assert!(window.is_visible());
         app.update(cx, |app, _| {
+            app.apply_rdp_presentation("remote", rdp_presentation(1, 2, 1), window);
             let session = &app.remote_desktop.sessions["remote"];
             assert!(session.texture.is_some());
             assert!(
@@ -1487,13 +1633,16 @@ fn hidden_window_does_not_create_remote_desktop_textures() {
         app.update(cx, |app, _| {
             app.reset_rdp_framebuffer("remote", 1, 8, 8, RDP_FRAMEBUFFER_LIMITS, window);
             assert!(app.remote_desktop.sessions["remote"].texture.is_none());
-            assert!(app.remote_desktop.sessions["remote"].texture_dirty);
+            app.apply_rdp_presentation("remote", rdp_presentation(1, 1, 0), window);
+            assert!(app.remote_desktop.sessions["remote"].texture.is_none());
         });
     });
 
     cx.simulate_visibility_change(WindowVisibility::Visible);
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         app.update(cx, |app, _| {
+            assert!(app.remote_desktop.sessions["remote"].texture.is_none());
+            app.apply_rdp_presentation("remote", rdp_presentation(1, 1, 0), window);
             assert!(app.remote_desktop.sessions["remote"].texture.is_some());
             assert!(!app.remote_desktop.sessions["remote"].texture_dirty);
         });
@@ -1522,7 +1671,7 @@ fn unsupported_activex_never_queues_a_helper_or_waits_for_layout_on_start_or_ret
                 token: "12345678901234567890123456789012".into(),
             }),
         ] {
-            config.relay = relay;
+            config.relay = relay.map(Into::into);
             app.session
                 .metadata_mut("unsupported")
                 .unwrap()
@@ -1736,5 +1885,78 @@ fn builtin_legacy_clipboard_modes_enable_full_clipboard_before_start_and_retry()
             assert_eq!(deferred.clipboard.mode, RdpClipboardMode::TextAndFiles);
             assert!(app.remote_desktop.manager.state("legacy-builtin").is_none());
         }
+    });
+}
+
+#[test]
+fn temporary_rdp_retry_rejects_a_stale_relay_without_falling_back_to_direct() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::models::SessionLaunchConfig;
+    use crate::test_support::{TestAppCleanup, TestConfigDir};
+
+    let root = TestConfigDir::new("nyaterm-rdp-stale-route");
+    let mut cx = gpui::TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "rdp");
+    app.update(&mut cx, |app, cx| {
+        let mut config = fit_window_rdp_config("Broker");
+        config.relay = Some(
+            nyaterm_core::connection_route::RelayEndpoint {
+                address: "127.0.0.1:12345".parse().unwrap(),
+                token: "0123456789abcdef0123456789abcdef".into(),
+            }
+            .into(),
+        );
+        let original_host = config.host.clone();
+        app.session.metadata_mut("rdp").unwrap().launch_config = SessionLaunchConfig::Rdp(config);
+        app.remote_desktop.insert_disconnected("rdp".into());
+        app.restart_rdp_runtime("rdp", true, cx);
+        let session = &app.remote_desktop.sessions["rdp"];
+        assert_eq!(session.state, RemoteDesktopViewState::Failed);
+        assert!(
+            session
+                .error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("original RDP route")
+        );
+        assert!(app.remote_desktop.manager.state("rdp").is_none());
+        let SessionLaunchConfig::Rdp(config) = &app.session.metadata("rdp").unwrap().launch_config
+        else {
+            panic!("RDP")
+        };
+        assert_eq!(config.host, original_host);
+        assert!(config.relay.is_some());
+    });
+}
+
+/// The frame clock used to be gated on RDP sessions alone, so a window with only
+/// an embedded browser tab had no tick and never started its webview.
+#[test]
+fn a_browser_tab_keeps_the_shared_frame_clock_alive() {
+    use crate::features::test_support::app_with_visible_local_session;
+    use crate::test_support::{TestAppCleanup, TestConfigDir};
+
+    let root = TestConfigDir::new("nyaterm-browser-frame-clock");
+    let mut cx = gpui::TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "remote");
+    app.update(&mut cx, |app, _| {
+        assert!(!app.remote_desktop.has_sessions());
+        assert!(
+            !app.presentation_clock_needed(),
+            "an idle app must not keep ticking"
+        );
+        app.browser.open("switch", "switch", "https://192.168.1.1/");
+        assert!(
+            app.presentation_clock_needed(),
+            "the browser driver rides the same clock as remote desktop"
+        );
+        app.browser.remove("switch");
+        assert!(
+            !app.presentation_clock_needed(),
+            "the clock may stop once the last native surface is gone"
+        );
     });
 }

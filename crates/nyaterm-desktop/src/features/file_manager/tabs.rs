@@ -79,6 +79,7 @@ impl NyaTermApp {
             .file_browser_backend_support_for_session(session_id)?;
         let path = self.transfer.browser_view().path.clone();
         let path = (!path.is_empty()).then(|| RemoteFilePath {
+            mtp_object: None,
             display_path: path,
             raw_path_token: self.transfer.browser_view().raw_path_token.clone(),
         });
@@ -92,7 +93,11 @@ impl NyaTermApp {
             path
         };
         let endpoint = if let Some(config) = self.android_config_for_session(session_id) {
-            PaneEndpoint::Adb(config.device_key)
+            if config.is_mtp() {
+                PaneEndpoint::Mtp(config.device_key)
+            } else {
+                PaneEndpoint::Adb(config.device_key)
+            }
         } else if self
             .session
             .file_browser_backend_support_for_session(session_id)
@@ -110,6 +115,7 @@ impl NyaTermApp {
         restore: &FileManagerPaneRestore,
     ) -> (PaneEndpoint, Option<RemoteFilePath>) {
         let path = (!restore.path.is_empty()).then(|| RemoteFilePath {
+            mtp_object: None,
             display_path: restore.path.clone(),
             raw_path_token: restore.raw_path_token.clone(),
         });
@@ -179,7 +185,12 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         let key = WorkspaceTabId::FileManager(id.to_string()).layout_key();
-        self.file_manager.remove(id);
+        if let Some(workspace) = self.file_manager.remove(id) {
+            workspace.update(cx, |workspace, _| {
+                workspace.left.completion.reset();
+                workspace.right.completion.reset();
+            });
+        }
         if let Some(mut tree) = self.shell.terminal_window_tree() {
             let next = tree.remove_tab(&key);
             self.shell.restore_terminal_window_tree(next);
@@ -300,7 +311,9 @@ impl NyaTermApp {
         FileManagerPaneRestore {
             source: match &pane.endpoint {
                 PaneEndpoint::Local => FileManagerSourceRestore::Local,
-                PaneEndpoint::Adb(id) | PaneEndpoint::OfflineConnection(id) => {
+                PaneEndpoint::Mtp(id)
+                | PaneEndpoint::Adb(id)
+                | PaneEndpoint::OfflineConnection(id) => {
                     FileManagerSourceRestore::Connection { id: id.clone() }
                 }
                 PaneEndpoint::Session(session_id) => {
@@ -343,7 +356,9 @@ impl NyaTermApp {
         let mut remember = |endpoint: &PaneEndpoint, path: &RemoteFilePath| {
             let source = match endpoint {
                 PaneEndpoint::Local => FileManagerSourceRestore::Local,
-                PaneEndpoint::Adb(id) | PaneEndpoint::OfflineConnection(id) => {
+                PaneEndpoint::Mtp(id)
+                | PaneEndpoint::Adb(id)
+                | PaneEndpoint::OfflineConnection(id) => {
                     FileManagerSourceRestore::Connection { id: id.clone() }
                 }
                 PaneEndpoint::Session(session) => {
@@ -392,7 +407,7 @@ impl NyaTermApp {
         };
         let source = match &endpoint {
             PaneEndpoint::Local => Some(FileManagerSourceRestore::Local),
-            PaneEndpoint::Adb(id) | PaneEndpoint::OfflineConnection(id) => {
+            PaneEndpoint::Mtp(id) | PaneEndpoint::Adb(id) | PaneEndpoint::OfflineConnection(id) => {
                 Some(FileManagerSourceRestore::Connection { id: id.clone() })
             }
             PaneEndpoint::Session(session) => self
@@ -411,6 +426,7 @@ impl NyaTermApp {
                     .find(|entry| &entry.source == source)
             {
                 state.path = RemoteFilePath {
+                    mtp_object: None,
                     display_path: restore.path.clone(),
                     raw_path_token: restore.raw_path_token.clone(),
                 };
@@ -465,7 +481,9 @@ impl NyaTermApp {
     ) {
         match endpoint {
             PaneEndpoint::Session(session) => self.reconnect_session(session, window, cx),
-            PaneEndpoint::Adb(connection) | PaneEndpoint::OfflineConnection(connection) => {
+            PaneEndpoint::Mtp(connection)
+            | PaneEndpoint::Adb(connection)
+            | PaneEndpoint::OfflineConnection(connection) => {
                 if let Some(saved) = self.connection_state.connection_by_id(&connection).cloned() {
                     self.start_saved_connection(saved, window, cx);
                 } else {
@@ -508,6 +526,13 @@ impl NyaTermApp {
         match endpoint {
             PaneEndpoint::Local => t!("fileManager.local").to_string(),
             PaneEndpoint::Adb(key) => self.android.device_name(key),
+            PaneEndpoint::Mtp(key) => self
+                .connection_state
+                .connections()
+                .iter()
+                .find(|c| &c.id == key)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "Android MTP".into()),
             PaneEndpoint::OfflineConnection(id) => self
                 .connection_state
                 .connection_by_id(id)
@@ -576,10 +601,14 @@ impl NyaTermApp {
 
 impl NyaTermApp {
     pub(in crate::features) fn session_is_sftp_only(&self, id: &str) -> bool {
-        self.session
-            .metadata(id)
-            .and_then(|metadata| metadata.ssh_runtime_mode())
-            == Some(nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp)
+        let Some(metadata) = self.session.metadata(id) else {
+            return false;
+        };
+        metadata.ssh_runtime_mode() == Some(nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp)
+            || matches!(
+                metadata.launch_config,
+                crate::models::SessionLaunchConfig::Ftp(_)
+            )
     }
 
     pub(in crate::features) fn ensure_sftp_session_view(
@@ -593,25 +622,57 @@ impl NyaTermApp {
         if !self.session_is_sftp_only(id) || self.file_manager.sftp_workspaces.contains_key(id) {
             return;
         }
+        let ftp_config =
+            self.session
+                .metadata(id)
+                .and_then(|metadata| match &metadata.launch_config {
+                    crate::models::SessionLaunchConfig::Ftp(config) => Some(config.clone()),
+                    _ => None,
+                });
         if let Some(metadata) = self.session.metadata_mut(id) {
             metadata.ai_execution_profile = nyaterm_core::AiExecutionProfile::Disabled;
         }
         let app = cx.entity();
-        let seed = FileManagerSeed {
-            left: PaneEndpoint::Session(id.to_string()),
-            left_path: None,
-            right: PaneEndpoint::Local,
-            right_path: None,
+        let (seed, single_pane) = if let Some(config) = ftp_config {
+            let left_path = if config.initial_directory.trim().is_empty() {
+                self.ftp
+                    .service(id)
+                    .map(|service| RemoteFilePath::new(service.home_dir().to_string()))
+            } else {
+                Some(RemoteFilePath::new(config.initial_directory.clone()))
+            };
+            let right_path = (!config.local_initial_directory.trim().is_empty())
+                .then(|| RemoteFilePath::new(config.local_initial_directory.clone()));
+            (
+                FileManagerSeed {
+                    left: PaneEndpoint::Session(id.to_string()),
+                    left_path,
+                    right: PaneEndpoint::Local,
+                    right_path,
+                },
+                false,
+            )
+        } else {
+            (
+                FileManagerSeed {
+                    left: PaneEndpoint::Session(id.to_string()),
+                    left_path: None,
+                    right: PaneEndpoint::Local,
+                    right_path: None,
+                },
+                true,
+            )
         };
         let view = cx.new(|cx| {
             let mut workspace = FileManagerWorkspace::new(app, format!("sftp-{id}"), seed, cx);
-            workspace.single_pane = true;
+            workspace.single_pane = single_pane;
             workspace
         });
         self.file_manager
             .sftp_workspaces
             .insert(id.to_string(), view);
         self.refresh_file_manager_pane(format!("sftp-{id}"), PaneId::Left, cx);
+        self.refresh_file_manager_pane(format!("sftp-{id}"), PaneId::Right, cx);
     }
 
     pub(in crate::features) fn sftp_session_content(&self, id: &str) -> gpui::AnyElement {

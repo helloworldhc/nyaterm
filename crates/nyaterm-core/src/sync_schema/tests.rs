@@ -5,6 +5,109 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn spice_sync_round_trips_reusable_endpoint_and_preserves_local_settings_and_extensions() {
+    use crate::sync_schema::valid_fixed_cloud_sync_value;
+    let original = json!({
+        "id":"spice-saved", "type":"spice", "name":"Console", "username":"user",
+        "endpoint":{"host":"vm.example", "port":null, "tls_port":5901,
+                    "proxy":"http://proxy.example:3128", "future_local":"keep"},
+        "settings":{"view_only":true, "security":{"ca_pem":"local-ca"}, "future_setting":42},
+        "auth":{"mode":"password", "password":"local-secret"}
+    });
+    let projected = project_record("connection", &original).unwrap();
+    let field = SyncFieldId::new(SyncResourceId::new("connection", "spice-saved"), "endpoint");
+    assert!(valid_fixed_cloud_sync_value(&field, &projected["endpoint"]));
+    assert_eq!(projected["endpoint"]["endpoint"]["tls_port"], 5901);
+    assert_eq!(projected["endpoint"]["username"], "user");
+    for private in ["future_local", "local-secret", "local-ca", "future_setting"] {
+        assert!(!projected.to_string().contains(private));
+    }
+    let applied = apply_record("connection", &original, &projected).unwrap();
+    assert_eq!(applied["settings"], original["settings"]);
+    assert_eq!(applied["auth"], original["auth"]);
+    assert_eq!(applied["endpoint"]["future_local"], "keep");
+    assert_eq!(project_record("connection", &applied).unwrap(), projected);
+    let fresh = apply_record("connection", &serde_json::Value::Null, &projected).unwrap();
+    let restored: crate::models::connection::ConnectionType =
+        serde_json::from_value(fresh).unwrap();
+    assert!(matches!(
+        restored,
+        crate::models::connection::ConnectionType::Spice { .. }
+    ));
+    let mut cleared = projected.clone();
+    cleared.as_object_mut().unwrap().remove("endpoint");
+    let applied = apply_record("connection", &original, &cleared).unwrap();
+    assert_eq!(applied["endpoint"], json!({"future_local":"keep"}));
+}
+
+#[test]
+fn spice_sync_rejects_tickets_proxy_credentials_and_unclassified_cloud_fields() {
+    use crate::sync_schema::valid_fixed_cloud_sync_value;
+    let field = SyncFieldId::new(SyncResourceId::new("connection", "saved"), "endpoint");
+    let original = json!({"type":"spice", "name":"Console",
+                          "endpoint":{"host":"vm.example", "port":5900, "tls_port":null}});
+    for endpoint in [
+        json!({"host":"pvespiceproxy:ticket", "port":5900, "tls_port":null}),
+        json!({"host":"vm.example", "port":5900, "tls_port":null, "proxy":"http://user:password@proxy"}),
+        json!({"host":"vm.example", "port":0, "tls_port":null}),
+    ] {
+        let mut record = original.clone();
+        record["endpoint"] = endpoint.clone();
+        assert!(project_record("connection", &record).is_err());
+        let mut projected = project_record("connection", &original).unwrap();
+        projected["endpoint"]["endpoint"] = endpoint;
+        assert!(!valid_fixed_cloud_sync_value(
+            &field,
+            &projected["endpoint"]
+        ));
+        assert!(apply_record("connection", &original, &projected).is_err());
+    }
+    let mut projected = project_record("connection", &original).unwrap();
+    projected["endpoint"]["endpoint"]["future_secret"] = json!("must-not-sync");
+    assert!(!valid_fixed_cloud_sync_value(
+        &field,
+        &projected["endpoint"]
+    ));
+    let applied = apply_record("connection", &original, &projected).unwrap();
+    assert!(applied["endpoint"].get("future_secret").is_none());
+}
+
+#[test]
+fn system_theme_preferences_sync_without_device_appearance_state() {
+    let settings = json!({"appearance":{
+        "theme":"dracula", "theme_mode":"system", "light_theme":"github-light", "dark_theme":"nord"
+    }});
+    let entities = BTreeMap::from([("settings".into(), settings.to_string())]);
+    let projection = project_entities(
+        &entities,
+        &SyncScope {
+            preferences: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (key, expected) in [
+        ("theme_mode", "system"),
+        ("light_theme", "github-light"),
+        ("dark_theme", "nord"),
+    ] {
+        let resource = SyncResourceId::new("preference", format!("appearance/{key}"));
+        let field = SyncFieldId::new(resource, "value");
+        assert_eq!(
+            projection.values[&field.key()].decode().unwrap(),
+            json!(expected)
+        );
+    }
+    assert!(projection.values.keys().all(|key| {
+        !SyncFieldId::from_key(key)
+            .unwrap()
+            .resource
+            .id
+            .contains("system_appearance")
+    }));
+}
+
+#[test]
 fn ai_scope_excludes_keys_headers_permissions_paths_and_discovery() {
     let mut ai = serde_json::to_value(crate::ai::AiSettings::default()).unwrap();
     ai["provider_credentials"] = json!([{"id":"custom","name":"Provider","provider_kind":"openai","base_url":"https://example.com/v1/","api_key":"private-key-fixture","extra_headers":[{"name":"Authorization","value":"private-header-fixture"}],"enabled":true,"future_secret":"future-fixture"}]);
@@ -76,6 +179,7 @@ fn runtime_activity_and_local_bindings_do_not_change_cloud_projection() {
     used["asset"]["cpu_model"] = json!("new");
     used["asset"]["memory_bytes"] = json!(123);
     used["auth_agent_endpoint"] = json!("new");
+    used["auth_agent_policy"] = json!({"mode":"allowlist","fingerprints":["fixture"]});
     assert_eq!(
         project_record("connection", &original).unwrap(),
         project_record("connection", &used).unwrap()
@@ -91,6 +195,71 @@ fn local_shell_and_serial_port_are_not_portable() {
         a["working_dir"] = json!("/tmp");
         a["port_name"] = json!("/dev/ttyS0");
         assert_eq!(projected, project_record("connection", &a).unwrap());
+    }
+}
+
+#[test]
+fn serial_connect_prompt_sync_preserves_flags_and_local_extensions() {
+    let original = json!({
+        "type":"serial", "name":"Serial", "port_name":"COM9", "baud_rate":115200,
+        "connect_prompt":{"port":true,"baud_rate":true,"future_local":{"keep":true}}
+    });
+    let mut projected = project_record("connection", &original).unwrap();
+    assert_eq!(
+        projected["serial"]["connect_prompt"],
+        json!({"port":true,"baud_rate":true})
+    );
+    let field = SyncFieldId::new(SyncResourceId::new("connection", "serial"), "serial");
+    assert!(crate::sync_schema::valid_fixed_cloud_sync_value(
+        &field,
+        &projected["serial"]
+    ));
+    projected["serial"]["connect_prompt"] = json!({"baud_rate":false});
+    let applied = apply_record("connection", &original, &projected).unwrap();
+    assert_eq!(applied["port_name"], "COM9");
+    assert_eq!(
+        applied["connect_prompt"],
+        json!({"baud_rate":false,"future_local":{"keep":true}})
+    );
+    projected["serial"]
+        .as_object_mut()
+        .unwrap()
+        .remove("connect_prompt");
+    let cleared = apply_record("connection", &original, &projected).unwrap();
+    assert_eq!(
+        cleared["connect_prompt"],
+        json!({"future_local":{"keep":true}})
+    );
+    assert_eq!(cleared["port_name"], "COM9");
+}
+
+#[test]
+fn fixed_serial_values_accept_only_known_boolean_connect_prompt_flags() {
+    let field = SyncFieldId::new(SyncResourceId::new("connection", "serial"), "serial");
+    for prompt in [
+        json!({}),
+        json!({"port":true}),
+        json!({"baud_rate":true}),
+        json!({"port":true,"baud_rate":true}),
+        json!({"port":false,"baud_rate":false}),
+    ] {
+        assert!(crate::sync_schema::valid_fixed_cloud_sync_value(
+            &field,
+            &json!({"connect_prompt":prompt})
+        ));
+    }
+    for prompt in [
+        json!({"future":true}),
+        json!({"port":"true"}),
+        json!({"baud_rate":1}),
+        json!({"port":{"nested":true}}),
+        json!(true),
+        json!(null),
+    ] {
+        assert!(!crate::sync_schema::valid_fixed_cloud_sync_value(
+            &field,
+            &json!({"connect_prompt":prompt})
+        ));
     }
 }
 
@@ -135,15 +304,33 @@ fn terminal_row_stripes_remain_local_when_preferences_are_synced() {
 
 #[test]
 fn applying_portable_fields_preserves_device_and_unknown_fields() {
-    let original = json!({"type":"ssh","name":"old","host":"a","auth_agent_endpoint":"local","future":{"x":1},"asset":{"cpu_model":"local","tags":["old"]}});
+    let original = json!({"type":"ssh","name":"old","host":"a","auth_agent_endpoint":"local","auth_agent_policy":{"mode":"allowlist","fingerprints":["fixture"]},"future":{"x":1},"asset":{"cpu_model":"local","tags":["old"]}});
     let mut projected = project_record("connection", &original).unwrap();
     projected["name"] = json!("new");
     projected["asset"]["tags"] = json!(["new"]);
     let applied = apply_record("connection", &original, &projected).unwrap();
     assert_eq!(applied["auth_agent_endpoint"], "local");
+    assert_eq!(applied["auth_agent_policy"], original["auth_agent_policy"]);
     assert_eq!(applied["future"], original["future"]);
     assert_eq!(applied["asset"]["cpu_model"], "local");
     assert_eq!(applied["name"], "new");
+}
+
+#[test]
+fn segmented_quick_command_options_survive_sync_projection() {
+    let original = json!({
+        "label": "Deploy",
+        "command": "one\ntwo",
+        "execution_mode": "append",
+        "segmented_send": {"mode": "character", "interval_ms": 20},
+        "future_local": "retained"
+    });
+    let projected = project_record("command", &original).unwrap();
+    assert_eq!(projected["segmented_send"], original["segmented_send"]);
+    assert!(projected.get("future_local").is_none());
+    let applied = apply_record("command", &original, &projected).unwrap();
+    assert_eq!(applied["segmented_send"], original["segmented_send"]);
+    assert_eq!(applied["future_local"], "retained");
 }
 
 #[test]
@@ -357,6 +544,32 @@ fn android_projection_includes_portable_device_and_screen_but_no_runtime_fields(
 }
 
 #[test]
+fn serial_reconnect_enter_remains_local_when_preferences_are_synced() {
+    let base = BTreeMap::from([("settings".into(), json!({"terminal": {}}).to_string())]);
+    for enabled in [true, false] {
+        let changed = BTreeMap::from([(
+            "settings".into(),
+            json!({
+                "terminal": {"serial_reconnect_send_enter": enabled}
+            })
+            .to_string(),
+        )]);
+        for scope in [
+            SyncScope::default(),
+            SyncScope {
+                preferences: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                project_entities(&base, &scope).unwrap(),
+                project_entities(&changed, &scope).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn default_session_settings_remain_local_in_the_existing_v4_projection() {
     let settings = json!({"ui":{"language":"en"}});
     let base = BTreeMap::from([("settings".into(), settings.to_string())]);
@@ -375,4 +588,160 @@ fn default_session_settings_remain_local_in_the_existing_v4_projection() {
             project_entities(&changed, &scope).unwrap()
         );
     }
+}
+#[test]
+fn short_rsa_opt_in_syncs_per_connection_and_can_be_cleared() {
+    let original = json!({"type":"ssh", "name":"SSH", "host":"example.test",
+        "allow_short_rsa_host_keys":true, "ssh_profile":"standard", "future_local":"retained"});
+    let mut projection = project_record("connection", &original).unwrap();
+    assert_eq!(projection["terminal"]["allow_short_rsa_host_keys"], true);
+    for enabled in [false, true] {
+        projection["terminal"]["allow_short_rsa_host_keys"] = json!(enabled);
+        let applied = apply_record("connection", &original, &projection).unwrap();
+        assert_eq!(applied["allow_short_rsa_host_keys"], enabled);
+        assert_eq!(applied["future_local"], "retained");
+    }
+    projection["terminal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_short_rsa_host_keys");
+    let applied = apply_record("connection", &original, &projection).unwrap();
+    assert!(applied.get("allow_short_rsa_host_keys").is_none());
+}
+
+#[test]
+fn ftp_projection_round_trips_portable_settings_and_preserves_local_extensions() {
+    let original = json!({
+        "type":"ftp", "id":"ftp-legacy", "name":"FTP", "host":"example.com", "port":21, "username":"u",
+        "initial_directory":"/remote", "local_initial_directory":"C:/private", "connect_timeout_ms":15000,
+        "passive_mode":"epsv", "ftp_filename_encoding_mode":"custom", "ftp_filename_encoding":"gbk",
+        "ftp_ascii_mode":true, "ftp_security_mode":"implicit", "ftp_tls_version":"tls12",
+        "auth":{"password":"local-secret", "mode":"password"}, "future_ftp":{"keep":true}
+    });
+    let projected = project_record("connection", &original).unwrap();
+    assert_eq!(
+        projected["endpoint"],
+        json!({"type":"ftp","host":"example.com","port":21,"username":"u"})
+    );
+    for field in [
+        "initial_directory",
+        "passive_mode",
+        "ftp_filename_encoding_mode",
+        "ftp_filename_encoding",
+        "ftp_ascii_mode",
+        "ftp_security_mode",
+        "ftp_tls_version",
+    ] {
+        assert_eq!(projected["ftp"][field], original[field]);
+    }
+    assert!(!projected.to_string().contains("local-secret"));
+    assert!(!projected.to_string().contains("C:/private"));
+    let applied = apply_record("connection", &original, &projected).unwrap();
+    assert_eq!(applied["auth"], original["auth"]);
+    assert_eq!(applied["future_ftp"], original["future_ftp"]);
+    assert_eq!(
+        applied["local_initial_directory"],
+        original["local_initial_directory"]
+    );
+    assert_eq!(project_record("connection", &applied).unwrap(), projected);
+    let mut cleared = projected.clone();
+    cleared.as_object_mut().unwrap().remove("ftp");
+    let applied = apply_record("connection", &original, &cleared).unwrap();
+    assert!(applied.get("ftp_ascii_mode").is_none());
+    assert_eq!(applied["future_ftp"], original["future_ftp"]);
+    assert_eq!(applied["auth"], original["auth"]);
+}
+
+#[test]
+fn legacy_ftp_without_new_settings_stays_compatible_and_rejects_cloud_extensions() {
+    let original = json!({"type":"ftp","name":"legacy","host":"example","port":21,"username":"anonymous", "future_ftp":"local"});
+    let mut projected = project_record("connection", &original).unwrap();
+    assert_eq!(projected["ftp"], json!({}));
+    projected["ftp"]["future_ftp"] = json!("cloud");
+    let applied = apply_record("connection", &original, &projected).unwrap();
+    assert_eq!(applied["future_ftp"], "local");
+    assert!(applied.get("ftp_security_mode").is_none());
+}
+
+#[test]
+fn external_agent_executables_environment_and_permissions_stay_device_local() {
+    let scope = SyncScope {
+        ai: true,
+        ..Default::default()
+    };
+    let baseline = BTreeMap::from([("settings".into(), json!({"ai":{}}).to_string())]);
+    let local = BTreeMap::from([(
+        "settings".into(),
+        json!({"ai":{"external_agents":[{
+            "id":"local-agent", "enabled":true, "executable":"private-device-path",
+            "environment":[{"id":"secret-row","name":"TOKEN","value":"private-fixture"}]
+        }]}})
+        .to_string(),
+    )]);
+    assert_eq!(
+        project_entities(&baseline, &scope).unwrap().values,
+        project_entities(&local, &scope).unwrap().values
+    );
+}
+
+#[test]
+fn mcp_client_preferences_stay_local_in_sync_projection() {
+    let scope = SyncScope {
+        ai: true,
+        ..Default::default()
+    };
+    let baseline = BTreeMap::from([("settings".into(), json!({"ai":{}}).to_string())]);
+    let local = BTreeMap::from([(
+        "settings".into(),
+        json!({"ai":{"external_mcp": {
+            "enabled": true, "stdio_client": "vscode", "http_client": "opencode",
+            "future_client_preference": {"keep":true}
+        }}})
+        .to_string(),
+    )]);
+    assert_eq!(
+        project_entities(&baseline, &scope).unwrap().values,
+        project_entities(&local, &scope).unwrap().values
+    );
+}
+
+#[test]
+fn browser_definition_is_projected_without_local_trust_or_secrets() {
+    let entities = BTreeMap::from([(
+        "sessions".to_string(),
+        json!({
+            "connections": [
+                {"id": "ssh-1", "type": "ssh", "name": "shell", "host": "a.example"},
+                {"id": "web-1", "type": "browser", "name": "console", "url": "https://10.11.8.60/", "allow_invalid_certificates": true, "auth": {"mode":"password", "password":"fixture-secret"}}
+            ]
+        })
+        .to_string(),
+    )]);
+    let projection = project_entities(&entities, &crate::sync_schema::FIXED_CLOUD_SYNC_SCOPE)
+        .expect("projection");
+    // The rest of the collection still syncs, and the category is still
+    // complete: dropping the category would make peers stop deleting
+    // connections that really were removed.
+    assert!(projection.complete.contains("connection"));
+    assert!(
+        projection.values.keys().any(|key| key.contains("ssh-1")),
+        "an ordinary connection is still uploaded"
+    );
+    assert!(
+        projection.values.keys().any(|key| key.contains("web-1")),
+        "the browser definition is portable"
+    );
+}
+
+#[test]
+fn browser_projection_preserves_local_trust_and_unknown_fields_when_applied() {
+    let original = serde_json::json!({"id":"web", "type":"browser", "url":"https://device.test/", "allow_invalid_certificates":true, "future":{"keep":true}, "auth":{"mode":"password", "password":"fixture-secret"}});
+    let projected = crate::sync_schema::project_record("connection", &original).unwrap();
+    let wire = projected.to_string();
+    assert!(!wire.contains("fixture-secret"));
+    assert!(!wire.contains("allow_invalid_certificates"));
+    let applied = crate::sync_schema::apply_record("connection", &original, &projected).unwrap();
+    assert_eq!(applied["allow_invalid_certificates"], true);
+    assert_eq!(applied["future"], original["future"]);
+    assert_eq!(applied["auth"]["password"], "fixture-secret");
 }

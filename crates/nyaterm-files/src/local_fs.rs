@@ -204,6 +204,16 @@ impl LocalFileService {
         expected_revision: Option<&RemoteTextRevision>,
         force: bool,
     ) -> anyhow::Result<RemoteTextWriteResult> {
+        self.write_document_bytes(path, content.as_ref().as_bytes(), expected_revision, force)
+    }
+
+    pub(crate) fn write_document_bytes(
+        &self,
+        path: impl AsRef<Path>,
+        content: &[u8],
+        expected_revision: Option<&RemoteTextRevision>,
+        force: bool,
+    ) -> anyhow::Result<RemoteTextWriteResult> {
         let path = path.as_ref();
         if !force && expected_revision.is_none() {
             bail!("local text revision is required for a safe save");
@@ -227,11 +237,11 @@ impl LocalFileService {
                 return Ok(RemoteTextWriteResult::Conflict);
             }
         }
-        fs::write(path, content.as_ref())
+        fs::write(path, content)
             .with_context(|| format!("failed to write local file '{}'", path.display()))?;
         let metadata = fs::metadata(path)
             .with_context(|| format!("failed to inspect local file '{}'", path.display()))?;
-        let bytes = content.as_ref().as_bytes();
+        let bytes = content;
         Ok(RemoteTextWriteResult::Saved {
             revision: RemoteTextRevision::from_bytes(
                 bytes,
@@ -339,6 +349,7 @@ fn file_entry_from_path(path: &Path, name: String) -> anyhow::Result<SftpFileEnt
     let symlink_metadata = fs::symlink_metadata(path)?;
     let metadata = fs::metadata(path).unwrap_or_else(|_| symlink_metadata.clone());
     Ok(SftpFileEntry {
+        mtp_object: None,
         name,
         path: path_to_string(path),
         file_type: file_type_from_metadata(&metadata, &symlink_metadata),
@@ -361,6 +372,7 @@ fn file_properties_from_path(path: &Path) -> anyhow::Result<SftpFileProperties> 
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| path_to_string(path));
     Ok(SftpFileProperties {
+        mtp_object: None,
         symlink_target: fs::read_link(path)
             .ok()
             .map(|target| path_to_string(&target)),
@@ -538,6 +550,7 @@ mod tests {
         .into_iter()
         .map(
             |(name, file_type, symlink_target_is_directory)| SftpFileEntry {
+                mtp_object: None,
                 name: name.to_string(),
                 path: name.to_string(),
                 file_type,

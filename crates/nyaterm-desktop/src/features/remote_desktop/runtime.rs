@@ -1,14 +1,16 @@
 //! Remote desktop adapters grouped by lifecycle, events, input, framebuffer, trust, resize and clipboard.
 //! Protocol managers and feature state retain their existing single owners.
 
-mod clipboard;
+pub(super) mod clipboard;
 mod errors;
 mod events;
 mod framebuffer;
 mod helper_start;
 mod input;
 mod lifecycle;
+mod redirection;
 mod resize;
+mod spice;
 mod start;
 #[cfg(test)]
 mod tests;
@@ -19,7 +21,7 @@ pub(super) use errors::format_remote_desktop_error;
 #[cfg(test)]
 use events::MAINTENANCE_INTERVAL;
 #[cfg(test)]
-use events::remote_desktop_drain_delay;
+use events::remote_desktop_frame_interval;
 #[cfg(test)]
 use events::remote_desktop_periodic_delay;
 #[cfg(test)]
@@ -40,8 +42,6 @@ use input::remote_committed_text_supported;
 use input::remote_cursor_repaint_interval;
 #[cfg(test)]
 use input::remote_modifier_transitions;
-#[cfg(test)]
-use input::secure_attention_available;
 #[cfg(test)]
 use input::vnc_input_allowed;
 #[cfg(test)]
@@ -66,3 +66,7 @@ use lifecycle::vnc_auth_failure_accepts_password_prompt;
 use lifecycle::vnc_retry_requires_password;
 #[cfg(windows)]
 pub(super) use resize::fit_window_display_metrics;
+pub(in crate::features) use spice::spice_error_message;
+
+#[cfg(test)]
+mod fullscreen_tests;

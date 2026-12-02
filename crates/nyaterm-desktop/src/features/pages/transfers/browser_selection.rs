@@ -4,7 +4,6 @@ use crate::models::{TransferBrowserContextTarget, TransferBrowserDragSelectionSt
 use gpui::{ClickEvent, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 use nyaterm_core::truncate_preview;
 use nyaterm_files::sftp::SftpFileEntry;
-use rust_i18n::t;
 use std::collections::HashSet;
 
 /// Converts a selection identity key to its display path so raw-path-token is not
@@ -525,8 +524,8 @@ impl NyaTermApp {
             return;
         }
         let Some(quoted) = self.quoted_transfer_terminal_path(&value, part) else {
-            self.shell
-                .set_status(t!("fileExplorer.directoryTerminalInvalidPath").to_string());
+            let message = self.transfer_terminal_path_error(&value, false);
+            self.shell.set_status(message);
             cx.notify();
             return;
         };
@@ -680,6 +679,7 @@ mod tests {
 
     fn entry(name: &str, path: &str, file_type: SftpFileType) -> SftpFileEntry {
         SftpFileEntry {
+            mtp_object: None,
             name: name.to_string(),
             path: path.to_string(),
             file_type,
@@ -742,6 +742,7 @@ mod tests {
     #[test]
     fn browser_display_path_for_identity_uses_display_path_for_raw_tokens() {
         let entry = SftpFileEntry {
+            mtp_object: None,
             name: "client-rust.2026-09-11.log".to_string(),
             path: "./rocontrol2/client-rust.2026-09-11.log".to_string(),
             file_type: SftpFileType::File,

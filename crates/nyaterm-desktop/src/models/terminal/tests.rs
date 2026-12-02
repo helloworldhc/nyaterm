@@ -23,29 +23,75 @@ fn line_number_gutter_keeps_high_water_width_after_scrollback_prunes() {
     let mut view = TerminalViewState::new();
     let mut snapshot = TerminalScreen::default().viewport_snapshot(0);
     snapshot.total_rows = 1000;
+    Arc::make_mut(&mut Arc::make_mut(&mut snapshot.row_data)[0]).display_line_number = Some(1000);
     view.observe_line_number_digits(&snapshot);
     assert_eq!(view.max_line_number_digits, 4);
     snapshot.total_rows = 9;
+    Arc::make_mut(&mut Arc::make_mut(&mut snapshot.row_data)[0]).display_line_number = Some(9);
     view.observe_line_number_digits(&snapshot);
     assert_eq!(view.max_line_number_digits, 4);
 }
 
 #[test]
-fn clear_all_resets_line_number_gutter_high_water_width() {
+fn clear_all_preserves_line_number_gutter_high_water_width() {
     let mut view = TerminalViewState::new();
     let mut snapshot = TerminalScreen::default().viewport_snapshot(0);
     snapshot.total_rows = 100_000;
+    Arc::make_mut(&mut Arc::make_mut(&mut snapshot.row_data)[0]).display_line_number =
+        Some(100_000);
     view.observe_line_number_digits(&snapshot);
     assert_eq!(view.max_line_number_digits, 6);
 
     let cleared = TerminalScreen::default().viewport_snapshot(0);
-    let expected = cleared.total_rows.max(1).to_string().len();
     view.clear_presentation_except_input(2, &cleared);
-    assert_eq!(view.max_line_number_digits, expected);
+    assert_eq!(view.max_line_number_digits, 6);
 
-    // Output after the clear keeps numbering small; the width stays restored.
+    // Small numbers after the clear must not resize the preserved input.
     view.observe_line_number_digits(&cleared);
-    assert_eq!(view.max_line_number_digits, expected);
+    assert_eq!(view.max_line_number_digits, 6);
+    assert_eq!(TerminalViewState::new().max_line_number_digits, 1);
+}
+
+#[test]
+fn line_number_gutter_observes_effective_labels_and_survives_screen_switches() {
+    let mut view = TerminalViewState::new();
+    let mut screen = TerminalScreen::new(80, 150);
+    screen.advance(b"x\r\n".repeat(62).as_slice());
+    view.apply_terminal_live_snapshot_frame(Arc::new(screen.snapshot()), None, 1);
+    assert_eq!(view.max_line_number_digits, 2);
+
+    screen.advance(b"x\r\n".repeat(37).as_slice());
+    view.apply_terminal_live_snapshot_frame(Arc::new(screen.snapshot()), None, 2);
+    assert_eq!(view.max_line_number_digits, 3);
+
+    screen.advance(b"\x1b[?1049hhello");
+    view.apply_terminal_live_snapshot_frame(Arc::new(screen.snapshot()), None, 3);
+    assert_eq!(view.max_line_number_digits, 3);
+    screen.advance(b"\x1b[?1049l");
+    view.apply_terminal_live_snapshot_frame(Arc::new(screen.snapshot()), None, 4);
+    assert_eq!(view.max_line_number_digits, 3);
+
+    screen.clear_except_input();
+    view.clear_presentation_except_input(5, &screen.snapshot());
+    assert_eq!(view.max_line_number_digits, 3);
+}
+
+#[test]
+fn line_number_gutter_at_63_does_not_expand_for_a_prefetch_total_of_100() {
+    let mut view = TerminalViewState::new();
+    let mut screen = TerminalScreen::new(80, 24);
+    screen.advance(b"x\r\n".repeat(62).as_slice());
+    view.apply_terminal_live_snapshot_frame(Arc::new(screen.snapshot()), None, 1);
+    assert_eq!(view.max_line_number_digits, 2);
+
+    // The snapshot's synthetic total includes its newer prefetch rows. They
+    // are already part of the screen, not additional numbered output.
+    let prefetched = screen.viewport_snapshot_with_window(37, 48, 48);
+    assert_eq!(prefetched.total_rows, 100);
+    assert_eq!(prefetched.max_display_line_number(), Some(63));
+    view.remember_scrollback_snapshot(37, Arc::new(prefetched));
+    assert!(view.scrollback_snapshots.contains_key(&37));
+    assert_eq!(view.max_line_number_digits, 2);
 }
 
 fn output_frame_with_sizes(
@@ -53,6 +99,7 @@ fn output_frame_with_sizes(
     skipped_output_bytes: usize,
 ) -> TerminalFrameOutputEvent {
     TerminalFrameOutputEvent {
+        layout_generation: Default::default(),
         session_id: "s1".to_string(),
         visible_text: "x".to_string(),
         recording_text_bytes: 1,
@@ -312,6 +359,27 @@ fn terminal_view_append_anchors_scrollback_when_output_adds_history() {
     assert!(view.scrollback_action_links.contains_key(&(32 + delta)));
     assert!(view.pending_snapshot_offsets.is_empty());
     assert!(view.priority_pending_snapshot_offsets.is_empty());
+}
+
+#[test]
+fn terminal_view_local_mode_freezes_output_follow_at_bottom() {
+    let mut view = TerminalViewState::from_output(terminal_output_lines(120));
+    let old_len = view.scrollback_len_for_ui();
+    assert!(old_len > 32);
+    view.scroll_offset = 0;
+    view.local_mode_scroll_locked = true;
+
+    view.append_text("new local-mode line\n");
+
+    let delta = view.scrollback_len_for_ui().saturating_sub(old_len);
+    assert!(delta > 0);
+    assert_eq!(view.scroll_offset, delta);
+    assert!(view.has_new_while_scrolled);
+
+    view.local_mode_scroll_locked = false;
+    let before_unlocked_append = view.scroll_offset;
+    view.append_text("follows again\n");
+    assert!(view.scroll_offset > before_unlocked_append);
 }
 
 #[test]
@@ -596,7 +664,7 @@ fn terminal_view_output_discontinuity_resets_all_stream_decoders() {
 fn terminal_view_output_skips_graphics_payload() {
     let mut view = TerminalViewState::new();
 
-    view.append_bytes_unprotected(b"pre\x1b_Ga=T,i=1,c=1,r=1;QUI=\x1b\\post");
+    view.append_bytes_unprotected(b"pre\x1b_Ga=T,i=1,c=1,r=1,C=1;QUI=\x1b\\post");
 
     assert_eq!(view.output, "prepost");
     assert!(view.screen.lines().join("").contains("prepost"));

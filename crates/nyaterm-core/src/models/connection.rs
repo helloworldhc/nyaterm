@@ -1,18 +1,24 @@
+pub mod agent_auth;
 pub mod validation;
+
+use self::agent_auth::SshAgentAuthPolicy;
 
 use crate::models::android::{AdbDeviceSelector, AndroidScreenSettings, default_android_directory};
 use serde::{Deserialize, Serialize};
 
 use super::{
     SavedConnection, default_backspace_mode_serial, default_backspace_mode_ssh,
-    default_backspace_mode_telnet, default_baud_rate, default_data_bits, default_parity,
-    default_rdp_backend, default_rdp_certificate_policy, default_rdp_clipboard_mode,
-    default_rdp_color_depth, default_rdp_display_mode, default_rdp_height, default_rdp_port,
-    default_rdp_reconnect_attempts, default_rdp_width, default_sftp_shell_detection_timeout_ms,
-    default_ssh_port, default_ssh_user, default_stop_bits, default_telnet_auto_login_timeout_ms,
-    default_telnet_enter_mode, default_telnet_port, default_true, default_vnc_port,
-    default_vnc_reconnect_attempts, default_vnc_scale_mode, default_vnc_security_mode,
-    deserialize_rdp_backend, is_default_sftp_shell_detection_timeout_ms,
+    default_backspace_mode_telnet, default_baud_rate, default_data_bits,
+    default_ftp_connect_timeout_ms, default_ftp_filename_encoding_mode, default_ftp_passive_mode,
+    default_ftp_port, default_ftp_security_mode, default_ftp_tls_version, default_parity,
+    default_rdp_audio_mode, default_rdp_backend, default_rdp_certificate_policy,
+    default_rdp_clipboard_mode, default_rdp_color_depth, default_rdp_display_mode,
+    default_rdp_height, default_rdp_port, default_rdp_reconnect_attempts, default_rdp_width,
+    default_sftp_shell_detection_timeout_ms, default_ssh_port, default_ssh_user, default_stop_bits,
+    default_telnet_auto_login_timeout_ms, default_telnet_enter_mode, default_telnet_port,
+    default_true, default_vnc_port, default_vnc_reconnect_attempts, default_vnc_scale_mode,
+    default_vnc_security_mode, deserialize_rdp_backend, is_default_ftp_security_mode,
+    is_default_ftp_tls_version, is_default_sftp_shell_detection_timeout_ms,
     is_default_telnet_auto_login_config, serialize_rdp_backend,
 };
 
@@ -527,6 +533,46 @@ impl Default for TelnetAutoLoginConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConnectionType {
+    Et {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        #[serde(default = "default_ssh_user")]
+        username: String,
+        #[serde(default = "default_backspace_mode_ssh")]
+        backspace_mode: String,
+        #[serde(default)]
+        ai_execution_profile: AiExecutionProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_agent_endpoint: Option<SshAgentEndpoint>,
+        #[serde(default, skip_serializing_if = "SshAgentAuthPolicy::is_all")]
+        auth_agent_policy: SshAgentAuthPolicy,
+        #[serde(default, skip_serializing_if = "is_false")]
+        dynamic_tab_title: bool,
+        #[serde(default)]
+        et: crate::et::EtSettings,
+        #[serde(default)]
+        encoding: String,
+    },
+    Mosh {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        #[serde(default = "default_ssh_user")]
+        username: String,
+        #[serde(default = "default_backspace_mode_ssh")]
+        backspace_mode: String,
+        #[serde(default)]
+        ai_execution_profile: AiExecutionProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_agent_endpoint: Option<SshAgentEndpoint>,
+        #[serde(default, skip_serializing_if = "SshAgentAuthPolicy::is_all")]
+        auth_agent_policy: SshAgentAuthPolicy,
+        #[serde(default, skip_serializing_if = "is_false")]
+        dynamic_tab_title: bool,
+        #[serde(default)]
+        mosh: crate::mosh::MoshSettings,
+    },
     Adb {
         device: AdbDeviceSelector,
         #[serde(default = "default_android_directory")]
@@ -552,6 +598,8 @@ pub enum ConnectionType {
             skip_serializing_if = "Option::is_none"
         )]
         auth_agent_endpoint: Option<SshAgentEndpoint>,
+        #[serde(default, skip_serializing_if = "SshAgentAuthPolicy::is_all")]
+        auth_agent_policy: SshAgentAuthPolicy,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_forwarding_config: Option<SshAgentForwardingConfig>,
         #[serde(rename = "agent_forwarding", default, skip_serializing)]
@@ -655,7 +703,16 @@ pub enum ConnectionType {
         #[serde(default)]
         clipboard: RdpClipboardSettings,
         #[serde(default)]
+        redirection: RdpRedirectionSettings,
+        #[serde(default)]
         reconnect: RdpReconnectSettings,
+    },
+    Spice {
+        endpoint: crate::spice::settings::SpiceEndpoint,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        settings: crate::spice::settings::SpiceSettings,
     },
     Vnc {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -676,6 +733,104 @@ pub enum ConnectionType {
         #[serde(default)]
         view_only: bool,
     },
+    Ftp {
+        host: String,
+        #[serde(default = "default_ftp_port")]
+        port: u16,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        initial_directory: String,
+        #[serde(default)]
+        local_initial_directory: String,
+        #[serde(default = "default_ftp_passive_mode")]
+        passive_mode: String,
+        #[serde(default = "default_ftp_filename_encoding_mode")]
+        ftp_filename_encoding_mode: String,
+        #[serde(default)]
+        ftp_filename_encoding: String,
+        /// Keep the control and data channels on the FTP transfer type that
+        /// matches the local text files instead of always using binary.
+        #[serde(default, skip_serializing_if = "is_false")]
+        ftp_ascii_mode: bool,
+        /// `none` for plain FTP, `explicit` for FTPS through `AUTH TLS`.
+        #[serde(
+            default = "default_ftp_security_mode",
+            skip_serializing_if = "is_default_ftp_security_mode"
+        )]
+        ftp_security_mode: String,
+        /// `auto` keeps the TLS backend defaults; the other values pin the
+        /// minimum and maximum protocol version to the selected one.
+        #[serde(
+            default = "default_ftp_tls_version",
+            skip_serializing_if = "is_default_ftp_tls_version"
+        )]
+        ftp_tls_version: String,
+        #[serde(default = "default_ftp_connect_timeout_ms")]
+        connect_timeout_ms: u64,
+    },
+    /// A saved web console address.
+    ///
+    /// Every field except `url` is optional so a record written before a field
+    /// existed still decodes, and `open_mode` keeps unknown values verbatim the
+    /// same way `Rdp::backend` does.
+    Browser {
+        url: String,
+        /// `auto` | `embedded` | `external`. Unknown values resolve to `auto`.
+        #[serde(default)]
+        open_mode: String,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        auto_type: BrowserAutoType,
+        /// Accept the server certificate even though the platform does not
+        /// trust its issuer.
+        ///
+        /// Appliance consoles (switches, BMCs, hypervisor hosts) routinely
+        /// serve a self-signed certificate, and WebView2 refuses those outright
+        /// with `CERTIFICATE_IS_INVALID`, leaving a blank page and no way in.
+        /// Opt-in per connection: accepting an untrusted certificate is a
+        /// decision about one site, never a default for every page.
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_invalid_certificates: bool,
+    },
+}
+
+fn default_browser_auto_type_sequence() -> String {
+    "{USERNAME}{TAB}{PASSWORD}{ENTER}".to_string()
+}
+
+fn default_browser_auto_type_delay_ms() -> u64 {
+    2000
+}
+
+/// Auto-Type settings for a browser connection opened in the system browser.
+///
+/// Embedded sessions are driven by the host webview instead, so this only
+/// applies to the external path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserAutoType {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_browser_auto_type_sequence")]
+    pub sequence: String,
+    /// Countdown before the first keystroke, giving the user time to cancel.
+    #[serde(default = "default_browser_auto_type_delay_ms")]
+    pub delay_ms: u64,
+    /// Fallback channel for keyboard layouts where synthesized keys land wrong.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_clipboard: bool,
+}
+
+impl Default for BrowserAutoType {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sequence: default_browser_auto_type_sequence(),
+            delay_ms: default_browser_auto_type_delay_ms(),
+            use_clipboard: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -716,7 +871,8 @@ pub struct RdpDisplaySettings {
     pub height: u32,
     #[serde(default = "default_rdp_color_depth")]
     pub color_depth: u8,
-    /// Legacy RDPEGFX request retained for profile round trips.
+    /// Persisted request for RDPEGFX at 32-bit color depth. Older helpers may
+    /// retain the request without enabling the graphics channel.
     #[serde(default)]
     pub graphics_pipeline: bool,
     /// mRemoteNG `DisplayWallpaper`. Polarity is the client's: false means the
@@ -777,6 +933,66 @@ impl Default for RdpClipboardSettings {
             mode: default_rdp_clipboard_mode(),
         }
     }
+}
+
+/// Local resource redirection settings shared by both RDP backends.
+///
+/// Every device redirect is off by default to preserve the historical behavior;
+/// clipboard is the only one enabled by default. `audio` uses the editor values
+/// `no_audio`, `local` and `remote` (see `RdpAudioMode` in the protocol crate).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RdpRedirectionSettings {
+    #[serde(default)]
+    pub drives: bool,
+    /// Drive letters to redirect: `"*"` means all local drives (the legacy
+    /// behavior), an empty string means none, and uppercase letters such as
+    /// `"CD"` select individual drives. Kept as text so the editor can persist
+    /// an explicit picker result without a schema migration.
+    #[serde(default = "default_rdp_drive_letters")]
+    pub drive_letters: String,
+    /// An optional local directory mapped as an extra named RDP drive.
+    /// Empty means no custom directory. On Windows this is the editor's
+    /// "custom directory" checkbox; on Linux/macOS this is the single
+    /// configured directory (empty falls back to the user's home).
+    #[serde(default)]
+    pub custom_drive_path: String,
+    #[serde(default)]
+    pub printers: bool,
+    #[serde(default)]
+    pub ports: bool,
+    #[serde(default)]
+    pub smartcards: bool,
+    #[serde(default)]
+    pub microphone: bool,
+    #[serde(default)]
+    pub webauthn: bool,
+    /// Kept in sync with `RdpClipboardSettings::mode`; `true` by default.
+    #[serde(default = "default_true")]
+    pub clipboard: bool,
+    #[serde(default = "default_rdp_audio_mode")]
+    pub audio: String,
+}
+
+impl Default for RdpRedirectionSettings {
+    fn default() -> Self {
+        Self {
+            drives: false,
+            drive_letters: default_rdp_drive_letters(),
+            custom_drive_path: String::new(),
+            printers: false,
+            ports: false,
+            smartcards: false,
+            microphone: false,
+            webauthn: false,
+            clipboard: true,
+            audio: default_rdp_audio_mode(),
+        }
+    }
+}
+
+/// Default drive selection: all local drives, matching the pre-picker behavior.
+pub fn default_rdp_drive_letters() -> String {
+    "*".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -875,15 +1091,141 @@ pub enum AssetDeviceType {
 }
 
 impl ConnectionType {
+    pub fn is_ssh_backed(&self) -> bool {
+        matches!(self, Self::Ssh { .. } | Self::Mosh { .. } | Self::Et { .. })
+    }
+
+    /// Authentication view only; never serialize this in place of the saved protocol.
+    pub fn ssh_bootstrap_config(&self) -> Self {
+        if let Self::Et {
+            host,
+            port,
+            username,
+            backspace_mode,
+            ai_execution_profile,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            encoding,
+            ..
+        } = self
+        {
+            return Self::Ssh {
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                backspace_mode: backspace_mode.clone(),
+                ai_execution_profile: *ai_execution_profile,
+                auth_agent_endpoint: auth_agent_endpoint.clone(),
+                auth_agent_policy: auth_agent_policy.clone(),
+                dynamic_tab_title: *dynamic_tab_title,
+                encoding: encoding.clone(),
+                x11_forwarding: false,
+                agent_forwarding_config: None,
+                legacy_agent_forwarding: None,
+            };
+        }
+        if let Self::Mosh {
+            host,
+            port,
+            username,
+            backspace_mode,
+            ai_execution_profile,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            ..
+        } = self
+        {
+            Self::Ssh {
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                backspace_mode: backspace_mode.clone(),
+                ai_execution_profile: *ai_execution_profile,
+                auth_agent_endpoint: auth_agent_endpoint.clone(),
+                auth_agent_policy: auth_agent_policy.clone(),
+                dynamic_tab_title: *dynamic_tab_title,
+                x11_forwarding: false,
+                agent_forwarding_config: None,
+                legacy_agent_forwarding: None,
+                encoding: "UTF-8".into(),
+            }
+        } else {
+            self.clone()
+        }
+    }
+
     pub fn dynamic_tab_title_enabled(&self) -> bool {
         match self {
-            Self::Ssh {
+            Self::Et {
+                dynamic_tab_title, ..
+            }
+            | Self::Mosh {
+                dynamic_tab_title, ..
+            }
+            | Self::Ssh {
                 dynamic_tab_title, ..
             }
             | Self::LocalTerminal {
                 dynamic_tab_title, ..
             } => *dynamic_tab_title,
             _ => false,
+        }
+    }
+
+    /// Start URL of a browser connection, already stored normalized.
+    pub fn browser_url(&self) -> Option<&str> {
+        match self {
+            Self::Browser { url, .. } => Some(url.as_str()),
+            _ => None,
+        }
+    }
+
+    /// How a browser connection asked to be opened, before platform resolution.
+    ///
+    /// Unknown stored values resolve to `auto` rather than failing: a record
+    /// written by a newer build must still open somewhere sensible.
+    pub fn browser_open_mode(&self) -> Option<crate::browser::BrowserOpenMode> {
+        match self {
+            Self::Browser { open_mode, .. } => {
+                Some(crate::browser::BrowserOpenMode::from_stored(open_mode))
+            }
+            _ => None,
+        }
+    }
+
+    /// Auto-Type settings of a browser connection.
+    pub fn browser_auto_type(&self) -> Option<&BrowserAutoType> {
+        match self {
+            Self::Browser { auto_type, .. } => Some(auto_type),
+            _ => None,
+        }
+    }
+
+    /// Whether a browser connection accepted an untrusted server certificate.
+    ///
+    /// Anything that is not a browser connection answers `false`: the setting
+    /// only ever relaxes certificate checking for a page, and no other kind of
+    /// connection has a certificate to relax.
+    pub fn browser_allow_invalid_certificates(&self) -> bool {
+        match self {
+            Self::Browser {
+                allow_invalid_certificates,
+                ..
+            } => *allow_invalid_certificates,
+            _ => false,
+        }
+    }
+
+    /// Identity a browser connection signs in to the page with, as stored.
+    ///
+    /// Empty for every other kind of connection: this is the page's login, not a
+    /// transport user.
+    pub fn browser_username(&self) -> Option<&str> {
+        match self {
+            Self::Browser { username, .. } => Some(username.as_str()),
+            _ => None,
         }
     }
 }

@@ -15,13 +15,16 @@ pub(crate) enum SecurityUnlockAction {
         revision: u64,
     },
     ViewPrivateKey(String),
+    OpenKeyEditor(String),
     CopyPublicKey(String),
     RevealPassword(String),
     CopyPassword(String),
+    SendPassword(SecurityPasswordSendRequest),
     DeletePassword(String),
     OpenCredentialEditor(Option<String>),
+    CreateAccountCredential(String),
     ToggleCredentialEnabled(String),
-    RevealCredential(String),
+    RevealCredential(nyaterm_core::models::credentials::CredentialCandidateKey),
     DeleteCredential(String),
 }
 
@@ -90,6 +93,7 @@ pub(crate) struct SecurityOtpEditorState {
     pub(crate) otp_type: String,
     pub(crate) issuer: String,
     pub(crate) username: String,
+    pub(crate) prompt_regex: String,
     pub(crate) secret: nyaterm_core::SecretString,
     pub(crate) algorithm: String,
     pub(crate) digits: String,
@@ -117,10 +121,25 @@ pub(crate) struct SecurityCredentialEditorState {
     pub(crate) id: Option<String>,
     pub(crate) name: String,
     pub(crate) username: String,
+    pub(crate) auth_source: nyaterm_core::models::credentials::CredentialAuthSource,
+    pub(crate) account_ids: Vec<String>,
+    pub(crate) account_search: String,
+    pub(crate) account_picker_open: bool,
     pub(crate) password: nyaterm_core::SecretString,
     pub(crate) username_prompt_regex: String,
     pub(crate) password_prompt_regex: String,
     pub(crate) enabled: bool,
     pub(crate) has_password: bool,
     pub(crate) error: Option<String>,
+}
+
+/// Immutable authorization captured by an explicit password-send click. No secret is stored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecurityPasswordSendRequest {
+    pub request_id: u64,
+    pub password_id: String,
+    pub session_id: String,
+    pub input_instance: u64,
+    pub selection_generation: u64,
+    pub access_stamp: (u64, u64),
 }

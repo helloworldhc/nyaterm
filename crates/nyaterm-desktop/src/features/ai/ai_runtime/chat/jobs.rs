@@ -123,6 +123,16 @@ impl NyaTermApp {
             .and_then(|id| self.session.metadata(id))
             .and_then(|metadata| metadata.source_connection_id.clone());
 
+        let (user_message_id, attachments) =
+            match self.ai.prepare_attachment_submission(&request_prompt) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.ai.reject_chat_start(error, true);
+                    self.defer_ai_panel_snapshot_flush(cx);
+                    return;
+                }
+            };
+
         let source_label = prepared_request
             .as_ref()
             .map(|request| request.source_label.clone());
@@ -142,32 +152,23 @@ impl NyaTermApp {
             model_name: None,
             default_target_session_id: target_session_id.clone(),
             existing_external_session_id: None,
-            attachments: Vec::new(),
+            attachments,
             action,
             user_input: request_prompt.clone(),
             context,
             options: nyaterm_core::AiRequestOptions {
+                user_message_id,
                 language: crate::i18n::normalize_locale(&self.settings.summary().language)
                     .into_owned(),
                 ..Default::default()
             },
         };
-        let external_agent = matches!(
-            request.agent_kind,
-            AiAgentKind::Codex | AiAgentKind::ClaudeCode
-        );
-        let tool_integration_enabled = match request.agent_kind {
-            AiAgentKind::Codex => {
-                settings.codex.tool_integration_mode.as_deref() == Some("nyaterm_mcp")
-            }
-            AiAgentKind::ClaudeCode => {
-                settings.claude_code.tool_integration_mode.as_deref() == Some("nyaterm_mcp")
-            }
-            AiAgentKind::Nyaterm => true,
-        };
-        if external_agent && !tool_integration_enabled {
+        let external_agent = request.agent_kind != AiAgentKind::Nyaterm;
+        if external_agent
+            && !nyaterm_core::ai::external_agents::is_enabled(&settings, &request.agent_kind)
+        {
             self.ai.reject_chat_start(
-                "External agents require strict NyaTerm MCP tool integration",
+                "External Agent is disabled or its strategy is unsupported",
                 true,
             );
             self.defer_ai_panel_snapshot_flush(cx);
@@ -198,6 +199,12 @@ impl NyaTermApp {
         };
         let before = self.ai_header_presentation();
         let store = self.store_blocking_client();
+        let previous_messages = self
+            .ai
+            .chat_messages()
+            .iter()
+            .map(|message| message.as_ref().clone())
+            .collect::<Vec<_>>();
         let launch = self.ai.begin_chat_request_with_language(
             request_prompt,
             mode.clone(),
@@ -205,7 +212,7 @@ impl NyaTermApp {
             request.options.language.clone(),
         );
         self.reset_text_input("ai.chat.prompt", "", cx);
-        let mut agent_history = None;
+        let mut agent_history = Some(previous_messages);
         if request.mode == AiMode::Agent && request.agent_kind == AiAgentKind::Nyaterm {
             self.ai.begin_native_run(request.clone());
             request.options.agent_context = self.ai.native_request_context();
@@ -339,41 +346,21 @@ impl NyaTermApp {
             .iter()
             .position(|(model, _)| model.id == selected_model_id)
             .unwrap_or(0)
-            + self.ai_filtered_reasoning_choices().len()
     }
 
-    pub(in crate::features) fn ai_filtered_reasoning_choices(
-        &self,
-    ) -> Vec<nyaterm_core::AiReasoningEffort> {
+    pub(in crate::features) fn ai_reasoning_choices(&self) -> Vec<nyaterm_core::AiReasoningEffort> {
         let models = self.ai_enabled_models();
         let selected_id = self.ai_selected_model_id();
         let model = models
             .iter()
             .find(|model| Some(&model.id) == selected_id.as_ref());
-        let query = self.ai.discovery_query().trim().to_lowercase();
         nyaterm_core::ai::provider_settings::model_reasoning_options(model)
-            .into_iter()
-            .filter(|effort| {
-                query.is_empty()
-                    || format!(
-                        "{} {effort:?}",
-                        crate::features::ai::reasoning_effort_label(effort)
-                    )
-                    .to_lowercase()
-                    .contains(&query)
-            })
-            .collect()
     }
 
     pub(in crate::features) fn select_ai_model_choice(&mut self, cx: &mut Context<Self>) {
-        let reasoning = self.ai_filtered_reasoning_choices();
         let index = self.ai.discovery_index();
-        if let Some(effort) = reasoning.get(index) {
-            self.set_ai_reasoning_effort(effort.clone(), cx);
-            return;
-        }
         let choices = self.ai_filtered_model_choices();
-        let Some((model, _)) = choices.get(index.saturating_sub(reasoning.len())).cloned() else {
+        let Some((model, _)) = choices.get(index).cloned() else {
             self.defer_ai_panel_snapshot_flush(cx);
             return;
         };
@@ -389,15 +376,13 @@ impl NyaTermApp {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.mark_user_activity();
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform || keystroke.modifiers.alt || keystroke.modifiers.control {
             return false;
         }
 
         // The box owns the text; the menu owns the keys that walk and pick.
-        let choice_count =
-            self.ai_filtered_reasoning_choices().len() + self.ai_filtered_model_choices().len();
+        let choice_count = self.ai_filtered_model_choices().len();
         match keystroke.key.as_str() {
             "escape" => {
                 let selected_index = self.ai_selected_model_index();
@@ -637,6 +622,8 @@ impl NyaTermApp {
         let metadata = session_id.and_then(|session_id| self.session.metadata(session_id));
         let ssh = match metadata.map(|metadata| &metadata.launch_config) {
             Some(SessionLaunchConfig::Ssh(config)) => Some(config.as_ref()),
+            Some(SessionLaunchConfig::Et(config)) => Some(&config.ssh),
+            Some(SessionLaunchConfig::Mosh(config)) => Some(&config.ssh),
             _ if session_id == self.session.active_id() => self.session.active_ssh_config(),
             _ => None,
         };
@@ -680,7 +667,6 @@ impl NyaTermApp {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.mark_user_activity();
         if self.ai.chat_or_agent_is_running() || !self.ai.settings_enabled() {
             self.ai.hide_chat_mention();
             self.defer_ai_panel_snapshot_flush(cx);
@@ -822,6 +808,11 @@ impl NyaTermApp {
     fn apply_ai_chat_event(&mut self, event: AiChatWorkerEvent, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         match event {
+            AiChatWorkerEvent::AcpPermission {
+                job_id, approval, ..
+            } => {
+                dirty = self.ai.add_acp_approval(job_id, approval);
+            }
             AiChatWorkerEvent::Delta {
                 job_id,
                 session_id,
@@ -884,6 +875,17 @@ impl NyaTermApp {
                         },
                         effect.succeeded,
                     );
+                    if !effect.succeeded
+                        && self.ai.active_scope_key()
+                            == self
+                                .session
+                                .active_id()
+                                .map(|id| format!("terminal:{id}"))
+                                .unwrap_or_else(|| "unbound:".into())
+                    {
+                        let draft = self.ai.chat_prompt_draft().to_owned();
+                        self.reset_text_input("ai.chat.prompt", &draft, cx);
+                    }
                     if effect.clear_prompt_input
                         && self.ai.active_scope_key()
                             == self

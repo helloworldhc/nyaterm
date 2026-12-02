@@ -284,6 +284,7 @@ impl DragAggregate {
             Err("Native drag consumer failed".to_owned())
         } else {
             Ok(TransferJobOutput::Summary(SftpTransferSummary {
+                retained_backups: Vec::new(),
                 remote_path: root.path.clone(),
                 local_path: PathBuf::new(),
                 bytes: root.bytes,
@@ -344,6 +345,7 @@ mod tests {
 
     fn root() -> SftpFileEntry {
         SftpFileEntry {
+            mtp_object: None,
             name: "folder".into(),
             path: "/folder".into(),
             file_type: SftpFileType::Directory,

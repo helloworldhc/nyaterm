@@ -1,8 +1,14 @@
+pub(crate) use nyaterm_core::connection_list::{
+    ConnectionGroupEditorMode, ConnectionGroupEditorState, ConnectionSortMode,
+};
+pub(crate) mod et;
+pub(crate) mod mosh;
+pub(crate) mod spice;
+
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::Pixels;
 use nyaterm_core::CredentialPromptKind;
 use nyaterm_core::mac_address::MacAddressFormat;
-use rust_i18n::t;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -10,157 +16,26 @@ use std::thread;
 use crate::action_links::{ActionLinkAction, ActionLinkTarget};
 
 use super::event_wake::{ANY_INTEREST, EventWake};
+pub(crate) use nyaterm_connections_gpui::models::{ConnectionEditorSection, ConnectionKindTab};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ConnectionKindTab {
-    Ssh,
-    Local,
-    Telnet,
-    Serial,
-    Rdp,
-    Vnc,
-    Adb,
-}
-
-impl ConnectionKindTab {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Ssh => "SSH",
-            Self::Local => "Local",
-            Self::Telnet => "Telnet",
-            Self::Serial => "Serial",
-            Self::Rdp => "RDP",
-            Self::Vnc => "VNC",
-            Self::Adb => "Android (ADB)",
-        }
+/// Logical drive letters currently present on this machine (Windows only).
+/// Shared by the drive picker and its toggle handler so an explicit selection
+/// never contains drives the user cannot see in the editor.
+pub(crate) fn local_drive_letters() -> Vec<char> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+        let mask = unsafe { GetLogicalDrives() };
+        ('A'..='Z')
+            .filter(|letter| {
+                let index = u32::from(*letter as u8 - b'A');
+                mask & (1 << index) != 0
+            })
+            .collect()
     }
-
-    pub(crate) fn from_connection_type(config: &nyaterm_core::ConnectionType) -> Self {
-        match config {
-            nyaterm_core::ConnectionType::Ssh { .. } => Self::Ssh,
-            nyaterm_core::ConnectionType::LocalTerminal { .. } => Self::Local,
-            nyaterm_core::ConnectionType::Telnet { .. } => Self::Telnet,
-            nyaterm_core::ConnectionType::Serial { .. } => Self::Serial,
-            nyaterm_core::ConnectionType::Rdp { .. } => Self::Rdp,
-            nyaterm_core::ConnectionType::Vnc { .. } => Self::Vnc,
-            nyaterm_core::ConnectionType::Adb { .. } => Self::Adb,
-        }
-    }
-}
-
-/// Navigation state belongs only to the editor draft, never to saved connections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ConnectionEditorSection {
-    Basic,
-    AndroidScreen,
-    Network,
-    Terminal,
-    Sftp,
-    Forwarding,
-    PostLogin,
-    Algorithms,
-    AutoLogin,
-    Compatibility,
-    Security,
-    Display,
-    Session,
-    Serial,
-}
-
-impl ConnectionEditorSection {
-    /// Sections offered by the editor. "Default session settings" reuses the
-    /// same surface without the basic-info tab, because identity fields never
-    /// carry over between connections.
-    pub(crate) fn for_kind(kind: ConnectionKindTab, defaults_mode: bool) -> &'static [Self] {
-        let sections = Self::for_kind_all_tabs(kind);
-        if defaults_mode {
-            match kind {
-                ConnectionKindTab::Serial => &[Self::Serial, Self::Terminal],
-                _ => &sections[1..],
-            }
-        } else {
-            sections
-        }
-    }
-
-    fn for_kind_all_tabs(kind: ConnectionKindTab) -> &'static [Self] {
-        match kind {
-            ConnectionKindTab::Adb => &[Self::Basic, Self::AndroidScreen],
-            ConnectionKindTab::Ssh => &[
-                Self::Basic,
-                Self::Network,
-                Self::Terminal,
-                Self::Sftp,
-                Self::Forwarding,
-                Self::PostLogin,
-                Self::Algorithms,
-            ],
-            ConnectionKindTab::Telnet => &[
-                Self::Basic,
-                Self::Network,
-                Self::AutoLogin,
-                Self::Terminal,
-                Self::Compatibility,
-            ],
-            ConnectionKindTab::Rdp | ConnectionKindTab::Vnc => &[
-                Self::Basic,
-                Self::Network,
-                Self::Security,
-                Self::Display,
-                Self::Session,
-            ],
-            ConnectionKindTab::Serial => &[Self::Basic, Self::Terminal],
-            ConnectionKindTab::Local => &[Self::Basic, Self::Terminal],
-        }
-    }
-
-    pub(crate) fn initial_for_kind(kind: ConnectionKindTab, defaults_mode: bool) -> Self {
-        if defaults_mode {
-            Self::for_kind(kind, true)
-                .first()
-                .copied()
-                .unwrap_or(Self::Basic)
-        } else {
-            Self::Basic
-        }
-    }
-
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Basic => "basic",
-            Self::AndroidScreen => "androidScreen",
-            Self::Network => "network",
-            Self::Terminal => "terminal",
-            Self::Sftp => "sftp",
-            Self::Forwarding => "forwarding",
-            Self::PostLogin => "postLogin",
-            Self::Algorithms => "algorithms",
-            Self::AutoLogin => "autoLogin",
-            Self::Compatibility => "compatibility",
-            Self::Security => "security",
-            Self::Display => "display",
-            Self::Session => "session",
-            Self::Serial => "serial",
-        }
-    }
-
-    pub(crate) fn label(self) -> std::borrow::Cow<'static, str> {
-        match self {
-            Self::Basic => t!("dialog.editorSections.basic"),
-            Self::AndroidScreen => t!("android.screenSettings"),
-            Self::Network => t!("dialog.editorSections.network"),
-            Self::Terminal => t!("dialog.editorSections.terminal"),
-            Self::Sftp => t!("dialog.editorSections.sftp"),
-            Self::Forwarding => t!("dialog.editorSections.forwarding"),
-            Self::PostLogin => t!("dialog.editorSections.postLogin"),
-            Self::Algorithms => t!("dialog.editorSections.algorithms"),
-            Self::AutoLogin => t!("dialog.editorSections.autoLogin"),
-            Self::Compatibility => t!("dialog.editorSections.compatibility"),
-            Self::Security => t!("dialog.editorSections.security"),
-            Self::Display => t!("dialog.editorSections.display"),
-            Self::Session => t!("dialog.editorSections.session"),
-            Self::Serial => t!("dialog.editorSections.serial"),
-        }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -178,6 +53,11 @@ pub(crate) enum ConnectionEditorSelect {
     ProxyJump,
     Backspace,
     Encoding,
+    FtpPassiveMode,
+    FtpFilenameEncodingMode,
+    FtpFilenameEncoding,
+    FtpSecurityMode,
+    FtpTlsVersion,
     SftpCwdFollowMode,
     SftpFilenameEncoding,
     SftpPipelineDepth,
@@ -187,6 +67,7 @@ pub(crate) enum ConnectionEditorSelect {
     RdpBackend,
     RdpCertificatePolicy,
     RdpDisplayMode,
+    RdpAudio,
     VncSecurityMode,
     VncScaleMode,
     RecordingMode,
@@ -198,6 +79,7 @@ pub(crate) enum ConnectionEditorSelect {
     Parity,
     StopBits,
     FlowControl,
+    BrowserOpenMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,11 +118,21 @@ pub(crate) enum ConnectionEditorCredentialOverlay {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ConnectionEditorField {
+    EtServerPath,
+    EtTcpHost,
+    EtTcpPort,
+    MoshServerPath,
+    MoshUdpHost,
+    MoshPortStart,
+    MoshPortEnd,
     Name,
     NewTag,
     NewGroupName,
     Description,
     Host,
+    /// Start address of a browser connection. Kept apart from `Host` so a URL
+    /// never lands in a field the transport layer reads as a hostname.
+    BrowserUrl,
     Port,
     Username,
     AgentEnvironmentVariable,
@@ -269,8 +161,18 @@ pub(crate) enum ConnectionEditorField {
     TelnetAutoLoginMaxRetries,
     RdpDisplayWidth,
     RdpDisplayHeight,
+    RdpCustomDrivePath,
     RdpReconnectAttempts,
     VncReconnectAttempts,
+    SpiceTcpPort,
+    SpiceTlsPort,
+    SpiceProxy,
+    SpiceCaPem,
+    SpiceCertificateSubject,
+    SpiceReconnectAttempts,
+    FtpInitialDirectory,
+    FtpLocalInitialDirectory,
+    FtpConnectTimeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -290,11 +192,19 @@ impl ConnectionEditorField {
             Self::AndroidMaxSize | Self::AndroidFps | Self::AndroidBitRate => {
                 ConnectionEditorSection::AndroidScreen
             }
-            Self::Name
+            Self::EtServerPath
+            | Self::EtTcpHost
+            | Self::EtTcpPort
+            | Self::MoshServerPath
+            | Self::MoshUdpHost
+            | Self::MoshPortStart
+            | Self::MoshPortEnd
+            | Self::Name
             | Self::NewTag
             | Self::NewGroupName
             | Self::Description
             | Self::Host
+            | Self::BrowserUrl
             | Self::Port
             | Self::Username
             | Self::Domain
@@ -318,10 +228,17 @@ impl ConnectionEditorField {
             | Self::TelnetAutoLoginSuccessPrompt
             | Self::TelnetAutoLoginFailurePrompt
             | Self::TelnetAutoLoginMaxRetries => ConnectionEditorSection::AutoLogin,
+            Self::SpiceTcpPort | Self::SpiceTlsPort => ConnectionEditorSection::Basic,
+            Self::SpiceProxy => ConnectionEditorSection::Network,
+            Self::SpiceCaPem | Self::SpiceCertificateSubject => ConnectionEditorSection::Security,
+            Self::SpiceReconnectAttempts => ConnectionEditorSection::Session,
             Self::RdpDisplayWidth | Self::RdpDisplayHeight => ConnectionEditorSection::Display,
-            Self::RdpReconnectAttempts | Self::VncReconnectAttempts => {
+            Self::RdpCustomDrivePath | Self::RdpReconnectAttempts | Self::VncReconnectAttempts => {
                 ConnectionEditorSection::Session
             }
+            Self::FtpInitialDirectory
+            | Self::FtpLocalInitialDirectory
+            | Self::FtpConnectTimeout => ConnectionEditorSection::Advanced,
         }
     }
 }
@@ -413,10 +330,14 @@ pub(crate) fn serial_session_title(
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ConnectionEditorState {
+    pub(crate) mosh: mosh::MoshEditorDraft,
+    pub(crate) et: et::EtEditorDraft,
     /// "Default session settings" mode: the same editor surface minus the
     /// basic-info tab, saving reusable parameters instead of a connection.
     pub(crate) defaults_mode: bool,
     pub(crate) android_usb: bool,
+    pub(crate) android_mtp: bool,
+    pub(crate) android_unsupported: bool,
     pub(crate) android_screen: nyaterm_core::models::android::AndroidScreenSettings,
     pub(crate) id: Option<String>,
     pub(crate) kind: ConnectionKindTab,
@@ -434,15 +355,34 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) pending_group_parent_id: Option<String>,
     pub(crate) host: String,
     pub(crate) port: String,
+    /// Start address of a browser connection, kept unnormalized while editing so
+    /// the user's own spelling survives until save.
+    pub(crate) browser_url: String,
+    /// `auto` | `embedded` | `external`; stored verbatim.
+    pub(crate) browser_open_mode: String,
+    /// Whether this page may load over a certificate the platform rejects, as
+    /// appliance consoles with self-signed certificates require.
+    pub(crate) browser_allow_invalid_certificates: bool,
     pub(crate) username: String,
     pub(crate) domain: String,
     pub(crate) auth_mode: String,
+    pub(crate) ftp_initial_directory: String,
+    pub(crate) ftp_local_initial_directory: String,
+    pub(crate) ftp_passive_mode: String,
+    pub(crate) ftp_filename_encoding_mode: String,
+    pub(crate) ftp_filename_encoding: String,
+    pub(crate) ftp_ascii_mode: bool,
+    pub(crate) ftp_security_mode: String,
+    pub(crate) ftp_tls_version: String,
+    pub(crate) ftp_connect_timeout_ms: String,
     pub(crate) rdp_backend: String,
     pub(crate) rdp_security: nyaterm_core::RdpSecuritySettings,
     pub(crate) rdp_display: nyaterm_core::RdpDisplaySettings,
     pub(crate) rdp_clipboard: nyaterm_core::RdpClipboardSettings,
+    pub(crate) rdp_redirection: nyaterm_core::RdpRedirectionSettings,
     pub(crate) rdp_reconnect: nyaterm_core::RdpReconnectSettings,
 
+    pub(crate) spice: spice::SpiceEditorDraft,
     pub(crate) vnc_security: nyaterm_core::VncSecuritySettings,
     pub(crate) vnc_display: nyaterm_core::VncDisplaySettings,
     pub(crate) vnc_clipboard: nyaterm_core::VncClipboardSettings,
@@ -473,6 +413,8 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) x11_forwarding: bool,
     pub(crate) dynamic_tab_title: bool,
     pub(crate) agent_endpoint: nyaterm_core::SshAgentEndpoint,
+    pub(crate) agent_auth_policy: nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy,
+    pub(crate) agent_picker_purpose: AgentIdentityPickerPurpose,
     pub(crate) agent_forwarding_config: nyaterm_core::SshAgentForwardingConfig,
     pub(crate) agent_allow_all_confirmed: bool,
     pub(crate) agent_forwarding_endpoint_index: usize,
@@ -480,6 +422,7 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) agent_preview_loading: bool,
     pub(crate) backspace_mode: String,
     pub(crate) encoding: String,
+    pub(crate) allow_short_rsa_host_keys: bool,
     pub(crate) ssh_compatibility_mode: bool,
     pub(crate) ssh_profile: nyaterm_core::SshProfile,
     pub(crate) terminal_type: Option<nyaterm_core::SshTerminalType>,
@@ -572,10 +515,11 @@ impl ConnectionEditorState {
         self.host = source.host.clone();
         self.username = source.username.clone();
         let standard_port = match source.kind {
-            ConnectionKindTab::Ssh => "22",
+            ConnectionKindTab::Et | ConnectionKindTab::Mosh | ConnectionKindTab::Ssh => "22",
             ConnectionKindTab::Telnet => "23",
             ConnectionKindTab::Rdp => "3389",
             ConnectionKindTab::Vnc => "5900",
+            ConnectionKindTab::Spice => "5901",
             ConnectionKindTab::Adb => "5555",
             _ => "",
         };
@@ -657,7 +601,10 @@ impl ConnectionEditorState {
     pub(crate) fn password_account_id(&self) -> Option<&str> {
         match self.kind {
             ConnectionKindTab::Ssh | ConnectionKindTab::Telnet => self.account_id.as_deref(),
-            ConnectionKindTab::Rdp | ConnectionKindTab::Vnc => self.password_id.as_deref(),
+            ConnectionKindTab::Rdp
+            | ConnectionKindTab::Vnc
+            | ConnectionKindTab::Spice
+            | ConnectionKindTab::Browser => self.password_id.as_deref(),
             _ => None,
         }
         .filter(|id| !id.is_empty())
@@ -680,21 +627,6 @@ pub(crate) enum ConnectionListContextTarget {
     List,
     Connection(String),
     Group(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConnectionGroupEditorMode {
-    Create,
-    Rename,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ConnectionGroupEditorState {
-    pub(crate) mode: ConnectionGroupEditorMode,
-    pub(crate) id: Option<String>,
-    pub(crate) name: String,
-    pub(crate) parent_id: Option<String>,
-    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,27 +674,57 @@ pub(crate) struct CredentialSuggestionState {
     pub(crate) kind: CredentialPromptKind,
     pub(crate) matches: Vec<CredentialAutofillTarget>,
     pub(crate) prompt_text: String,
-    /// Only a unique precise match is preselected. Ambiguous matches and the
-    /// unfiltered fallback require an explicit choice before Enter can fill.
+    /// Only a unique match is preselected; ambiguous matches require an
+    /// explicit choice before Enter can fill.
     pub(crate) selected_index: Option<usize>,
 }
 
 use nyaterm_core::credential_autofill::matching::CredentialAutofillMatcher;
 pub(crate) use nyaterm_core::credential_autofill::matching::{
-    ConnectionPasswordTarget, CredentialAutofillAction, CredentialAutofillMatchEvent,
-    CredentialAutofillMatchRequest, CredentialAutofillMatchRequestKey, CredentialAutofillTarget,
+    CredentialAutofillAction, CredentialAutofillMatchEvent, CredentialAutofillMatchRequest,
+    CredentialAutofillMatchRequestKey, CredentialAutofillTarget, OtpPromptTarget,
     PendingCredentialAutofill, credential_autofill_action,
 };
 
 pub(crate) fn credential_autofill_target_display_name(target: &CredentialAutofillTarget) -> String {
     match target {
-        CredentialAutofillTarget::Vault(credential) => credential.name.clone(),
-        CredentialAutofillTarget::ConnectionPassword(candidate) => format!(
-            "{} ({})",
-            candidate.connection_name,
-            t!("credentialAutofill.connectionPasswordLabel")
-        ),
+        CredentialAutofillTarget::Vault(credential) => match &credential.account_name {
+            Some(account) => format!("{} · {}", credential.name, account),
+            None => credential.name.clone(),
+        },
+        CredentialAutofillTarget::Otp(otp) => {
+            if otp.issuer.trim().is_empty() {
+                otp.username.clone()
+            } else {
+                otp.issuer.clone()
+            }
+        }
     }
+}
+
+/// Second line of a suggestion row: the account the entry belongs to.
+pub(crate) fn credential_autofill_target_subtitle(target: &CredentialAutofillTarget) -> &str {
+    match target {
+        CredentialAutofillTarget::Vault(credential) => &credential.username,
+        CredentialAutofillTarget::Otp(otp) => &otp.username,
+    }
+}
+
+/// An OTP entry only joins the suggestion pipeline when it opts in with a
+/// prompt pattern; without one it stays available through its connection bind.
+pub(crate) fn otp_prompt_target(
+    entry: &nyaterm_core::OtpEntry,
+) -> Option<CredentialAutofillTarget> {
+    let pattern = entry.prompt_regex.as_deref().unwrap_or_default().trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    Some(CredentialAutofillTarget::Otp(OtpPromptTarget {
+        id: entry.id.clone(),
+        issuer: entry.issuer.clone(),
+        username: entry.username.clone(),
+        prompt_regex: pattern.to_string(),
+    }))
 }
 
 pub(crate) struct CredentialAutofillMatchPipeline {
@@ -979,47 +941,6 @@ mod credential_autofill_match_tests {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConnectionSortMode {
-    Default,
-    NameAsc,
-    NameDesc,
-}
-
-impl ConnectionSortMode {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::NameAsc => "Name A-Z",
-            Self::NameDesc => "Name Z-A",
-        }
-    }
-
-    pub(crate) fn from_setting(value: &str) -> Self {
-        match value.trim() {
-            "name-asc" => Self::NameAsc,
-            "name-desc" => Self::NameDesc,
-            _ => Self::Default,
-        }
-    }
-
-    pub(crate) fn persistence_id(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::NameAsc => "name-asc",
-            Self::NameDesc => "name-desc",
-        }
-    }
-
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Default => Self::NameAsc,
-            Self::NameAsc => Self::NameDesc,
-            Self::NameDesc => Self::Default,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1059,6 +980,27 @@ mod tests {
         assert_eq!(
             ConnectionEditorField::BaudRate.section(),
             ConnectionEditorSection::Basic
+        );
+    }
+
+    /// FTP exposes charset and transfer-mode controls without a network page.
+    #[test]
+    fn ftp_sections_omit_the_network_page() {
+        use super::{ConnectionEditorSection, ConnectionKindTab};
+        assert_eq!(
+            ConnectionEditorSection::for_kind(ConnectionKindTab::Ftp, false),
+            &[
+                ConnectionEditorSection::Basic,
+                ConnectionEditorSection::Charset,
+                ConnectionEditorSection::Advanced,
+            ]
+        );
+        assert_eq!(
+            ConnectionEditorSection::for_kind(ConnectionKindTab::Ftp, true),
+            &[
+                ConnectionEditorSection::Charset,
+                ConnectionEditorSection::Advanced,
+            ]
         );
     }
 
@@ -1180,4 +1122,45 @@ mod tests {
             "COM7 @ 115200"
         );
     }
+
+    #[test]
+    fn otp_entries_join_the_suggestion_pipeline_only_with_a_pattern() {
+        use super::{
+            CredentialAutofillTarget, credential_autofill_target_display_name,
+            credential_autofill_target_subtitle, otp_prompt_target,
+        };
+        use nyaterm_core::{OtpEntry, SecretString};
+
+        let entry = |pattern: Option<&str>| OtpEntry {
+            id: "otp-1".into(),
+            otp_type: "totp".into(),
+            issuer: "GitHub".into(),
+            username: "octocat".into(),
+            prompt_regex: pattern.map(str::to_string),
+            secret: Some(SecretString::from("secret")),
+            algorithm: "SHA1".into(),
+            digits: 6,
+            period: 30,
+            counter: 0,
+            has_secret: true,
+        };
+
+        assert!(otp_prompt_target(&entry(None)).is_none());
+        assert!(otp_prompt_target(&entry(Some("   "))).is_none());
+
+        let target = otp_prompt_target(&entry(Some(" Verification code: "))).expect("opted in");
+        assert_eq!(target.id(), "otp-1");
+        assert!(target.is_otp());
+        assert!(matches!(target, CredentialAutofillTarget::Otp(_)));
+        assert_eq!(credential_autofill_target_display_name(&target), "GitHub");
+        assert_eq!(credential_autofill_target_subtitle(&target), "octocat");
+    }
+}
+
+/// The shared identity picker always edits exactly one policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AgentIdentityPickerPurpose {
+    Authentication,
+    #[default]
+    Forwarding,
 }

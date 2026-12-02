@@ -23,12 +23,23 @@ impl NyaTermApp {
             }
             let session_type = match &connection.config {
                 ConnectionType::Ssh { .. } => "SSH",
+                ConnectionType::Et { .. } => "ET",
+                ConnectionType::Mosh { .. } => "Mosh",
                 ConnectionType::LocalTerminal { .. } => "Local",
                 ConnectionType::Telnet { .. } => "Telnet",
                 ConnectionType::Serial { .. } => "Serial",
                 ConnectionType::Rdp { .. } => "RDP",
                 ConnectionType::Vnc { .. } => "VNC",
-                ConnectionType::Adb { .. } => "adb_shell",
+                ConnectionType::Spice { .. } => "SPICE",
+                ConnectionType::Adb { device, .. } => {
+                    if device.is_mtp() {
+                        "adb_files"
+                    } else {
+                        "adb_shell"
+                    }
+                }
+                ConnectionType::Ftp { .. } => "ftp",
+                ConnectionType::Browser { .. } => "browser",
             };
             tabs.push(RestorableOpenTab::with_leaf_root(
                 connection.name.clone(),

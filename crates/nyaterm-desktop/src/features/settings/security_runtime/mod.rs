@@ -8,7 +8,9 @@ mod jobs;
 mod keys;
 mod known_hosts;
 mod otp;
+mod password_send;
 mod passwords;
+mod public_key;
 mod reorder;
 mod unlock;
 

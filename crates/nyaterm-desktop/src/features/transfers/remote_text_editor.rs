@@ -1,9 +1,9 @@
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    Render, ScrollEvent, Subscription, Window, div, prelude::*, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
+    Subscription, Window, div,
 };
 use nyaterm_ui::document_snapshot::NyaDocumentSnapshot;
-use nyaterm_ui::{NyaDocumentEditor, NyaDocumentEditorEvent, NyaDocumentEditorState};
+use nyaterm_ui::{NyaDocumentEditorEvent, NyaDocumentEditorState};
 
 use crate::features::NyaTermApp;
 use crate::models::{TransferEditorField, TransferEditorState};
@@ -41,7 +41,7 @@ impl RemoteTextEditor {
                     this.synced_content = content.clone();
                     let _ = app_for_events.update(cx, |app, cx| {
                         app.transfer.sync_editor_content(&tab_id, content.clone());
-                        app.mark_user_activity();
+
                         cx.notify();
                     });
                 }
@@ -59,7 +59,7 @@ impl RemoteTextEditor {
             tab_id: tab.id.clone(),
             document,
             synced_content: tab.content.clone(),
-            read_only: tab.loading || tab.saving,
+            read_only: tab.loading || tab.saving || tab.revision.is_none(),
             _subscription: subscription,
         }
     }
@@ -118,7 +118,7 @@ impl RemoteTextEditor {
             }
             self.synced_content = tab.content.clone();
         }
-        let read_only = tab.loading || tab.saving;
+        let read_only = tab.loading || tab.saving || tab.revision.is_none();
         if self.read_only != read_only {
             self.read_only = read_only;
             cx.notify();
@@ -141,16 +141,6 @@ impl RemoteTextEditor {
     pub(in crate::features) fn open_search(&self, cx: &mut Context<Self>) {
         self.document
             .update(cx, |document, cx| document.open_search(false, cx));
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let modifiers = event.keystroke.modifiers;
-        if (modifiers.platform || modifiers.control) && event.keystroke.key == "s" {
-            let _ = self.app.update(cx, |app, cx| {
-                app.save_transfer_editor_tab(&self.tab_id, false, window, cx)
-            });
-            cx.stop_propagation();
-        }
     }
 }
 
@@ -179,24 +169,18 @@ impl Render for RemoteTextEditor {
             document.set_font_size(font_size, cx);
             document.set_font(font.clone(), cx);
         });
-        div()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .font(font)
-            .text_size(px(font_size))
-            .capture_key_down(cx.listener(|this, _, _, cx| {
-                let _ = this.app.update(cx, |app, _| app.mark_user_activity());
-            }))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                let _ = this.app.update(cx, |app, _| app.mark_user_activity());
-            }))
-            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
-                let _ = this.app.update(cx, |app, _| app.mark_user_activity());
-            }))
-            .child(NyaDocumentEditor::new(&self.document))
-            .into_any_element()
+        let save_app = self.app.clone();
+        let tab_id = self.tab_id.clone();
+        nyaterm_file_browser_gpui::editor::editor_surface(
+            &self.document,
+            font,
+            font_size,
+            move |window, cx| {
+                let _ = save_app.update(cx, |app, cx| {
+                    app.save_transfer_editor_tab(&tab_id, false, window, cx)
+                });
+            },
+        )
     }
 }
 

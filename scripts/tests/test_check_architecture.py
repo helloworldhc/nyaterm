@@ -16,14 +16,17 @@ class PluginDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
             crates = (
+                "nyaterm-executor", "nyaterm-host-tools-gpui",
                 "nyaterm-terminal-gpui", "nyaterm-terminal-runtime",
                 "nyaterm-i18n", "nyaterm-completion-runtime",
                 "nyaterm-files", "nyaterm-recording", "nyaterm-remote-ops",
-                "nyaterm-core", "nyaterm-android", "nyaterm-transport", "nyaterm-terminal", "nyaterm-store", "nyaterm-sync",
+                "nyaterm-core", "nyaterm-android", "nyaterm-x11", "nyaterm-browser", "nyaterm-mosh", "nyaterm-et",
+                "nyaterm-transport", "nyaterm-terminal", "nyaterm-store", "nyaterm-sync",
                 "nyaterm-remote-desktop", "nyaterm-desktop", "nyaterm-plugin-api", "nyaterm-plugin-host",
                 "nyaterm-mcp-host", "nyaterm-agent-client",
                 "nyaterm-ai-client", "nyaterm-cloud-storage", "nyaterm-updater", "nyaterm-preview", "nyaterm-translation-client",
             )
+            crates = (*crates, *check_architecture.PRESENTATION_DEPENDENCIES)
             for crate in crates:
                 directory = root / "crates" / crate
                 directory.mkdir(parents=True)
@@ -33,8 +36,36 @@ class PluginDependencyTests(unittest.TestCase):
             with patch.object(check_architecture, "ROOT", root):
                 return check_architecture.dependency_errors()
 
+    def test_feature_presentations_reject_runtime_and_cross_feature_dependencies(self):
+        forbidden = {"nyaterm-desktop", "nyaterm-store", "nyaterm-transport", "gpui-kit", "gpui-base"}
+        for source, extra in check_architecture.PRESENTATION_DEPENDENCIES.items():
+            allowed = check_architecture.PRESENTATION_BASE | extra | {"gpui", "gpui-platform"}
+            targets = allowed | forbidden | set(check_architecture.PRESENTATION_DEPENDENCIES)
+            for target in sorted(targets):
+                for section in ["dependencies", "dev-dependencies", "build-dependencies", "target.'cfg(windows)'.dev-dependencies"]:
+                    with self.subTest(source=source, target=target, section=section):
+                        errors = self.check_dependencies("", "", {source:
+                            f'[{section}]\nhidden = {{ package = "{target}", version = "1" }}\n'})
+                        self.assertEqual(errors, [] if target in allowed else [
+                            f"crate_boundary: {source} must not depend on {target}"])
+
+    def test_executor_and_host_tools_boundaries_include_aliases_and_test_dependencies(self):
+        allowed_host_tools = {"nyaterm-core", "nyaterm-executor", "nyaterm-i18n", "nyaterm-remote-ops", "nyaterm-ui", "gpui", "gpui-platform"}
+        packages = allowed_host_tools | {"nyaterm-desktop", "nyaterm-store", "nyaterm-transport", "gpui-kit", "gpui-component", "gpui-base"}
+        for source in ["nyaterm-executor", "nyaterm-host-tools-gpui"]:
+            for target in sorted(packages):
+                for section in ["dependencies", "dev-dependencies", "build-dependencies", "target.'cfg(windows)'.dev-dependencies"]:
+                    with self.subTest(source=source, target=target, section=section):
+                        errors = self.check_dependencies("", "", {source:
+                            f'[{section}]\nhidden = {{ package = "{target}", version = "1" }}\n'})
+                        allowed = source == "nyaterm-host-tools-gpui" and target in allowed_host_tools
+                        self.assertEqual(errors, [] if allowed else [f"crate_boundary: {source} must not depend on {target}"])
+            self.assertEqual(self.check_dependencies("", "", {source:
+                '[dev-dependencies]\nhidden-transport.workspace = true\n'}),
+                [f"crate_boundary: {source} must not depend on nyaterm-transport"])
+
     def test_catalog_and_completion_dependencies_include_aliased_dev_and_target_entries(self):
-        for source in ["nyaterm-i18n", "nyaterm-completion-runtime"]:
+        for source in ["nyaterm-i18n", "nyaterm-mosh", "nyaterm-et", "nyaterm-completion-runtime"]:
             for target in ["nyaterm-core", "nyaterm-desktop", "nyaterm-store", "nyaterm-ui", "nyaterm-i18n", "nyaterm-completion-runtime", "gpui_platform"]:
                 for section in ["dependencies", "dev-dependencies", "build-dependencies", "target.'cfg(windows)'.dev-dependencies"]:
                     with self.subTest(source=source, target=target, section=section):
@@ -105,6 +136,28 @@ class PluginDependencyTests(unittest.TestCase):
             with self.subTest(crate=crate):
                 self.assertEqual(self.check_dependencies("", "", {crate:
                     '[dependencies]\nnyaterm-core = "1"\nreqwest = "0.13"\ntokio = "1"\n'}), [])
+
+    def test_native_adapters_accept_external_wire_contract_but_reject_application_dependencies(self):
+        allowed = {"nyaterm-core", "nyaterm-native-protocol"}
+        for source in ["nyaterm-android", "nyaterm-x11", "nyaterm-browser"]:
+            self.check_native_wire_dependencies(source, allowed)
+
+        self.assertEqual(self.check_dependencies("", "", {"nyaterm-ai-client":
+            '[dependencies]\nhidden = { package = "nyaterm-native-protocol", version = "1" }\n'}),
+            ["crate_boundary: nyaterm-ai-client must not depend on nyaterm-native-protocol"])
+
+    def check_native_wire_dependencies(self, source, allowed):
+        for target in sorted(allowed | {"nyaterm-desktop", "nyaterm-transport", "nyaterm-files",
+                                       "nyaterm-store", "nyaterm-ui", "gpui-platform"}):
+            for section in ["dependencies", "dev-dependencies", "build-dependencies",
+                            "target.'cfg(windows)'.dependencies",
+                            "target.'cfg(windows)'.dev-dependencies",
+                            "target.'cfg(windows)'.build-dependencies"]:
+                with self.subTest(source=source, target=target, section=section):
+                    errors = self.check_dependencies("", "", {source:
+                        f'[{section}]\nhidden = {{ package = "{target}", version = "1" }}\n'})
+                    self.assertEqual(errors, [] if target in allowed else [
+                        f"crate_boundary: {source} must not depend on {target}"])
 
     def test_native_adapters_reject_all_other_project_crates_in_every_dependency_category(self):
         for source in ["nyaterm-ai-client", "nyaterm-cloud-storage", "nyaterm-updater", "nyaterm-preview", "nyaterm-translation-client"]:

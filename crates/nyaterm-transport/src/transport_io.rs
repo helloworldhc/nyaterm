@@ -26,7 +26,7 @@ use regex::Regex;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -37,6 +37,8 @@ use crate::{SessionEventConsumerId, SessionInfo, ssh_mailbox};
 pub struct LocalPtyTransport {
     pub(crate) info: SessionInfo,
     pub(crate) cwd_path_style: LocalShellPathStyle,
+    pub(crate) directory_shell: Option<crate::directory_command::DirectoryShell>,
+    pub(crate) cwd_hook_installed: bool,
     pub(crate) wsl_distro: Option<String>,
     pub(crate) startup_files: Option<tempfile::TempDir>,
     pub(crate) master: Option<Box<dyn MasterPty + Send>>,
@@ -166,6 +168,18 @@ impl TelnetWriterLifecycle {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
+    // Reader and writer can fail together. Only the first terminal outcome
+    // publishes Exited; an explicit close already owns the UI transition.
+    fn exit(&self, events: &SessionEventQueue, session_id: &str, reason: &str) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            events.push(SessionEvent::Exited {
+                session_id: session_id.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
@@ -200,7 +214,22 @@ impl QueuedTransportWriter {
     where
         W: Write + Send + 'static,
     {
-        Self::spawn_with_telnet_policy(session_id, writer, flush_policy, event_queue, None)
+        Self::spawn_with_telnet_policy(session_id, writer, flush_policy, event_queue, None, false)
+    }
+
+    /// A serial port writer. Unlike the other transports, a failed write means
+    /// the device is gone (unplugged, driver reset), so the worker also reports
+    /// the session exited and the tab may offer Enter-to-reconnect.
+    pub(crate) fn spawn_serial<W>(
+        session_id: String,
+        writer: W,
+        flush_policy: WriterFlushPolicy,
+        event_queue: SessionEventQueue,
+    ) -> std::io::Result<Self>
+    where
+        W: Write + Send + 'static,
+    {
+        Self::spawn_with_telnet_policy(session_id, writer, flush_policy, event_queue, None, true)
     }
 
     pub(crate) fn spawn_with_telnet_policy<W>(
@@ -209,6 +238,7 @@ impl QueuedTransportWriter {
         flush_policy: WriterFlushPolicy,
         event_queue: SessionEventQueue,
         telnet_policy: Option<TelnetWriterPolicy>,
+        exit_on_write_error: bool,
     ) -> std::io::Result<Self>
     where
         W: Write + Send + 'static,
@@ -228,6 +258,7 @@ impl QueuedTransportWriter {
                     command_rx,
                     event_queue,
                     telnet_policy,
+                    exit_on_write_error,
                 )
             },
         )?;
@@ -260,6 +291,9 @@ impl QueuedTransportWriter {
     }
 
     pub(crate) fn stop(&self) {
+        if let Some(lifecycle) = &self.telnet_lifecycle {
+            lifecycle.stop();
+        }
         self.command_tx.stop();
         if let Some(cancellation) = &self.cancellation {
             cancellation.cancel();
@@ -268,9 +302,6 @@ impl QueuedTransportWriter {
 
     pub(crate) fn close(&mut self) -> bool {
         self.stop();
-        if let Some(lifecycle) = &self.telnet_lifecycle {
-            lifecycle.stop();
-        }
 
         if let Some(worker_thread) = self.worker_thread.take() {
             while !worker_thread.is_finished() && self.cancellation.is_some() {
@@ -310,6 +341,7 @@ pub(crate) fn run_transport_writer<W>(
     command_rx: WriterMailbox,
     event_queue: SessionEventQueue,
     telnet_policy: Option<TelnetWriterPolicy>,
+    exit_on_write_error: bool,
 ) where
     W: Write,
 {
@@ -381,6 +413,15 @@ pub(crate) fn run_transport_writer<W>(
         if let Err(error) = write_result {
             if !stopped() {
                 send_session_error(&event_queue, &session_id, error);
+                // Only serial passes this flag: a failed write there means the
+                // device is gone, and the tab must reach its disconnected state
+                // instead of collecting input errors forever.
+                if exit_on_write_error {
+                    event_queue.push(SessionEvent::Exited {
+                        session_id: session_id.clone(),
+                        reason: "serial write failed".to_string(),
+                    });
+                }
             }
             break;
         }
@@ -390,7 +431,9 @@ pub(crate) fn run_transport_writer<W>(
     }
     command_rx.stop();
     if let Some(policy) = telnet_policy {
-        policy.lifecycle.stop();
+        policy
+            .lifecycle
+            .exit(&event_queue, &session_id, "TCP writer stopped");
     }
 }
 
@@ -515,6 +558,8 @@ impl TerminalTransport for TelnetTransport {
     }
 
     fn close(&mut self) -> anyhow::Result<()> {
+        // Claim local shutdown before waking either worker with a socket error.
+        self.writer.stop();
         let _ = self.reader_stream.shutdown(Shutdown::Both);
         if let Some(route) = self.route.take() {
             route.close();
@@ -687,7 +732,19 @@ pub(crate) fn spawn_reader_thread(
     nyaterm_core::runtime::worker::spawn(format!("transport-reader-{session_id}"), move || {
         let mut buffer = [0_u8; 8192];
         loop {
-            match reader.read(&mut buffer) {
+            let read = reader.read(&mut buffer);
+            if !matches!(&read, Ok(count) if *count > 0)
+                && let Some(integration) = &mut integration
+            {
+                let data = integration.finish();
+                if !data.is_empty() {
+                    event_queue.push(SessionEvent::Output {
+                        session_id: session_id.clone(),
+                        data,
+                    });
+                }
+            }
+            match read {
                 Ok(0) => {
                     event_queue.push(SessionEvent::Exited {
                         session_id: session_id.clone(),
@@ -762,14 +819,15 @@ pub(crate) fn spawn_tcp_reader_thread(
                     if lifecycle.is_stopped() {
                         break;
                     }
-                    event_queue.push(SessionEvent::Exited {
-                        session_id: session_id.clone(),
-                        reason: if config.raw_tcp {
-                            "raw TCP peer closed connection".to_string()
+                    lifecycle.exit(
+                        &event_queue,
+                        &session_id,
+                        if config.raw_tcp {
+                            "raw TCP peer closed connection"
                         } else {
-                            "telnet peer closed connection".to_string()
+                            "telnet peer closed connection"
                         },
-                    });
+                    );
                     break;
                 }
                 Ok(read) => {
@@ -791,7 +849,7 @@ pub(crate) fn spawn_tcp_reader_thread(
                             };
                             if let Err(error) = queued {
                                 send_session_error(&event_queue, &session_id, error);
-                                lifecycle.stop();
+                                lifecycle.exit(&event_queue, &session_id, "TCP reader stopped");
                             }
                         })
                     };
@@ -806,7 +864,11 @@ pub(crate) fn spawn_tcp_reader_thread(
                                             queue_telnet_control(&command_tx, payload)
                                         {
                                             send_session_error(&event_queue, &session_id, error);
-                                            lifecycle.stop();
+                                            lifecycle.exit(
+                                                &event_queue,
+                                                &session_id,
+                                                "TCP reader stopped",
+                                            );
                                         }
                                     }
                                     TelnetAutoLoginAction::Complete
@@ -840,7 +902,7 @@ pub(crate) fn spawn_tcp_reader_thread(
                 }
             }
         }
-        lifecycle.stop();
+        lifecycle.exit(&event_queue, &session_id, "TCP reader stopped");
         command_tx.stop();
     })
 }
@@ -1003,9 +1065,9 @@ impl TelnetAutoLoginState {
     }
 }
 
-pub(crate) fn spawn_serial_reader_thread(
+pub(crate) fn spawn_serial_reader_thread<R: Read + Send + 'static>(
     session_id: String,
-    mut reader: Box<dyn SerialPort>,
+    mut reader: R,
     stop_reader: Arc<AtomicBool>,
     event_queue: SessionEventQueue,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -1033,6 +1095,17 @@ pub(crate) fn spawn_serial_reader_thread(
                         session_id: session_id.clone(),
                         message: error.to_string(),
                     });
+                    // An unplugged board or a dead driver surfaces as a read
+                    // error, never as EOF: report the exit so the tab reaches
+                    // its disconnected state instead of collecting write
+                    // failures. An intentional close already set the flag and
+                    // owns the session's end.
+                    if !stop_reader.load(Ordering::Relaxed) {
+                        event_queue.push(SessionEvent::Exited {
+                            session_id: session_id.clone(),
+                            reason: format!("serial read failed: {error}"),
+                        });
+                    }
                     break;
                 }
             }
@@ -1084,4 +1157,152 @@ pub(crate) fn parse_stop_bits(value: &str) -> StopBits {
         "2" => StopBits::Two,
         _ => StopBits::One,
     }
+}
+
+/// Result of a Telnet connection probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelnetProbeOutcome {
+    /// TCP connected, but no auto-login credentials were configured.
+    Reachable,
+    /// TCP connected and the configured auto-login completed.
+    Authenticated,
+}
+
+/// Connect to a Telnet server and run the configured auto-login flow.
+///
+/// This is intentionally synchronous: the connection editor runs it on a
+/// blocking worker. Without configured auto-login it degenerates to a TCP
+/// reachability check.
+pub fn probe_telnet_connection(
+    config: &TelnetSessionConfig,
+    attempt: &connection_attempt::ConnectionAttempt,
+) -> Result<TelnetProbeOutcome, String> {
+    attempt.check()?;
+    let (mut stream, _route) = if config.proxy.is_some() || config.proxy_jump.is_some() {
+        let (stream, route) = crate::network_route::NetworkRoute::connect_with_attempt(
+            crate::network_route::NetworkRouteConfig {
+                host: config.host.clone(),
+                port: config.port,
+                proxy: config.proxy.clone(),
+                jump: config.proxy_jump.as_deref().cloned(),
+            },
+            attempt.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        (stream, Some(route))
+    } else {
+        let addresses = (config.host.as_str(), config.port)
+            .to_socket_addrs()
+            .map_err(|error| error.to_string())?
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            return Err(format!("could not resolve {}:{}", config.host, config.port));
+        }
+        let mut last_error = None;
+        let mut connected = None;
+        for address in addresses {
+            attempt.check()?;
+            match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let stream = connected.ok_or_else(|| {
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| format!("could not connect to {}:{}", config.host, config.port))
+        })?;
+        (stream, None)
+    };
+
+    stream.set_nodelay(true).ok();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+    let Some(mut auto_login) = TelnetAutoLoginState::new(config) else {
+        return Ok(TelnetProbeOutcome::Reachable);
+    };
+    let mut naws = crate::telnet_codec::TelnetNawsState::new(config.cols, config.rows);
+    if !config.raw_tcp && config.send_naws {
+        write_probe_payload(&mut stream, &naws.offer())?;
+    }
+    let mut decoder = TelnetCommandDecoder::default();
+    let deadline =
+        Instant::now() + Duration::from_millis(config.auto_login.timeout_ms.clamp(1_000, 15_000));
+    let mut buffer = [0_u8; 8192];
+    loop {
+        attempt.check()?;
+        if Instant::now() >= deadline {
+            return Err("Telnet auto-login timed out".to_string());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => {
+                return Err("Telnet server closed the connection during auto-login".to_string());
+            }
+            Ok(read) => {
+                let mut responses: Vec<Vec<u8>> = Vec::new();
+                let visible = if config.raw_tcp {
+                    unescape_iac_iac(&buffer[..read])
+                } else {
+                    decoder.decode(&buffer[..read], &mut |command, option| {
+                        let payload = if !config.raw_tcp && config.send_naws {
+                            match (command, option) {
+                                (DO, OPT_NAWS) => naws.accept(),
+                                (DONT, OPT_NAWS) => naws.reject(),
+                                _ => negotiate_response(command, option, config.send_sga),
+                            }
+                        } else {
+                            negotiate_response(command, option, config.send_sga)
+                        };
+                        if !payload.is_empty() {
+                            responses.push(payload);
+                        }
+                    })
+                };
+                for response in responses {
+                    write_probe_payload(&mut stream, &response)?;
+                }
+                if visible.is_empty() {
+                    continue;
+                }
+                for action in auto_login.handle_visible_output(&visible, config) {
+                    match action {
+                        TelnetAutoLoginAction::Send(payload) => {
+                            write_probe_payload(&mut stream, &payload)?;
+                        }
+                        TelnetAutoLoginAction::Complete => {
+                            return Ok(TelnetProbeOutcome::Authenticated);
+                        }
+                        TelnetAutoLoginAction::Disable => {
+                            return Err("Telnet auto-login did not complete".to_string());
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn write_probe_payload(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    stream
+        .write_all(payload)
+        .map_err(|error| error.to_string())?;
+    stream.flush().ok();
+    Ok(())
 }

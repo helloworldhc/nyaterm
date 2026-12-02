@@ -44,6 +44,8 @@ pub struct SessionManager {
 }
 
 pub(crate) enum ManagedSession {
+    Mosh(crate::mosh::MoshTransport),
+    Et(crate::et::EtTransport),
     Adb(crate::adb_shell::AdbTerminalTransport),
     Local(LocalPtyTransport),
     Ssh(SshChannelTransport),
@@ -125,6 +127,62 @@ pub(crate) fn should_use_interactive_login_args(program: &str) -> bool {
 }
 
 impl SessionManager {
+    pub fn create_et_session(
+        &self,
+        config: crate::et::EtSessionConfig,
+        connection: SshMultiplexHandle,
+    ) -> Result<SessionInfo, SessionError> {
+        self.ensure_reaper()?;
+        let info = SessionInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: config.ssh.name.clone(),
+            kind: SessionKind::Et,
+            working_dir: None,
+            cols: config.ssh.cols,
+            rows: config.ssh.rows,
+        };
+        let transport = crate::et::EtTransport::open(
+            info.clone(),
+            config,
+            connection,
+            self.event_queue.clone(),
+        )
+        .map_err(SessionError::Et)?;
+        self.sessions
+            .lock()
+            .map_err(|_| SessionError::LockPoisoned)?
+            .insert(info.id.clone(), ManagedSession::Et(transport));
+        Ok(info)
+    }
+
+    pub fn create_mosh_session(
+        &self,
+        config: crate::mosh::MoshSessionConfig,
+        connection: SshMultiplexHandle,
+    ) -> Result<SessionInfo, SessionError> {
+        self.ensure_reaper()?;
+        let info = SessionInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: config.ssh.name.clone(),
+            kind: SessionKind::Mosh,
+            working_dir: None,
+            cols: config.ssh.cols,
+            rows: config.ssh.rows,
+        };
+        let transport = crate::mosh::MoshTransport::open(
+            info.clone(),
+            config,
+            connection,
+            self.event_queue.clone(),
+        )
+        .map_err(SessionError::Mosh)?;
+        self.sessions
+            .lock()
+            .map_err(|_| SessionError::LockPoisoned)?
+            .insert(info.id.clone(), ManagedSession::Mosh(transport));
+        Ok(info)
+    }
+
     pub fn create_adb_session(
         &self,
         config: crate::adb_shell::AdbShellConfig,
@@ -221,6 +279,8 @@ impl SessionManager {
                 // Native cancellation and joins remain on the reaper worker.
                 match &session {
                     ManagedSession::Adb(adb) => adb.stop(),
+                    ManagedSession::Mosh(mosh) => mosh.stop(),
+                    ManagedSession::Et(mosh) => mosh.stop(),
                     ManagedSession::Local(local) => local.writer.command_tx.stop(),
                     ManagedSession::Tcp(tcp) => tcp.writer.command_tx.stop(),
                     ManagedSession::Serial(serial) => serial.writer.command_tx.stop(),
@@ -278,6 +338,28 @@ impl SessionManager {
         let sessions = self.sessions.lock().ok()?;
         match sessions.get(session_id)? {
             ManagedSession::Local(session) => Some(session.cwd_path_style),
+            _ => None,
+        }
+    }
+
+    /// Resolved shell, including aliases; independent of completion dialect support.
+    pub fn local_directory_shell(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::directory_command::DirectoryShell> {
+        let sessions = self.sessions.lock().ok()?;
+        match sessions.get(session_id)? {
+            ManagedSession::Local(session) => session.directory_shell,
+            _ => None,
+        }
+    }
+
+    /// Whether startup was prepared with an automatic directory hook.
+    /// Actual receipt of a directory remains the desktop session's authority.
+    pub fn local_cwd_hook_installed(&self, session_id: &str) -> Option<bool> {
+        let sessions = self.sessions.lock().ok()?;
+        match sessions.get(session_id)? {
+            ManagedSession::Local(session) => Some(session.cwd_hook_installed),
             _ => None,
         }
     }
@@ -341,6 +423,9 @@ impl SessionManager {
             .as_ref()
             .map(|integration| integration.path_style)
             .unwrap_or_else(|| LocalShellPathStyle::from_program(&shell.program));
+        let cwd_hook_installed = integration.is_some();
+        let directory_shell =
+            crate::directory_command::local_directory_shell(Some(&shell.program), cfg!(windows));
         let wsl_distro = local_shell_integration::wsl_distro(&shell);
         let dialect = if shell.program.to_ascii_lowercase().contains("wsl") && integration.is_some()
         {
@@ -366,7 +451,9 @@ impl SessionManager {
         let command_context = nyaterm_core::completion::types::ShellCommandContext {
             scope,
             dialect,
-            command_events: integration.is_some(),
+            command_events: integration
+                .as_ref()
+                .is_some_and(|integration| integration.command_events),
         };
         if let Some(integration) = &mut integration {
             integration.completion_distro = wsl_distro.clone();
@@ -386,6 +473,14 @@ impl SessionManager {
             .flatten()
             .filter(|snapshot| shell.matches_environment(snapshot));
         configure_environment(&mut command, shell_snapshot.as_deref());
+        if let Some(integration) = &integration {
+            integration.configure_environment(&mut command);
+        }
+        if cfg!(windows) && integration.is_none() {
+            integration = Some(local_shell_integration::LocalShellIntegration::passive(
+                &session_id,
+            ));
+        }
 
         let reader = pair
             .master
@@ -456,6 +551,8 @@ impl SessionManager {
         let session = LocalPtyTransport {
             info: info.clone(),
             cwd_path_style,
+            directory_shell,
+            cwd_hook_installed,
             wsl_distro,
             startup_files,
             master: Some(pair.master),
@@ -586,6 +683,7 @@ impl SessionManager {
                     .then(|| Duration::from_secs(u64::from(config.keep_alive_interval_secs))),
                 lifecycle: lifecycle.clone(),
             }),
+            false,
         )
         .map_err(SessionError::Worker)?;
         let naws = TelnetNawsWriter::new(writer.command_tx.clone(), &config);
@@ -831,7 +929,7 @@ impl SessionManager {
             .sessions
             .lock()
             .map_err(|_| SessionError::LockPoisoned)?;
-        let mut writer = QueuedTransportWriter::spawn(
+        let mut writer = QueuedTransportWriter::spawn_serial(
             session_id.clone(),
             port,
             WriterFlushPolicy::serial(),
@@ -917,7 +1015,9 @@ impl SessionManager {
             // Output already queued by an exited session still needs protocol filtering.
             // Session existence is checked by the eventual writer, not this policy gate.
             match sessions.get(session_id) {
-                Some(ManagedSession::TmuxPane(_) | ManagedSession::Adb(_)) => false,
+                Some(
+                    ManagedSession::TmuxPane(_) | ManagedSession::Adb(_) | ManagedSession::Et(_),
+                ) => false,
                 Some(ManagedSession::Ssh(ssh)) if ssh.tmux_active.load(Ordering::Acquire) => false,
                 Some(ManagedSession::Serial(serial)) => {
                     serial.flow_control
@@ -938,7 +1038,8 @@ impl SessionManager {
             Some(ManagedSession::Serial(s)) => s.writer.command_tx.peak_bytes(),
             Some(ManagedSession::Ssh(s)) => s.command_tx.peak_bytes(),
             Some(ManagedSession::TmuxPane(pane)) => pane.tmux_tx.peak_bytes(),
-            Some(ManagedSession::Adb(_)) | None => 0,
+            Some(ManagedSession::Adb(_) | ManagedSession::Et(_) | ManagedSession::Mosh(_))
+            | None => 0,
         }
     }
 
@@ -1037,7 +1138,12 @@ impl SessionManager {
                             Some(ManagedSession::Ssh(s)) => {
                                 WriteCapacity::Ssh(s.command_tx.clone())
                             }
-                            Some(ManagedSession::TmuxPane(_) | ManagedSession::Adb(_)) => {
+                            Some(
+                                ManagedSession::TmuxPane(_)
+                                | ManagedSession::Adb(_)
+                                | ManagedSession::Et(_)
+                                | ManagedSession::Mosh(_),
+                            ) => {
                                 return Err(SessionError::Write {
                                     session_id: session_id.into(),
                                     source: tmux_modem_unsupported().into(),
@@ -1321,6 +1427,8 @@ impl ManagedSession {
         match self {
             Self::Adb(session) => session.info.clone(),
             Self::Local(session) => session.info.clone(),
+            Self::Mosh(session) => session.info.clone(),
+            Self::Et(session) => session.info.clone(),
             Self::Ssh(session) => session.info.clone(),
             Self::Tcp(session) => session.info.clone(),
             Self::Serial(session) => session.info.clone(),
@@ -1333,6 +1441,8 @@ impl ManagedSession {
             Self::Adb(session) => session.write(data),
             Self::Local(session) => session.write(data),
             Self::Tcp(session) => session.write(data),
+            Self::Mosh(session) => session.write(data),
+            Self::Et(session) => session.write(data),
             Self::Ssh(session) => session.write(data),
             Self::Serial(session) => session.write(data),
             Self::TmuxPane(pane) => pane.write(data),
@@ -1344,6 +1454,8 @@ impl ManagedSession {
             Self::Adb(session) => session.write_raw(data),
             Self::Local(session) => session.write_raw(data),
             Self::Tcp(session) => session.write_raw(data),
+            Self::Mosh(session) => session.write_raw(data),
+            Self::Et(session) => session.write_raw(data),
             Self::Ssh(session) => session.write_raw(data),
             Self::Serial(session) => session.write_raw(data),
             Self::TmuxPane(pane) => pane.write_raw(data),
@@ -1361,6 +1473,8 @@ impl ManagedSession {
             Self::Adb(session) => session.resize(cols, rows, pixel_width, pixel_height),
             Self::Local(session) => session.resize(cols, rows, pixel_width, pixel_height),
             Self::Tcp(session) => session.resize(cols, rows, pixel_width, pixel_height),
+            Self::Mosh(session) => session.resize(cols, rows, pixel_width, pixel_height),
+            Self::Et(session) => session.resize(cols, rows, pixel_width, pixel_height),
             Self::Ssh(session) => session.resize(cols, rows, pixel_width, pixel_height),
             Self::Serial(session) => session.resize(cols, rows, pixel_width, pixel_height),
             Self::TmuxPane(pane) => pane.resize(cols, rows, pixel_width, pixel_height),
@@ -1379,6 +1493,12 @@ impl ManagedSession {
                 let _ = session.close();
             }
             Self::Ssh(session) => {
+                let _ = session.close();
+            }
+            Self::Et(session) => {
+                let _ = session.close();
+            }
+            Self::Mosh(session) => {
                 let _ = session.close();
             }
             Self::Serial(session) => {

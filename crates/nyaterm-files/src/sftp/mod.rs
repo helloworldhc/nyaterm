@@ -4,13 +4,16 @@
 //! targets; downloads validate remote names, local path boundaries, and symbolic
 //! links to prevent server-controlled names from redirecting local writes.
 
+mod chunks;
 mod lightweight;
 
+use crate::file_browser::FileTransferEntryError;
 use crate::remote_file::copy_progress::CopyProgress;
 use crate::remote_file::{
     RemoteTextDocument, RemoteTextMetadata, RemoteTextRevision, RemoteTextWriteResult,
     metadata_is_stable,
 };
+use crate::sftp_transfer_types::download_targets::{DownloadSource, FileStamp};
 use crate::sftp_transfer_types::{
     SftpDuplicateDecision, SftpDuplicatePolicy, SftpDuplicateRequest, SftpDuplicateResolver,
     SftpPathTransferOptions, SftpTransferDirection, SftpTransferOptions, SftpTransferProgress,
@@ -46,7 +49,8 @@ pub use path_codec::SftpPathCodec;
 mod contracts;
 pub use contracts::{
     RemoteBinaryFile, RemoteFilePath, SftpAttributeUpdate, SftpFileEntry, SftpFileProperties,
-    SftpFileType, SftpRemoteTextFile, SftpTransferControl, SftpWriteTextResult,
+    SftpFileType, SftpRemoteTextFile, SftpTransferControl, SftpUploadDestinationExists,
+    SftpWriteTextResult,
 };
 mod remote_metadata;
 use remote_metadata::{
@@ -58,7 +62,9 @@ use remote_metadata::{
 mod transfer_paths;
 mod tuning;
 mod upload;
-use upload::{upload_local_file, upload_local_file_bytes};
+use upload::{upload_local_file, upload_local_file_bytes, upload_reader_bytes};
+pub mod upload_source;
+use upload_source::{SftpUploadSource, UploadInput};
 mod upload_metadata;
 pub(crate) mod upload_runtime;
 use transfer_paths::{
@@ -251,7 +257,9 @@ where
     T: Send + 'static,
     F: Future<Output = anyhow::Result<T>> + Send + 'static,
 {
+    // Match the compatibility runtime's I/O pool instead of scaling per operation.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .thread_name("nyaterm-sftp")
         .build()
@@ -916,6 +924,7 @@ impl SftpService {
                             attrs.file_type() == russh_sftp::protocol::FileType::Dir
                         });
                 entries.push(SftpFileEntry {
+                    mtp_object: None,
                     name,
                     path: display_path,
                     file_type,
@@ -1185,6 +1194,7 @@ impl SftpService {
                         });
                 let permissions = attrs.permissions;
                 Ok(SftpFileProperties {
+                    mtp_object: None,
                     symlink_target: if file_type == SftpFileType::Symlink {
                         Some(codec.decode_path_lossy(
                             &session.sftp.read_link_bytes(remote_path_bytes).await?,
@@ -1399,6 +1409,22 @@ impl SftpService {
         remote_path: &RemoteFilePath,
         max_bytes: u64,
     ) -> anyhow::Result<SftpRemoteTextFile> {
+        let file = self.read_document_bytes(remote_path, max_bytes)?;
+        ensure_remote_text_bytes(&file.bytes, max_bytes)?;
+        Ok(SftpRemoteTextFile {
+            path: file.path,
+            content: String::from_utf8(file.bytes)
+                .map_err(|_| anyhow::anyhow!("Only UTF-8 text files are supported"))?,
+            size: file.revision.metadata.size,
+            modified_at: file.revision.metadata.modified_at.unwrap_or(0),
+        })
+    }
+
+    pub(crate) fn read_document_bytes(
+        &self,
+        remote_path: &RemoteFilePath,
+        max_bytes: u64,
+    ) -> anyhow::Result<crate::text_document::ByteDocument> {
         let remote_path = remote_path.clone();
         let config = self.config.clone();
         let factory = self.session_factory();
@@ -1424,7 +1450,7 @@ impl SftpService {
                 let mut bytes = Vec::with_capacity(size as usize);
                 file.read_to_end(&mut bytes).await?;
                 file.shutdown().await?;
-                ensure_remote_text_bytes(&bytes, max_bytes)?;
+                anyhow::ensure!(bytes.len() as u64 <= max_bytes, "File is too large to open");
                 let after_attrs = session.sftp.metadata_bytes(remote_path_bytes).await?;
                 let before_metadata = RemoteTextMetadata {
                     size,
@@ -1439,13 +1465,18 @@ impl SftpService {
                 {
                     anyhow::bail!("Remote file changed while it was being read");
                 }
-                let content = String::from_utf8(bytes)
-                    .map_err(|_| anyhow::anyhow!("Only UTF-8 text files are supported"))?;
-                Ok(SftpRemoteTextFile {
+                Ok(crate::text_document::ByteDocument {
                     path: remote_path.display_path,
-                    content,
-                    size: after_metadata.size,
-                    modified_at: after_metadata.modified_at.unwrap_or(0),
+                    // The existing SFTP save contract normalizes absent mtimes
+                    // to zero, including when rechecking the original file.
+                    revision: RemoteTextRevision::from_bytes(
+                        &bytes,
+                        RemoteTextMetadata {
+                            modified_at: Some(after_metadata.modified_at.unwrap_or(0)),
+                            ..after_metadata
+                        },
+                    ),
+                    bytes,
                 })
             }
             .await;
@@ -1634,12 +1665,27 @@ impl SftpService {
         expected_revision: Option<RemoteTextRevision>,
         force: bool,
     ) -> anyhow::Result<RemoteTextWriteResult> {
+        self.write_document_bytes(
+            remote_path,
+            content.as_ref().as_bytes(),
+            expected_revision,
+            force,
+        )
+    }
+
+    pub(crate) fn write_document_bytes(
+        &self,
+        remote_path: &RemoteFilePath,
+        content: &[u8],
+        expected_revision: Option<RemoteTextRevision>,
+        force: bool,
+    ) -> anyhow::Result<RemoteTextWriteResult> {
         if !force && expected_revision.is_none() {
             anyhow::bail!("Remote text revision is required for a safe save");
         }
         let expected_revision = if force { None } else { expected_revision };
         let remote_path = remote_path.clone();
-        let content = content.as_ref().to_string();
+        let content = content.to_vec();
         let config = self.config.clone();
         let factory = self.session_factory();
         self.run_operation("write_document", async move {
@@ -1658,7 +1704,7 @@ impl SftpService {
                         .await
                         .map_err(|error| editor_save_error("create temporary file", error))?;
                     temporary
-                        .write_all(content.as_bytes())
+                        .write_all(&content)
                         .await
                         .map_err(|error| editor_save_io_error("write temporary file", error))?;
                     temporary
@@ -1834,7 +1880,7 @@ impl SftpService {
                         }
                         Err(error) => return Err(error),
                     };
-                    let revision = RemoteTextRevision::from_bytes(content.as_bytes(), metadata);
+                    let revision = RemoteTextRevision::from_bytes(&content, metadata);
                     if used_backup
                         && let Err(error) = session.sftp.remove_file_bytes(backup_path_bytes).await
                     {
@@ -1942,6 +1988,9 @@ impl SftpService {
         F: FnMut(SftpTransferProgress) + Send + 'static,
     {
         let options = self.effective_transfer_options(options);
+        let source_service_id = self.session_id;
+        let path_options =
+            SftpPathTransferOptions::default().with_transfer_options(options.clone());
         let remote_path = remote_path.clone();
         let local_path = local_path.into();
         let config = self.config.clone();
@@ -1961,6 +2010,7 @@ impl SftpService {
                     .await?;
                     let bytes = download_remote_file_bytes(
                         &session.sftp,
+                        source_service_id,
                         remote_file_path_bytes(&codec, &remote_path)?,
                         &remote_path.display_path,
                         &local_path,
@@ -1968,13 +2018,14 @@ impl SftpService {
                         &options,
                         &mut progress,
                         download_root,
-                        None,
+                        &path_options,
                         parameters,
                     )
                     .await;
                     close_sftp_session(session).await;
                     let bytes = bytes?;
                     Ok(SftpTransferSummary {
+                        retained_backups: Vec::new(),
                         remote_path: remote_path.display_path.clone(),
                         local_path: local_path.clone(),
                         bytes,
@@ -2106,6 +2157,7 @@ impl SftpService {
         F: FnMut(SftpTransferProgress) + Send + 'static,
     {
         let path_options = self.effective_path_options(path_options);
+        let source_service_id = self.session_id;
         let remote_path = remote_path.clone();
         let local_path = local_path.into();
         let config = self.config.clone();
@@ -2140,15 +2192,22 @@ impl SftpService {
                                 sftp.symlink_metadata_bytes(raw_path.clone()),
                             )
                             .await?;
-                            ensure_remote_download_source(source_metadata.file_type())?;
                             if let Some(expected) = path_options.expected_source_type() {
                                 anyhow::ensure!(
                                     attrs_to_sftp_file_type(&source_metadata) == expected,
                                     "remote drag source changed type"
                                 );
                             }
-                            let is_directory =
-                                source_metadata.file_type() == russh_sftp::protocol::FileType::Dir;
+                            let source = download_source::resolve(
+                                sftp,
+                                &raw_path,
+                                source_metadata,
+                                &control,
+                            )
+                            .await?;
+                            source.ensure_downloadable()?;
+                            let is_directory = source.attributes.file_type()
+                                == russh_sftp::protocol::FileType::Dir;
                             let Some(local_target) =
                                 resolve_local_download_target(SftpLocalDownloadTargetContext {
                                     remote_path: &remote_path.display_path,
@@ -2159,6 +2218,7 @@ impl SftpService {
                                 })?
                             else {
                                 return Ok(SftpTransferSummary {
+                                    retained_backups: Vec::new(),
                                     remote_path: remote_path.display_path.clone(),
                                     local_path: local_path.clone(),
                                     bytes: 0,
@@ -2169,6 +2229,7 @@ impl SftpService {
                                 let contents_options = path_options.for_directory_contents();
                                 download_remote_directory_bytes(
                                     &session,
+                                    source_service_id,
                                     &codec,
                                     raw_path,
                                     &remote_path.display_path,
@@ -2183,6 +2244,7 @@ impl SftpService {
                             } else {
                                 download_remote_file_bytes(
                                     sftp,
+                                    source_service_id,
                                     raw_path,
                                     &remote_path.display_path,
                                     &local_target,
@@ -2190,7 +2252,7 @@ impl SftpService {
                                     path_options.transfer_options(),
                                     &mut progress,
                                     download_root,
-                                    Some(&path_options),
+                                    &path_options,
                                     TransferParameters::new(
                                         path_options.transfer_options(),
                                         &config.sftp,
@@ -2199,6 +2261,7 @@ impl SftpService {
                                 .await?
                             };
                             Ok(SftpTransferSummary {
+                                retained_backups: Vec::new(),
                                 remote_path: remote_path.display_path.clone(),
                                 local_path: local_target,
                                 bytes,
@@ -2275,21 +2338,96 @@ impl SftpService {
         remote_path: impl AsRef<str>,
         control: SftpTransferControl,
         options: SftpTransferOptions,
+        progress: F,
+    ) -> anyhow::Result<SftpTransferSummary>
+    where
+        F: FnMut(SftpTransferProgress) + Send + 'static,
+    {
+        self.upload_file_with_overwrite_policy(
+            local_path,
+            remote_path,
+            control,
+            options,
+            true,
+            progress,
+        )
+    }
+
+    /// Refusal is enforced before OPEN and by exclusive creation, not just a UI stat check.
+    pub fn upload_file_with_overwrite_policy<F>(
+        &self,
+        local_path: impl Into<PathBuf>,
+        remote_path: impl AsRef<str>,
+        control: SftpTransferControl,
+        options: SftpTransferOptions,
+        overwrite: bool,
+        progress: F,
+    ) -> anyhow::Result<SftpTransferSummary>
+    where
+        F: FnMut(SftpTransferProgress) + Send + 'static,
+    {
+        self.upload_input_with_overwrite_policy(
+            UploadInput::Path(local_path.into()),
+            remote_path,
+            control,
+            options,
+            overwrite,
+            progress,
+        )
+    }
+
+    /// Upload a previously validated handle without reopening its path on retries.
+    pub fn upload_source_with_overwrite_policy<F>(
+        &self,
+        source: SftpUploadSource,
+        remote_path: impl AsRef<str>,
+        control: SftpTransferControl,
+        options: SftpTransferOptions,
+        overwrite: bool,
+        progress: F,
+    ) -> anyhow::Result<SftpTransferSummary>
+    where
+        F: FnMut(SftpTransferProgress) + Send + 'static,
+    {
+        self.upload_input_with_overwrite_policy(
+            UploadInput::Opened(Box::new(source)),
+            remote_path,
+            control,
+            options,
+            overwrite,
+            progress,
+        )
+    }
+
+    fn upload_input_with_overwrite_policy<F>(
+        &self,
+        mut input: UploadInput,
+        remote_path: impl AsRef<str>,
+        control: SftpTransferControl,
+        options: SftpTransferOptions,
+        overwrite: bool,
         mut progress: F,
     ) -> anyhow::Result<SftpTransferSummary>
     where
         F: FnMut(SftpTransferProgress) + Send + 'static,
     {
         let options = self.effective_transfer_options(options);
-        let local_path = local_path.into();
+        let local_path = input.path().to_owned();
         let remote_path = remote_path.as_ref().to_string();
         let config = self.config.clone();
         let factory = self.session_factory();
         self.run_operation("upload_file", async move {
+            if matches!(input, UploadInput::Path(_)) {
+                anyhow::ensure!(
+                    tokio::fs::metadata(&local_path).await?.is_file(),
+                    "Upload source must be a regular file"
+                );
+            }
             let upload_state = UploadRuntime::default();
             let remote_path = resolve_remote_upload_target(&local_path, &remote_path)?;
             let codec = SftpPathCodec::from_ssh_config(&config)?;
             let raw_path = codec.encode_path(&remote_path)?;
+            let mut target_prepared = overwrite;
             let mut last_error = None;
             for _attempt in 0..=options.max_retries() {
                 control.check_cancelled()?;
@@ -2302,22 +2440,47 @@ impl SftpService {
                         .await?;
                     let bytes = async {
                         upload_state.validate(&session.sftp, &control).await?;
-                        upload_local_file_bytes(
-                            &session.sftp,
-                            raw_path.clone(),
-                            &local_path,
-                            &remote_path,
-                            &control,
-                            &options,
-                            &upload_state,
-                            &mut progress,
-                        )
-                        .await
+                        if !target_prepared {
+                            upload_state
+                                .require_new_file(&session.sftp, &raw_path, &control)
+                                .await?;
+                            target_prepared = true;
+                        }
+                        match &mut input {
+                            UploadInput::Path(_) => {
+                                upload_local_file_bytes(
+                                    &session.sftp,
+                                    raw_path.clone(),
+                                    &local_path,
+                                    &remote_path,
+                                    &control,
+                                    &options,
+                                    &upload_state,
+                                    &mut progress,
+                                )
+                                .await
+                            }
+                            UploadInput::Opened(source) => {
+                                upload_reader_bytes(
+                                    &session.sftp,
+                                    raw_path.clone(),
+                                    &local_path,
+                                    &remote_path,
+                                    &control,
+                                    &options,
+                                    &upload_state,
+                                    &mut source.reader,
+                                    &mut progress,
+                                )
+                                .await
+                            }
+                        }
                     }
                     .await;
                     close_upload_session(session, &upload_state).await;
                     let bytes = bytes?;
                     Ok(SftpTransferSummary {
+                        retained_backups: Vec::new(),
                         remote_path: remote_path.clone(),
                         local_path: local_path.clone(),
                         bytes,
@@ -2327,7 +2490,12 @@ impl SftpService {
                 .await;
                 match result {
                     Ok(summary) => return Ok(summary),
-                    Err(error) if is_sftp_transfer_cancelled(&error) => return Err(error),
+                    Err(error)
+                        if is_sftp_transfer_cancelled(&error)
+                            || error.is::<SftpUploadDestinationExists>() =>
+                    {
+                        return Err(error);
+                    }
                     Err(error) if error.is::<UploadRetryUnsafe>() => {
                         upload_state.block();
                         return Err(error);
@@ -2390,6 +2558,7 @@ impl SftpService {
                     close_upload_session(session, &upload_state).await;
                     let bytes = bytes?;
                     Ok(SftpTransferSummary {
+                        retained_backups: Vec::new(),
                         remote_path: remote_path.display_path.clone(),
                         local_path: local_path.clone(),
                         bytes,
@@ -2546,6 +2715,7 @@ impl SftpService {
                             .await?
                         else {
                             return Ok(SftpTransferSummary {
+                                retained_backups: Vec::new(),
                                 remote_path: remote_path.clone(),
                                 local_path: local_path.clone(),
                                 bytes: 0,
@@ -2582,6 +2752,7 @@ impl SftpService {
                             .await?
                         };
                         Ok(SftpTransferSummary {
+                            retained_backups: Vec::new(),
                             remote_path: remote_target,
                             local_path: local_path.clone(),
                             bytes,
@@ -2990,6 +3161,11 @@ mod compatibility_tests;
 #[cfg(test)]
 mod copy_tests;
 #[cfg(test)]
+mod download_retry_tests;
+mod download_source;
+#[cfg(test)]
+mod download_symlink_tests;
+#[cfg(test)]
 mod editor_save_tests;
 #[cfg(test)]
 mod filename_tests;
@@ -2997,6 +3173,8 @@ mod filename_tests;
 mod overwrite_tests;
 #[cfg(test)]
 mod upload_metadata_tests;
+#[cfg(test)]
+mod upload_policy_tests;
 #[cfg(test)]
 mod upload_retry_tests;
 
@@ -3007,43 +3185,6 @@ fn last_sftp_retry_error(last_error: Option<anyhow::Error>) -> anyhow::Error {
 fn sftp_timestamp_secs(time: SystemTime) -> Option<u32> {
     let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
     Some(seconds.min(u64::from(u32::MAX)) as u32)
-}
-
-fn transfer_resume_offset(
-    local_path: &Path,
-    total_bytes: Option<u64>,
-    options: &SftpTransferOptions,
-) -> u64 {
-    if !options.resume_broken_transfer {
-        return 0;
-    }
-    let Some(total_bytes) = total_bytes.filter(|total| *total > 0) else {
-        return 0;
-    };
-    let Ok(metadata) = std::fs::metadata(local_path) else {
-        return 0;
-    };
-    if !metadata.is_file() {
-        return 0;
-    }
-    let local_size = metadata.len();
-    if local_size > 0 && local_size < total_bytes {
-        local_size
-    } else {
-        0
-    }
-}
-
-fn ensure_remote_download_source(file_type: russh_sftp::protocol::FileType) -> anyhow::Result<()> {
-    match file_type {
-        russh_sftp::protocol::FileType::File | russh_sftp::protocol::FileType::Dir => Ok(()),
-        russh_sftp::protocol::FileType::Symlink => {
-            anyhow::bail!("symbolic links are not supported in downloads")
-        }
-        russh_sftp::protocol::FileType::Other => {
-            anyhow::bail!("remote source is not a regular file or directory")
-        }
-    }
 }
 
 /// Pause and cancellation apply to metadata as well as content requests.
@@ -3080,6 +3221,7 @@ async fn read_transfer_range(
 #[expect(clippy::too_many_arguments)]
 async fn download_remote_file_bytes<F>(
     sftp: &SftpSession,
+    source_service_id: u64,
     raw_path: Vec<u8>,
     remote_path: &str,
     local_path: &Path,
@@ -3087,7 +3229,7 @@ async fn download_remote_file_bytes<F>(
     options: &SftpTransferOptions,
     progress: &mut F,
     download_root: &Path,
-    path_options: Option<&SftpPathTransferOptions>,
+    path_options: &SftpPathTransferOptions,
     parameters: TransferParameters,
 ) -> anyhow::Result<u64>
 where
@@ -3095,29 +3237,29 @@ where
 {
     let total_started = Instant::now();
     control.wait_if_paused().await?;
-    let promised = path_options.is_some_and(SftpPathTransferOptions::is_promised_download);
-    let access = if let Some(path_options) = path_options {
-        path_options
-            .download_runtime()?
-            .access(local_path, promised)?
-    } else {
-        crate::download_path::DownloadTargetAccess::capture(download_root, local_path)?
-    };
-    let source_metadata =
-        await_sftp_request(control, sftp.symlink_metadata_bytes(raw_path.clone())).await?;
-    ensure_remote_download_source(source_metadata.file_type())?;
+    let promised = path_options.is_promised_download();
+    let access = path_options
+        .download_runtime()?
+        .access(local_path, promised)?;
+    let resolved = download_source::read(sftp, &raw_path, control).await?;
+    resolved.ensure_downloadable()?;
+    let is_symlink = resolved.is_symlink;
+    let source_metadata = resolved.attributes;
     anyhow::ensure!(
         source_metadata.file_type() == russh_sftp::protocol::FileType::File,
         "download source is not a regular file"
     );
+    let source = DownloadSource {
+        sftp_service_id: Some(source_service_id),
+        path: raw_path.clone(),
+        size: source_metadata.size,
+        modified: source_metadata.mtime,
+    };
     if promised
-        && let Some(path_options) = path_options
-        && path_options.download_runtime()?.reusable(
-            local_path,
-            &raw_path,
-            source_metadata.size,
-            source_metadata.mtime,
-        )?
+        && !is_symlink
+        && path_options
+            .download_runtime()?
+            .reusable(local_path, &source)?
     {
         let bytes = source_metadata.size.unwrap_or(0);
         progress(SftpTransferProgress {
@@ -3146,10 +3288,18 @@ where
             "opened download source is not a regular file"
         );
         let total_bytes = remote_metadata.size;
-        let resume_offset = if promised {
+        let source = DownloadSource {
+            sftp_service_id: Some(source_service_id),
+            path: raw_path.clone(),
+            size: total_bytes,
+            modified: remote_metadata.mtime,
+        };
+        let resume_offset = if promised || is_symlink || !options.resume_broken_transfer {
             0
         } else {
-            transfer_resume_offset(local_path, total_bytes, options)
+            path_options
+                .download_runtime()?
+                .resume_offset(local_path, &source)?
         };
         let (temporary, mut local) = crate::download_path::TransferDownload::prepare_with_access(
             download_root,
@@ -3159,8 +3309,9 @@ where
         )
         .await?;
         let transfer_started = Instant::now();
+        let mut bytes = resume_offset;
+        let mut local_writes_ok = true;
         let result = async {
-            let mut bytes = resume_offset;
             progress(SftpTransferProgress {
                 phase: None,
                 remote_path: remote_path.to_string(),
@@ -3189,7 +3340,7 @@ where
                                 )
                                 .await?;
                                 if read.is_empty() {
-                                    anyhow::bail!("remote file ended before its advertised size");
+                                    anyhow::bail!(FileTransferEntryError::SourceChanged);
                                 }
                                 data.extend_from_slice(&read);
                             }
@@ -3200,7 +3351,10 @@ where
                 // that the existing resume contract can safely use on the next attempt.
                 while let Some(data) = chunks.try_next().await? {
                     control.wait_if_paused().await?;
-                    local.write_all(&data).await?;
+                    local
+                        .write_all(&data)
+                        .await
+                        .inspect_err(|_| local_writes_ok = false)?;
                     bytes += data.len() as u64;
                     progress(SftpTransferProgress {
                         phase: None,
@@ -3220,7 +3374,10 @@ where
                     if read == 0 {
                         break;
                     }
-                    local.write_all(&buffer[..read]).await?;
+                    local
+                        .write_all(&buffer[..read])
+                        .await
+                        .inspect_err(|_| local_writes_ok = false)?;
                     bytes += read as u64;
                     progress(SftpTransferProgress {
                         phase: None,
@@ -3233,13 +3390,32 @@ where
                     });
                 }
             }
-            local.flush().await?;
+            local
+                .flush()
+                .await
+                .inspect_err(|_| local_writes_ok = false)?;
+            let final_metadata = await_sftp_request(control, remote.metadata()).await?;
+            anyhow::ensure!(
+                final_metadata.file_type() == russh_sftp::protocol::FileType::File
+                    && remote_metadata
+                        .size
+                        .is_none_or(|size| final_metadata.size == Some(size))
+                    && remote_metadata
+                        .mtime
+                        .is_none_or(|mtime| final_metadata.mtime == Some(mtime))
+                    && final_metadata.size.is_none_or(|size| bytes == size),
+                FileTransferEntryError::SourceChanged
+            );
             await_sftp_request(control, remote.shutdown()).await?;
             Ok::<_, anyhow::Error>(bytes)
         }
         .await;
         // Finish local writes even on error before committing a valid resume prefix or cleaning up.
-        let flushed = local.flush().await;
+        let mut flushed = local.flush().await;
+        if result.is_err() && local_writes_ok && flushed.is_ok() {
+            // write_all may fail after a partial write; retain only confirmed chunks.
+            flushed = local.set_len(bytes).await;
+        }
         let local = local.into_std().await;
         if result.is_ok()
             && options.preserve_timestamps
@@ -3247,33 +3423,41 @@ where
         {
             let _ = local.set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
         }
+        // Capture metadata from the written handle, before publishing it. A racing
+        // edit after rename must not become the checkpoint's trusted contents.
+        let local_stamp = FileStamp::from_file(&local)?;
         drop(local);
         let transfer_us = transfer_started.elapsed().as_micros() as u64;
         let commit_started = Instant::now();
-        let (bytes, identity) = match result {
+        let bytes = match result {
             Ok(bytes) => {
                 flushed?;
                 control.check_cancelled()?;
-                if promised && let Some(path_options) = path_options {
+                if promised {
                     path_options
                         .download_runtime()?
                         .validate_ancestors(local_path)?;
                 }
-                let identity = temporary.commit_async(download_root, local_path).await?;
-                (bytes, identity)
+                temporary.commit_async(download_root, local_path).await?;
+                bytes
             }
             Err(error) => {
-                if !promised && options.resume_broken_transfer && flushed.is_ok() {
-                    let identity = temporary.commit_async(download_root, local_path).await?;
-                    if let Some(path_options) = path_options {
-                        path_options.download_runtime()?.completed(
-                            local_path,
-                            identity,
-                            raw_path.clone(),
-                            None,
-                            None,
-                        )?;
-                    }
+                let source_changed = matches!(
+                    error.downcast_ref::<FileTransferEntryError>(),
+                    Some(FileTransferEntryError::SourceChanged)
+                );
+                if source_changed {
+                    path_options.download_runtime()?.invalidate(local_path);
+                } else if !promised
+                    && !is_symlink
+                    && options.resume_broken_transfer
+                    && local_writes_ok
+                    && flushed.is_ok()
+                {
+                    temporary.commit_async(download_root, local_path).await?;
+                    path_options
+                        .download_runtime()?
+                        .partial(local_path, local_stamp, source)?;
                 }
                 return Err(error);
             }
@@ -3287,14 +3471,12 @@ where
             total_us = total_started.elapsed().as_micros() as u64,
             "SFTP file download timings"
         );
-        if let Some(path_options) = path_options {
-            path_options.download_runtime()?.completed(
-                local_path,
-                identity,
-                raw_path,
-                remote_metadata.size,
-                remote_metadata.mtime,
-            )?;
+        let mut runtime = path_options.download_runtime()?;
+        runtime.completed(local_path, local_stamp, source)?;
+        if is_symlink {
+            // Keep destination ownership, but never reuse content from a link
+            // whose referent may rotate without a size or timestamp change.
+            runtime.invalidate(local_path);
         }
         Ok(bytes)
     }
@@ -3306,6 +3488,7 @@ where
 #[expect(clippy::too_many_arguments)]
 async fn download_remote_directory_bytes<F>(
     session: &OpenSftpSession,
+    source_service_id: u64,
     codec: &SftpPathCodec,
     raw_path: Vec<u8>,
     remote_path: &str,
@@ -3354,12 +3537,23 @@ where
             if entry.file_name_bytes() == b"." || entry.file_name_bytes() == b".." {
                 continue;
             }
-            let file_type = entry.file_type();
+            let mut metadata = entry.metadata();
+            if entry.file_type() == russh_sftp::protocol::FileType::Symlink {
+                let name = codec.decode_path_lossy(entry.file_name_bytes());
+                crate::download_path::validate_name(&name)?;
+                let source =
+                    download_source::resolve(sftp, &entry.path_bytes(), metadata, control).await?;
+                if source.is_directory_link() {
+                    continue;
+                }
+                metadata = source.attributes;
+            }
+            let file_type = metadata.file_type();
             // Keep totals for all regular files, including conflicts skipped below.
             // A skipped directory has no local target but is still scanned for totals.
             if file_type == russh_sftp::protocol::FileType::File {
                 item_count_total = item_count_total.saturating_add(1);
-                expected_bytes = expected_bytes.saturating_add(entry.metadata().size.unwrap_or(0));
+                expected_bytes = expected_bytes.saturating_add(metadata.size.unwrap_or(0));
             }
             let Some(local_dir) = &local_dir else {
                 if file_type == russh_sftp::protocol::FileType::Dir {
@@ -3370,7 +3564,7 @@ where
             let name = codec.decode_path_lossy(entry.file_name_bytes());
             if !crate::download_path::validate_directory_entry(
                 &name,
-                attrs_to_sftp_file_type(&entry.metadata()),
+                attrs_to_sftp_file_type(&metadata),
             )? {
                 continue;
             }
@@ -3403,7 +3597,7 @@ where
                             remote_child_raw,
                             remote_child,
                             local_child,
-                            entry.metadata().size.unwrap_or(0),
+                            metadata.size.unwrap_or(0),
                         ));
                     } else {
                         item_count_completed = item_count_completed.saturating_add(1);
@@ -3473,6 +3667,7 @@ where
                     };
                     download_remote_file_bytes(
                         &session.sftp,
+                        source_service_id,
                         raw_path,
                         &remote_path,
                         &local_path,
@@ -3480,7 +3675,7 @@ where
                         options,
                         &mut report,
                         download_root,
-                        Some(path_options),
+                        path_options,
                         parameters,
                     )
                     .await?;
@@ -4178,13 +4373,12 @@ mod tests {
         SftpCompatibilityState, SftpDirectoryConcurrency, SftpLocalDownloadTargetContext,
         SftpPathCodec, collect_local_directory_upload_inventory, directory_transfer_progress,
         directory_upload_aggregate_progress, directory_upload_stalled,
-        directory_upload_worker_count, ensure_remote_download_source, is_sftp_large_file,
-        is_sftp_transfer_cancelled, remote_conflict_candidate, remote_join, remote_join_bytes,
-        remote_upload_file_mode, remote_upload_write_target_requires_probe,
-        resolve_duplicate_decision, resolve_local_download_target, resolve_remote_upload_target,
+        directory_upload_worker_count, is_sftp_large_file, is_sftp_transfer_cancelled,
+        remote_conflict_candidate, remote_join, remote_join_bytes, remote_upload_file_mode,
+        remote_upload_write_target_requires_probe, resolve_duplicate_decision,
+        resolve_local_download_target, resolve_remote_upload_target,
         sftp_client_config_for_options, sftp_directory_concurrency, sftp_pipeline_config,
         sftp_session_pool_index, sftp_timestamp_secs, sftp_upload_buffer_size,
-        transfer_resume_offset,
     };
     use crate::sftp::{
         RemoteFilePath, SFTP_TRANSFER_CANCELLED, SftpFileEntry, SftpFileType, SftpTransferControl,
@@ -4218,6 +4412,7 @@ mod tests {
     #[test]
     fn raw_tokens_distinguish_lossy_display_name_collisions() {
         let entry = |raw_name: &[u8]| SftpFileEntry {
+            mtp_object: None,
             name: "invalid-?".to_string(),
             path: "/srv/invalid-?".to_string(),
             file_type: SftpFileType::File,
@@ -4241,6 +4436,7 @@ mod tests {
     #[test]
     fn symlink_directory_semantics_are_independent_from_file_type() {
         let entry = SftpFileEntry {
+            mtp_object: None,
             name: "link".to_string(),
             path: "/srv/link".to_string(),
             file_type: SftpFileType::Symlink,
@@ -4607,31 +4803,6 @@ mod tests {
             sftp_timestamp_secs(UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) + 100)),
             Some(u32::MAX)
         );
-    }
-
-    #[test]
-    fn direct_sftp_download_rejects_symbolic_link_sources() {
-        assert!(ensure_remote_download_source(russh_sftp::protocol::FileType::File).is_ok());
-        assert!(ensure_remote_download_source(russh_sftp::protocol::FileType::Dir).is_ok());
-        assert!(ensure_remote_download_source(russh_sftp::protocol::FileType::Symlink).is_err());
-        assert!(ensure_remote_download_source(russh_sftp::protocol::FileType::Other).is_err());
-    }
-
-    #[test]
-    fn transfer_resume_offset_requires_partial_local_file() {
-        let dir = nyaterm_core::test_support::TestTempDir::new("nyaterm-resume-test");
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let file = dir.join("partial.bin");
-        let enabled = SftpTransferOptions::default().with_resume_broken_transfer(true);
-        let disabled = SftpTransferOptions::default();
-
-        assert_eq!(transfer_resume_offset(&file, Some(10), &enabled), 0);
-        std::fs::write(&file, [1_u8, 2, 3, 4]).expect("partial");
-        assert_eq!(transfer_resume_offset(&file, Some(10), &disabled), 0);
-        assert_eq!(transfer_resume_offset(&file, None, &enabled), 0);
-        assert_eq!(transfer_resume_offset(&file, Some(10), &enabled), 4);
-        assert_eq!(transfer_resume_offset(&file, Some(4), &enabled), 0);
-        assert_eq!(transfer_resume_offset(&file, Some(3), &enabled), 0);
     }
 
     #[test]

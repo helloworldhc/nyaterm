@@ -24,15 +24,15 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_6()
             .child(settings_form_section(
                 palette,
-                None,
+                Some(t!("settings.fileTransferSettings")),
                 None,
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_0()
                     .child(settings_form_row(
                         palette,
                         t!("settings.downloadPath"),
@@ -84,7 +84,7 @@ impl SettingsPanel {
                     .child(settings_form_row(
                         palette,
                         t!("settings.duplicateStrategy"),
-                        Some(SharedString::from(t!("settings.duplicateStrategyDesc"))),
+                        None,
                         self.settings_select_control(
                             "settings.transfer.duplicate-strategy",
                             vec![
@@ -98,7 +98,22 @@ impl SettingsPanel {
                             cx,
                         ),
                     ))
-                    .child(self.transfer_editor_settings_rows(cx)),
+                    .child(self.transfer_editor_settings_rows(cx))
+                    .child(settings_form_row(
+                        palette,
+                        t!("settings.externalEditorAutoUpload"),
+                        Some(SharedString::from(t!(
+                            "settings.externalEditorAutoUploadDesc"
+                        ))),
+                        settings_switch(
+                            palette,
+                            "transfer-external-editor-auto-upload",
+                            self.settings.summary().transfer_external_editor_auto_upload,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_transfer_external_editor_auto_upload(cx);
+                            }),
+                        ),
+                    )),
             ))
             .child(self.transfer_advanced_settings_section(cx))
     }

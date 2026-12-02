@@ -6,12 +6,12 @@
 //! same paths as before.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, FocusHandle};
+use gpui::{AnyWindowHandle, Entity, FocusHandle};
+use nyaterm_core::models::credentials::CredentialCandidateKey;
 use nyaterm_core::{OtpEntry, SavedCredential, SavedPassword, SecretString, SshKey};
 use nyaterm_store::KnownHostEntry;
-use nyaterm_ui::NyaDialogHandle;
+use nyaterm_ui::{NyaDialogHandle, NyaInputState};
 
 use crate::models::{
     SecurityAuthTab, SecurityCredentialEditorState, SecurityDropTarget, SecurityKeyEditorState,
@@ -20,6 +20,10 @@ use crate::models::{
 
 pub(in crate::features) struct SecurityFeatureState {
     catalog: SecurityCatalogState,
+    catalog_refresh: SecurityCatalogRefresh,
+    credential_access_generation: u64,
+    password_send_sequence: u64,
+    pending_password_send: Option<u64>,
     auth_tab: SecurityAuthTab,
     editors: SecurityEditorState,
     revealed: SecurityRevealedState,
@@ -31,6 +35,24 @@ pub(in crate::features) struct SecurityFeatureState {
     known_hosts_generation: u64,
     known_hosts_loading: bool,
     known_hosts_pending: Option<(u64, Option<String>)>,
+    public_key_prompt: Option<PublicKeyCopyPrompt>,
+}
+
+pub(in crate::features) struct PublicKeyCopyPrompt {
+    pub request_id: u64,
+    pub key_id: String,
+    pub revision: u64,
+    pub input: Entity<NyaInputState>,
+    pub error: Option<String>,
+    pub busy: bool,
+    pub dialog: Option<NyaDialogHandle>,
+}
+
+#[derive(Default)]
+struct SecurityCatalogRefresh {
+    generation: u64,
+    loading: bool,
+    failed: bool,
 }
 
 /// Persisted secret-adjacent catalogs loaded through `ConnectionStore`.
@@ -66,6 +88,7 @@ pub(in crate::features) struct SecurityFeatureFocus {
     pub otp_editor: FocusHandle,
     pub password_editor: FocusHandle,
     pub credential_editor: FocusHandle,
+    pub credential_account_trigger: FocusHandle,
     pub screen_lock: FocusHandle,
 }
 
@@ -81,6 +104,7 @@ struct SecurityEditorState {
     password_focus: FocusHandle,
     credential: Option<SecurityCredentialEditorState>,
     credential_focus: FocusHandle,
+    credential_account_trigger: FocusHandle,
     request_id: u64,
     busy: bool,
 }
@@ -89,7 +113,7 @@ struct SecurityEditorState {
 struct SecurityRevealedState {
     otp_codes: HashMap<String, SecretString>,
     passwords: HashMap<String, SecretString>,
-    credentials: HashMap<String, SecretString>,
+    credentials: HashMap<CredentialCandidateKey, SecretString>,
     private_key: Option<SecurityPrivateKeyViewState>,
     private_key_request_id: u64,
 }
@@ -102,6 +126,7 @@ struct SecurityPrivateKeyViewState {
 }
 
 struct SecurityPanelInteractionState {
+    expanded_credential_groups: HashSet<String>,
     visible_otp_ids: HashSet<String>,
     otp_refresh_armed: bool,
     drop_target: Option<SecurityDropTarget>,
@@ -153,7 +178,6 @@ struct SecurityScreenLockState {
     unlock_request_id: u64,
     unlock_busy: bool,
     focus: FocusHandle,
-    last_user_activity_at: Instant,
 }
 
 impl SecurityFeatureState {
@@ -164,7 +188,12 @@ impl SecurityFeatureState {
         focus: SecurityFeatureFocus,
     ) -> Self {
         Self {
+            public_key_prompt: None,
             catalog,
+            catalog_refresh: SecurityCatalogRefresh::default(),
+            credential_access_generation: 0,
+            password_send_sequence: 0,
+            pending_password_send: None,
             auth_tab: SecurityAuthTab::Keys,
             editors: SecurityEditorState {
                 key: None,
@@ -177,6 +206,7 @@ impl SecurityFeatureState {
                 password_focus: focus.password_editor,
                 credential: None,
                 credential_focus: focus.credential_editor,
+                credential_account_trigger: focus.credential_account_trigger,
                 request_id: 0,
                 busy: false,
             },
@@ -188,6 +218,7 @@ impl SecurityFeatureState {
                 private_key_request_id: 0,
             },
             panel: SecurityPanelInteractionState {
+                expanded_credential_groups: HashSet::new(),
                 visible_otp_ids: HashSet::new(),
                 otp_refresh_armed: false,
                 drop_target: None,
@@ -218,7 +249,6 @@ impl SecurityFeatureState {
                 unlock_request_id: 0,
                 unlock_busy: false,
                 focus: focus.screen_lock,
-                last_user_activity_at: Instant::now(),
             },
             known_hosts: Vec::new(),
             known_hosts_generation: 0,
@@ -290,11 +320,75 @@ impl SecurityFeatureState {
         passwords: Vec<SavedPassword>,
         credentials: Vec<SavedCredential>,
     ) {
-        self.catalog = SecurityCatalogState::new(ssh_keys, otp_entries, passwords, credentials);
+        self.replace_catalog_state(SecurityCatalogState::new(
+            ssh_keys,
+            otp_entries,
+            passwords,
+            credentials,
+        ));
+    }
+
+    pub(in crate::features) fn credential_access_generation(&self) -> u64 {
+        self.credential_access_generation
     }
 
     pub(in crate::features) fn replace_catalog_state(&mut self, catalog: SecurityCatalogState) {
+        self.pending_password_send = None;
+        if self.catalog.passwords != catalog.passwords
+            || self.catalog.credentials != catalog.credentials
+        {
+            self.credential_access_generation = self.credential_access_generation.wrapping_add(1);
+        }
+        self.revealed.credentials.clear();
+        self.revealed.passwords.clear();
+        if self.panel.pending_request.as_ref().is_some_and(|request| {
+            matches!(
+                request.kind,
+                SecurityPanelRequestKind::Credential | SecurityPanelRequestKind::Password
+            )
+        }) {
+            self.panel.pending_request = None;
+        }
+        self.invalidate_public_key_copy();
         self.catalog = catalog;
+        // A save or shared-state update supersedes snapshots still being loaded.
+        self.catalog_refresh.generation = self.catalog_refresh.generation.wrapping_add(1);
+        self.catalog_refresh.loading = false;
+        self.catalog_refresh.failed = false;
+    }
+
+    pub(in crate::features) fn begin_catalog_refresh(&mut self) -> u64 {
+        self.catalog_refresh.generation = self.catalog_refresh.generation.wrapping_add(1);
+        self.catalog_refresh.loading = true;
+        self.catalog_refresh.failed = false;
+        self.catalog_refresh.generation
+    }
+
+    pub(in crate::features) fn finish_catalog_refresh(
+        &mut self,
+        generation: u64,
+        result: Result<SecurityCatalogState, String>,
+    ) -> bool {
+        if generation != self.catalog_refresh.generation || !self.catalog_refresh.loading {
+            return false;
+        }
+        self.catalog_refresh.loading = false;
+        match result {
+            Ok(catalog) => self.replace_catalog_state(catalog),
+            Err(error) => {
+                self.catalog_refresh.failed = true;
+                self.set_status(error);
+            }
+        }
+        true
+    }
+
+    pub(in crate::features) fn catalog_loading(&self) -> bool {
+        self.catalog_refresh.loading
+    }
+
+    pub(in crate::features) fn catalog_load_failed(&self) -> bool {
+        self.catalog_refresh.failed
     }
 
     pub(in crate::features) fn auth_tab(&self) -> SecurityAuthTab {
@@ -302,6 +396,7 @@ impl SecurityFeatureState {
     }
 
     pub(in crate::features) fn set_auth_tab(&mut self, tab: SecurityAuthTab) {
+        self.invalidate_public_key_copy();
         self.auth_tab = tab;
         self.revealed.passwords.clear();
         self.revealed.credentials.clear();
@@ -398,11 +493,13 @@ impl SecurityFeatureState {
     }
 
     pub(in crate::features) fn cancel_unlock_prompt(&mut self) {
+        self.pending_password_send = None;
         self.unlock.pending_action = None;
         self.close_unlock_prompt();
     }
 
     pub(in crate::features) fn close_master_required_prompt(&mut self) {
+        self.pending_password_send = None;
         self.unlock.generation = self.unlock.generation.wrapping_add(1);
         self.unlock.window = None;
         self.unlock.dialog = None;
@@ -495,10 +592,6 @@ impl SecurityFeatureState {
         &self.screen_lock.focus
     }
 
-    pub(in crate::features) fn screen_lock_idle_for(&self) -> Duration {
-        self.screen_lock.last_user_activity_at.elapsed()
-    }
-
     pub(in crate::features) fn activate_screen_lock(&mut self, status: String) {
         self.lock_secrets();
         self.screen_lock.locked = true;
@@ -529,17 +622,6 @@ impl SecurityFeatureState {
         self.screen_lock.unlock_busy = false;
         self.screen_lock.password_draft.expose_secret_mut().clear();
         self.screen_lock.status.clear();
-        self.screen_lock.last_user_activity_at = Instant::now();
-    }
-
-    pub(in crate::features) fn record_screen_lock_user_activity(&mut self) {
-        if !self.screen_lock.locked {
-            self.reset_screen_lock_idle_timer();
-        }
-    }
-
-    pub(in crate::features) fn reset_screen_lock_idle_timer(&mut self) {
-        self.screen_lock.last_user_activity_at = Instant::now();
     }
 
     pub(in crate::features) fn set_screen_lock_password_draft(
@@ -571,18 +653,28 @@ impl SecurityFeatureState {
         self.revealed.passwords.insert(id, value.into());
     }
 
-    pub(in crate::features) fn revealed_credential(&self, id: &str) -> Option<&str> {
+    pub(in crate::features) fn revealed_credential(
+        &self,
+        id: &CredentialCandidateKey,
+    ) -> Option<&str> {
         self.revealed
             .credentials
             .get(id)
             .map(SecretString::expose_secret)
     }
 
-    pub(in crate::features) fn hide_revealed_credential(&mut self, id: &str) -> bool {
+    pub(in crate::features) fn hide_revealed_credential(
+        &mut self,
+        id: &CredentialCandidateKey,
+    ) -> bool {
         self.revealed.credentials.remove(id).is_some()
     }
 
-    pub(in crate::features) fn reveal_credential(&mut self, id: String, value: String) {
+    pub(in crate::features) fn reveal_credential(
+        &mut self,
+        id: CredentialCandidateKey,
+        value: String,
+    ) {
         self.revealed.credentials.insert(id, value.into());
     }
 
@@ -708,6 +800,7 @@ impl SecurityFeatureState {
             return None;
         }
         self.editors.request_id = self.editors.request_id.wrapping_add(1).max(1);
+        self.invalidate_public_key_copy();
         self.editors.busy = true;
         Some(self.editors.request_id)
     }
@@ -720,6 +813,25 @@ impl SecurityFeatureState {
         true
     }
 
+    pub(in crate::features) fn begin_password_send(&mut self) -> u64 {
+        self.password_send_sequence = self
+            .password_send_sequence
+            .checked_add(1)
+            .expect("password send generation exhausted");
+        self.pending_password_send = Some(self.password_send_sequence);
+        self.password_send_sequence
+    }
+
+    pub(in crate::features) fn password_send_is_current(&self, request_id: u64) -> bool {
+        self.pending_password_send == Some(request_id)
+    }
+
+    pub(in crate::features) fn finish_password_send(&mut self, request_id: u64) {
+        if self.password_send_is_current(request_id) {
+            self.pending_password_send = None;
+        }
+    }
+
     pub(in crate::features) fn begin_password_request(&mut self, item_id: String) -> u64 {
         self.begin_panel_request(SecurityPanelRequestKind::Password, item_id)
     }
@@ -728,8 +840,11 @@ impl SecurityFeatureState {
         self.begin_panel_request(SecurityPanelRequestKind::Otp, item_id)
     }
 
-    pub(in crate::features) fn begin_credential_request(&mut self, item_id: String) -> u64 {
-        self.begin_panel_request(SecurityPanelRequestKind::Credential, item_id)
+    pub(in crate::features) fn begin_credential_request(
+        &mut self,
+        key: CredentialCandidateKey,
+    ) -> u64 {
+        self.begin_panel_request(SecurityPanelRequestKind::Credential, key.ui_key())
     }
 
     pub(in crate::features) fn begin_delete_request(&mut self, item_id: String) -> u64 {
@@ -799,6 +914,62 @@ impl SecurityFeatureState {
         self.begin_panel_request(SecurityPanelRequestKind::PublicKey, item_id)
     }
 
+    pub(in crate::features) fn public_key_request_matches(
+        &self,
+        request_id: u64,
+        item_id: &str,
+    ) -> bool {
+        self.secrets_unlocked()
+            && self.panel.pending_request.as_ref().is_some_and(|request| {
+                request.id == request_id
+                    && request.kind == SecurityPanelRequestKind::PublicKey
+                    && request.item_id == item_id
+            })
+    }
+
+    pub(in crate::features) fn invalidate_public_key_copy(&mut self) {
+        if self
+            .panel
+            .pending_request
+            .as_ref()
+            .is_some_and(|request| request.kind == SecurityPanelRequestKind::PublicKey)
+        {
+            self.panel.pending_request = None;
+        }
+        self.public_key_prompt = None;
+    }
+
+    pub(in crate::features) fn public_key_prompt(&self) -> Option<&PublicKeyCopyPrompt> {
+        self.public_key_prompt
+            .as_ref()
+            .filter(|prompt| self.public_key_request_matches(prompt.request_id, &prompt.key_id))
+    }
+
+    pub(in crate::features) fn public_key_prompt_mut(
+        &mut self,
+    ) -> Option<&mut PublicKeyCopyPrompt> {
+        self.public_key_prompt.as_mut()
+    }
+
+    pub(in crate::features) fn show_public_key_prompt(
+        &mut self,
+        request_id: u64,
+        key_id: String,
+        revision: u64,
+        input: Entity<NyaInputState>,
+        error: Option<String>,
+    ) {
+        self.public_key_prompt = Some(PublicKeyCopyPrompt {
+            request_id,
+            key_id,
+            revision,
+            input,
+            error,
+            busy: false,
+            dialog: None,
+        });
+    }
+
     pub(in crate::features) fn finish_public_key_request(
         &mut self,
         request_id: u64,
@@ -826,9 +997,29 @@ impl SecurityFeatureState {
     pub(in crate::features) fn finish_credential_request(
         &mut self,
         request_id: u64,
-        item_id: &str,
+        key: &CredentialCandidateKey,
     ) -> bool {
-        self.finish_panel_request(request_id, SecurityPanelRequestKind::Credential, item_id)
+        self.finish_panel_request(
+            request_id,
+            SecurityPanelRequestKind::Credential,
+            &key.ui_key(),
+        )
+    }
+
+    pub(in crate::features) fn hide_revealed_credential_group(&mut self, id: &str) {
+        self.revealed
+            .credentials
+            .retain(|key, _| key.credential_id != id);
+    }
+
+    pub(in crate::features) fn credential_group_expanded(&self, id: &str) -> bool {
+        self.panel.expanded_credential_groups.contains(id)
+    }
+
+    pub(in crate::features) fn toggle_credential_group_expanded(&mut self, id: &str) {
+        if !self.panel.expanded_credential_groups.remove(id) {
+            self.panel.expanded_credential_groups.insert(id.to_owned());
+        }
     }
 
     pub(in crate::features) fn finish_delete_request(
@@ -848,6 +1039,7 @@ impl SecurityFeatureState {
     }
 
     fn begin_panel_request(&mut self, kind: SecurityPanelRequestKind, item_id: String) -> u64 {
+        self.public_key_prompt = None;
         self.panel.request_id = self.panel.request_id.wrapping_add(1).max(1);
         self.panel.pending_request = Some(SecurityPanelRequest {
             id: self.panel.request_id,
@@ -925,7 +1117,8 @@ impl SecurityFeatureState {
                 self.revealed.passwords.remove(id);
             }
             SecurityAuthTab::Credentials => {
-                self.revealed.credentials.remove(id);
+                self.hide_revealed_credential_group(id);
+                self.panel.expanded_credential_groups.remove(id);
             }
             SecurityAuthTab::Keys | SecurityAuthTab::KnownHosts => {}
         }
@@ -990,6 +1183,25 @@ impl SecurityFeatureState {
         self.editors.credential.as_mut()
     }
 
+    pub(in crate::features) fn credential_account_trigger_focus(&self) -> &FocusHandle {
+        &self.editors.credential_account_trigger
+    }
+
+    pub(in crate::features) fn toggle_credential_account(&mut self, id: &str) {
+        if self.editor_busy() {
+            return;
+        }
+        let available = self.passwords().iter().any(|account| account.id == id);
+        if let Some(editor) = self.credential_editor_mut() {
+            if editor.account_ids.iter().any(|selected| selected == id) {
+                editor.account_ids.retain(|selected| selected != id);
+            } else if available {
+                editor.account_ids.push(id.to_owned());
+            }
+            editor.error = None;
+        }
+    }
+
     pub(in crate::features) fn credential_editor_focus(&self) -> &FocusHandle {
         &self.editors.credential_focus
     }
@@ -999,6 +1211,7 @@ impl SecurityFeatureState {
         editor: SecurityKeyEditorState,
         status: String,
     ) {
+        self.invalidate_public_key_copy();
         self.clear_editors();
         self.editors.key = Some(editor);
         self.status = status;
@@ -1125,25 +1338,32 @@ impl SecurityFeatureState {
                 editor.error = None;
                 editor.error_field = None;
             }
-            "otp-issuer" | "otp-username" | "otp-secret" | "otp-digits" | "otp-period"
-            | "otp-counter" => {
+            "otp-issuer" | "otp-username" | "otp-prompt-regex" | "otp-secret" | "otp-digits"
+            | "otp-period" | "otp-counter" => {
                 let Some(editor) = self.otp_editor_mut() else {
                     return false;
                 };
                 match id {
                     "otp-issuer" => editor.issuer = text,
                     "otp-username" => editor.username = text,
+                    "otp-prompt-regex" => editor.prompt_regex = text,
                     "otp-secret" => editor.secret = text.into(),
                     "otp-digits" => editor.digits = digits_only(&text),
                     "otp-period" => editor.period = digits_only(&text),
                     _ => editor.counter = digits_only(&text),
                 }
             }
-            "cred-name" | "cred-user" | "cred-pass" | "cred-user-re" | "cred-pass-re" => {
+            "cred-name"
+            | "cred-user"
+            | "cred-pass"
+            | "cred-user-re"
+            | "cred-pass-re"
+            | "cred-account-search" => {
                 let Some(editor) = self.credential_editor_mut() else {
                     return false;
                 };
                 match id {
+                    "cred-account-search" => editor.account_search = text,
                     "cred-name" => editor.name = text,
                     "cred-user" => editor.username = text,
                     "cred-pass" => editor.password = text.into(),
@@ -1157,6 +1377,7 @@ impl SecurityFeatureState {
     }
 
     fn clear_editors(&mut self) {
+        self.public_key_prompt = None;
         self.editors.request_id = self.editors.request_id.wrapping_add(1).max(1);
         self.editors.key = None;
         self.editors.otp = None;
@@ -1223,6 +1444,9 @@ impl SecurityFeatureState {
     /// Drops every revealed secret and every editor holding one.
     ///
     pub(in crate::features) fn lock_secrets(&mut self) {
+        self.pending_password_send = None;
+        self.credential_access_generation = self.credential_access_generation.wrapping_add(1);
+        self.public_key_prompt = None;
         self.unlock.secrets_unlocked = false;
         self.revealed.passwords.clear();
         self.revealed.credentials.clear();
@@ -1269,9 +1493,9 @@ fn reordered_ids(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use gpui::TestAppContext;
+    use nyaterm_core::models::credentials::CredentialCandidateKey;
     use nyaterm_core::{OtpEntry, SavedCredential, SavedPassword, SshKey};
 
     use super::{SecurityCatalogState, SecurityFeatureFocus, SecurityFeatureState, reordered_ids};
@@ -1292,6 +1516,7 @@ mod tests {
                 otp_editor: focus(),
                 password_editor: focus(),
                 credential_editor: focus(),
+                credential_account_trigger: focus(),
                 screen_lock: focus(),
             },
         )
@@ -1306,6 +1531,7 @@ mod tests {
                 otp_type: "totp".into(),
                 issuer: "fixture".into(),
                 username: "user".into(),
+                prompt_regex: String::new(),
                 secret: Default::default(),
                 algorithm: "SHA1".into(),
                 digits: "6".into(),
@@ -1331,6 +1557,76 @@ mod tests {
     }
 
     #[test]
+    fn credential_reference_catalog_refresh_clears_revealed_secrets_and_read_requests() {
+        let mut security = security_state();
+        security.reveal_credential("c".into(), "fixture-old-password".into());
+        let request = security.begin_credential_request("c".into());
+        let generation = security.credential_access_generation();
+        security.replace_catalog(vec![], vec![], vec![], vec![]);
+        assert!(security.revealed_credential(&"c".into()).is_none());
+        assert!(!security.finish_credential_request(request, &"c".into()));
+        assert_eq!(security.credential_access_generation(), generation);
+    }
+
+    #[test]
+    fn catalog_refresh_rejects_stale_results_and_recovers_from_failure() {
+        let mut security = security_state();
+        let first = security.begin_catalog_refresh();
+        let second = security.begin_catalog_refresh();
+        assert!(!security.finish_catalog_refresh(first, Err("stale failure".into())));
+        assert!(security.catalog_loading());
+        assert!(!security.catalog_load_failed());
+        assert!(security.finish_catalog_refresh(second, Err("unavailable".into())));
+        assert!(!security.catalog_loading());
+        assert!(security.catalog_load_failed());
+
+        let retry = security.begin_catalog_refresh();
+        assert!(!security.catalog_load_failed());
+        assert!(security.finish_catalog_refresh(
+            retry,
+            Ok(SecurityCatalogState::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+        ));
+        assert!(!security.catalog_loading());
+        assert!(!security.catalog_load_failed());
+    }
+
+    #[test]
+    fn catalog_save_supersedes_in_flight_refresh() {
+        let mut security = security_state();
+        let generation = security.begin_catalog_refresh();
+        security.replace_catalog(
+            Vec::new(),
+            Vec::new(),
+            vec![SavedPassword {
+                id: "new-password".into(),
+                name: "New password".into(),
+                username: String::new(),
+                password: None,
+                has_password: true,
+                sort_order: 0,
+            }],
+            Vec::new(),
+        );
+        assert!(!security.finish_catalog_refresh(
+            generation,
+            Ok(SecurityCatalogState::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+        ));
+        assert_eq!(security.passwords()[0].id, "new-password");
+        assert!(!security.catalog_loading());
+        assert!(!security.catalog_load_failed());
+    }
+
+    #[test]
     fn catalog_replacement_and_clear_update_all_security_collections() {
         let mut security = security_state();
 
@@ -1352,6 +1648,7 @@ mod tests {
                 otp_type: "totp".to_string(),
                 issuer: String::new(),
                 username: String::new(),
+                prompt_regex: None,
                 secret: None,
                 algorithm: "SHA1".to_string(),
                 digits: 6,
@@ -1368,6 +1665,9 @@ mod tests {
                 has_password: false,
             }],
             vec![SavedCredential {
+                auth_source: Default::default(),
+                account_id: None,
+                account_ids: Vec::new(),
                 id: "credential-id".to_string(),
                 sort_order: 0,
                 name: "credential".to_string(),
@@ -1534,6 +1834,7 @@ mod tests {
                 otp_type: "totp".to_string(),
                 issuer: String::new(),
                 username: String::new(),
+                prompt_regex: None,
                 secret: None,
                 algorithm: "SHA1".to_string(),
                 digits: 6,
@@ -1559,6 +1860,9 @@ mod tests {
     fn credential_reorder_reindexes_entries_without_mutating_catalog() {
         let mut security = security_state();
         let credential = |id: &str, sort_order| SavedCredential {
+            auth_source: Default::default(),
+            account_id: None,
+            account_ids: Vec::new(),
             id: id.to_string(),
             sort_order,
             name: id.to_string(),
@@ -1788,7 +2092,7 @@ mod tests {
         assert!(security.unlock_error().is_none());
 
         security.set_pending_unlock_action(Some(SecurityUnlockAction::RevealCredential(
-            "credential-id".to_string(),
+            "credential-id".into(),
         )));
         security.show_master_required_prompt();
         assert!(security.master_required_prompt_open());
@@ -1799,15 +2103,47 @@ mod tests {
     fn locking_secrets_clears_all_revealed_secrets_and_otp_codes() {
         let mut security = security_state();
         security.reveal_password("password-id".to_string(), "value".to_string());
-        security.reveal_credential("credential-id".to_string(), "value".to_string());
+        security.reveal_credential("credential-id".to_string().into(), "value".to_string());
         security.reveal_otp_code("otp-id".to_string(), "123456".to_string());
 
         security.lock_secrets();
 
         assert!(!security.secrets_unlocked());
         assert!(security.revealed_password("password-id").is_none());
-        assert!(security.revealed_credential("credential-id").is_none());
+        assert!(
+            security
+                .revealed_credential(&"credential-id".into())
+                .is_none()
+        );
         assert!(security.revealed_otp_code("otp-id").is_none());
+    }
+
+    #[test]
+    fn credential_group_reveals_and_requests_keep_member_identities_separate() {
+        let mut security = security_state();
+        let first = CredentialCandidateKey {
+            credential_id: "group".into(),
+            account_id: Some("a".into()),
+        };
+        let second = CredentialCandidateKey {
+            credential_id: "group".into(),
+            account_id: Some("b".into()),
+        };
+        security.reveal_credential(first.clone(), "first-fixture".into());
+        security.reveal_credential(second.clone(), "second-fixture".into());
+        assert_eq!(security.revealed_credential(&first), Some("first-fixture"));
+        assert_eq!(
+            security.revealed_credential(&second),
+            Some("second-fixture")
+        );
+        let request = security.begin_credential_request(first.clone());
+        assert!(!security.finish_credential_request(request, &second));
+        assert!(security.finish_credential_request(request, &first));
+        security.hide_revealed_credential(&first);
+        assert!(security.revealed_credential(&first).is_none());
+        assert!(security.revealed_credential(&second).is_some());
+        security.hide_revealed_credential_group("group");
+        assert!(security.revealed_credential(&second).is_none());
     }
 
     #[test]
@@ -1815,16 +2151,16 @@ mod tests {
         let mut security = security_state();
         security.reveal_password("saved".to_string(), "old value".to_string());
         security.reveal_password("other".to_string(), "keep".to_string());
-        security.reveal_credential("saved".to_string(), "old credential".to_string());
-        security.reveal_credential("other".to_string(), "keep credential".to_string());
+        security.reveal_credential("saved".to_string().into(), "old credential".to_string());
+        security.reveal_credential("other".to_string().into(), "keep credential".to_string());
 
         assert!(security.hide_revealed_password("saved"));
-        assert!(security.hide_revealed_credential("saved"));
+        assert!(security.hide_revealed_credential(&"saved".into()));
         assert!(security.revealed_password("saved").is_none());
-        assert!(security.revealed_credential("saved").is_none());
+        assert!(security.revealed_credential(&"saved".into()).is_none());
         assert_eq!(security.revealed_password("other"), Some("keep"));
         assert_eq!(
-            security.revealed_credential("other"),
+            security.revealed_credential(&"other".into()),
             Some("keep credential")
         );
     }
@@ -1889,16 +2225,13 @@ mod tests {
     }
 
     #[test]
-    fn screen_lock_lifecycle_clears_password_and_resets_activity() {
+    fn screen_lock_lifecycle_clears_password_and_restores_focus() {
         let mut security = security_state();
         let cx = TestAppContext::single();
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let previous_focus = cx.update(|cx| cx.focus_handle());
         security.remember_screen_lock_focus(Some(previous_focus.clone()));
         security.set_screen_lock_password_draft("secret".to_string(), "ready".to_string());
-        security.screen_lock.last_user_activity_at =
-            std::time::Instant::now() - Duration::from_secs(60);
-        let stale_activity = security.screen_lock.last_user_activity_at;
 
         security.activate_screen_lock("locked".to_string());
         security.remember_screen_lock_focus(None);
@@ -1912,17 +2245,5 @@ mod tests {
         assert!(!security.screen_locked());
         assert!(security.screen_lock_password_draft().is_empty());
         assert!(security.screen_lock_status().is_empty());
-        assert!(security.screen_lock.last_user_activity_at > stale_activity);
-    }
-
-    #[test]
-    fn locked_screen_does_not_record_background_activity() {
-        let mut security = security_state();
-        security.activate_screen_lock("locked".to_string());
-        let locked_at = security.screen_lock.last_user_activity_at;
-
-        security.record_screen_lock_user_activity();
-
-        assert_eq!(security.screen_lock.last_user_activity_at, locked_at);
     }
 }

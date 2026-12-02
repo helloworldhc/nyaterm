@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import package_native
 import verify_native_package
 import windows_msi
-from scripts.tests.test_verify_native_package import fake_pe, stage_android_fixture
+from scripts.tests.test_verify_native_package import fake_pe, stage_android_fixture, stage_spice_fixture, patch_spice_lock
 
 
 def stage_payload(root: Path, target: str) -> None:
@@ -33,7 +33,6 @@ def stage_payload(root: Path, target: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(fake_pe(0xAA64 if "arm64" in relative.parts else 0x8664))
     (root / "conpty/LICENSE.txt").write_text("ConPTY test license", encoding="utf-8")
-    stage_android_fixture(root, target)
 
 
 class WindowsMsiTests(unittest.TestCase):
@@ -42,6 +41,7 @@ class WindowsMsiTests(unittest.TestCase):
             for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
                 root = Path(directory) / target
                 stage_payload(root, target)
+                stage_android_fixture(root, target)
                 verify_native_package.verify_android_resources(
                     lambda name: (root / name).read_bytes(), target)
 
@@ -148,6 +148,9 @@ class WindowsMsiCleanupTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32" and shutil.which("wix"), "requires Windows and WiX 6.0.2")
 class CompiledWindowsMsiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patch_spice_lock(self)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.temporary = tempfile.TemporaryDirectory(prefix="nyaterm-msi-test-")
@@ -189,7 +192,7 @@ class CompiledWindowsMsiTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "architecture"):
                 verify_native_package.verify_windows_msi_database(changed, target, "2.0.0")
 
-    def test_compiled_database_requires_all_helpers_and_conpty_files(self) -> None:
+    def test_compiled_database_requires_base_helpers_and_conpty_files(self) -> None:
         for target, (_, baseline, _) in self.packages.items():
             files = verify_native_package.verify_windows_msi_database(baseline, target, "2.0.0")
             for name in (*verify_native_package.helper_filenames(target),
@@ -225,7 +228,7 @@ class CompiledWindowsMsiTests(unittest.TestCase):
         target = "x86_64-pc-windows-msvc"
         for relative, content, message in (
             ("NyaTerm.exe", fake_pe(0xAA64), "PE machine"),
-            ("nyaterm-vnc-helper.exe", fake_pe(0xAA64), "PE machine"),
+            ("nyaterm-mcp.exe", fake_pe(0xAA64), "PE machine"),
             ("conpty/x64/conpty.dll", fake_pe(0xAA64), "ConPTY PE machine"),
             ("VERSION", b"2.0.1\n", "installed version"),
         ):

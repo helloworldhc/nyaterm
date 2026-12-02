@@ -16,6 +16,16 @@ use nyaterm_files::sftp::RemoteFilePath;
 use rust_i18n::t;
 use std::sync::Arc;
 
+/// Sessions that need a live adb server, not just a device listing.
+fn android_session(kind: nyaterm_transport::SessionKind) -> bool {
+    matches!(
+        kind,
+        nyaterm_transport::SessionKind::AdbShell
+            | nyaterm_transport::SessionKind::AdbFiles
+            | nyaterm_transport::SessionKind::AdbScreen
+    )
+}
+
 impl NyaTermApp {
     pub(in crate::features) fn android_screen_button_available(&self, id: &str) -> bool {
         matches!(
@@ -80,11 +90,76 @@ impl NyaTermApp {
         kind: Option<AndroidViewKind>,
         cx: &mut Context<Self>,
     ) {
+        if matches!(&connection.config, ConnectionType::Adb { device, .. } if device.is_mtp()) {
+            self.start_mtp_connection(connection, options, cx);
+            return;
+        }
+        if !self.session.start_request_can_start(&options) {
+            return;
+        }
+        if let Some(request_id) = self.android.pending.get(&connection.id)
+            && self
+                .session
+                .start_pending_entries()
+                .any(|(id, _)| id == request_id)
+        {
+            return;
+        }
+        let mut options = self.prepare_session_start_options(options);
+        options.android_view = kind;
+        options.request_id = Some(
+            self.session
+                .begin_saved_start_preparation(&connection, &options),
+        );
+        let pending_key = connection.id.clone();
+        self.android
+            .pending
+            .insert(pending_key.clone(), options.request_id.clone().unwrap());
+        self.shell.show_workspace();
+        self.ensure_pending_session_status_clock(cx);
+        cx.notify();
+        let request_options = options.clone();
+        self.ensure_native_component(
+            nyaterm_core::plugins::native::NativeComponentId::Android,
+            move |app| app.session.start_request_can_start(&request_options),
+            move |app, result, cx| {
+                if app.android.pending.get(&pending_key) == options.request_id.as_ref() {
+                    app.android.pending.remove(&pending_key);
+                }
+                if !app.session.start_request_can_start(&options) {
+                    return;
+                }
+                match result {
+                    Ok(component) => app.start_android_connection_with_component(
+                        connection, options, kind, component, cx,
+                    ),
+                    Err(error) => {
+                        app.fail_start_preparation(&options, error.message, cx);
+                        cx.notify();
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn start_android_connection_with_component(
+        &mut self,
+        connection: SavedConnection,
+        options: SavedConnectionStartOptions,
+        kind: Option<AndroidViewKind>,
+        component: nyaterm_core::plugins::native::NativeLaunch,
+        cx: &mut Context<Self>,
+    ) {
         let kind = kind.unwrap_or(AndroidViewKind::Shell);
         if !self.session.start_request_can_start(&options) {
             return;
         }
+        // A session needs the server before any tab or view exists; the
+        // session itself then keeps the lease.
+        self.android.sync_discovery(true);
         self.ensure_android_clock(cx);
+        self.android_ensure_tracker(cx);
         let ConnectionType::Adb {
             device,
             directory,
@@ -116,10 +191,12 @@ impl NyaTermApp {
         }
         let mut options = self.prepare_session_start_options(options);
         options.android_view = Some(kind);
-        options.request_id = Some(
-            self.session
-                .begin_saved_start_preparation(&connection, &options),
-        );
+        if options.request_id.is_none() {
+            options.request_id = Some(
+                self.session
+                    .begin_saved_start_preparation(&connection, &options),
+            );
+        }
         let attempt = self
             .session
             .start_attempt(options.request_id.as_ref().unwrap());
@@ -130,10 +207,14 @@ impl NyaTermApp {
         self.android
             .pending
             .insert(key.clone(), options.request_id.clone().unwrap());
-        let custom = self.settings.summary().android_adb_path.clone();
         let tracker = self.android.tracker.clone();
         let name = connection.name.clone();
         let task_key = key.clone();
+        let binding_lease = tracker.lease();
+        let cancellation = attempt.clone();
+        let ticket = tracker
+            .discovery_control()
+            .with_cancellation(move || cancellation.is_cancelled());
         let task = self.blocking_jobs.submit_task("android-bind", move |_| {
             let check_cancelled = || {
                 if attempt.is_cancelled() {
@@ -143,9 +224,16 @@ impl NyaTermApp {
                 }
             };
             check_cancelled()?;
-            let client =
-                AdbClient::local((!custom.is_empty()).then(|| std::path::Path::new(&custom)))?;
-            tracker.ensure(&client)?;
+            let client = AdbClient::local(Some(
+                component
+                    .root
+                    .join("adb")
+                    .join(if cfg!(windows) { "adb.exe" } else { "adb" })
+                    .as_path(),
+            ))?
+            .with_component(component)
+            .with_server_manager(tracker.server_manager());
+            tracker.ensure_with_control(&client, &ticket)?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let snapshot = loop {
                 check_cancelled()?;
@@ -158,7 +246,7 @@ impl NyaTermApp {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             };
-            let binding = client.bind(&device, generation)?;
+            let binding = client.bind_with_control(&device, generation, &ticket)?;
             check_cancelled()?;
             let snapshot = if snapshot.devices.iter().any(|entry| {
                 entry.serial == binding.serial
@@ -173,7 +261,9 @@ impl NyaTermApp {
                 loop {
                     check_cancelled()?;
                     let current = tracker.snapshot();
-                    if current.server_generation != snapshot.server_generation {
+                    if current.tracker_generation != snapshot.tracker_generation
+                        || current.server_generation != snapshot.server_generation
+                    {
                         return Err(nyaterm_android::error::AdbError::Offline);
                     }
                     if current.devices.iter().any(|entry| {
@@ -189,17 +279,20 @@ impl NyaTermApp {
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             };
-            let files = Arc::new(AdbFileService::new(binding.clone()));
+            let files =
+                Arc::new(AdbFileService::new(binding.clone()).with_discovery_lease(binding_lease));
             tracker.register_runtime_since(&files.runtime, &snapshot)?;
             Ok::<_, nyaterm_android::error::AdbError>((
                 AndroidSessionConfig {
+                    access: crate::models::session::AndroidSessionAccess::Adb(
+                        crate::models::session::AdbSessionAccess { binding, client },
+                    ),
                     name,
                     device_key: task_key,
                     device,
                     directory,
                     screen,
-                    binding,
-                    client,
+
                     cols: 80,
                     rows: 24,
                 },
@@ -237,7 +330,10 @@ impl NyaTermApp {
                             if let Some(metadata) = app.session.metadata_mut(&id) {
                                 metadata.disconnected = true;
                                 match &mut metadata.launch_config {
-                                    SessionLaunchConfig::AdbShell(current) | SessionLaunchConfig::AdbFiles(current) | SessionLaunchConfig::AdbScreen(current) => *current = config.clone(),
+                                    SessionLaunchConfig::AdbShell(current) | SessionLaunchConfig::AdbFiles(current) | SessionLaunchConfig::AdbScreen(current) => {
+                                        *current = config.clone();
+                                        if let Some(adb) = current.adb_mut() { adb.client.component = None; }
+                                    },
                                     _ => {},
                                 }
                             }
@@ -255,15 +351,18 @@ impl NyaTermApp {
                                 files,
                                 owners: Arc::new(()),
                                 config: config.clone(),
-                                observed: app.android.tracker.snapshot().devices.iter().any(|device| device.serial == config.binding.serial && device.status == nyaterm_android::adb::client::DeviceStatus::Online),
+                                observed: app.android.tracker.snapshot().devices.iter().any(|device| device.serial == config.adb().expect("ADB session").binding.serial && device.status == nyaterm_android::adb::client::DeviceStatus::Online),
                             },
                         );
                         // Old cleanup belongs to this device only; retry against its new transport.
                         let tickets = app.android.cleanup.clone();
-                        let binding = config.binding.clone();
+                        let binding = config.adb().expect("ADB session").binding.clone();
+                        let cleanup_client = config.adb().expect("ADB session").client.clone();
+                        let cleanup_lease = app.android.tracker.lease();
                         let _ = app.blocking_jobs.submit_detached(
                             "android-deferred-cleanup",
                             move |_| {
+                                let _cleanup_lease = cleanup_lease;
                                 for ticket in tickets {
                                     let mut pending = ticket.lock().unwrap_or_else(|p| p.into_inner());
                                     let cleanup = pending.take();
@@ -273,7 +372,9 @@ impl NyaTermApp {
                                             continue;
                                         }
                                         cleanup.binding = binding.clone();
+                                        cleanup.client = cleanup_client.clone();
                                         if cleanup.retry().is_err() {
+                                            cleanup.client.component = None;
                                             *pending = Some(cleanup);
                                         }
                                     }
@@ -295,6 +396,77 @@ impl NyaTermApp {
         })
         .detach();
     }
+    /// New views requested from an existing session still go through registry
+    /// authorization; the source session's retained launch is not permission
+    /// to launch a disabled or uninstalled component again.
+    pub(in crate::features) fn request_android_view(
+        &mut self,
+        mut config: AndroidSessionConfig,
+        kind: AndroidViewKind,
+        options: SavedConnectionStartOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if config.is_mtp() {
+            if kind != AndroidViewKind::Files {
+                self.shell
+                    .set_status(rust_i18n::t!("android.mtpFilesOnly").into_owned());
+                return;
+            }
+            let key = config.device_key.clone();
+            self.ensure_native_component(
+                nyaterm_core::plugins::native::NativeComponentId::Mtp,
+                move |app| app.mtp_file_service(&key).is_ok(),
+                move |app, result, cx| {
+                    if result.is_ok() {
+                        app.open_android_view(config, kind, options, cx);
+                        app.ensure_mtp_clock(cx);
+                    }
+                },
+                cx,
+            );
+            return;
+        }
+        let generation = config.generation();
+        let key = config.device_key.clone();
+        let discovery = self.android.tracker.lease();
+        self.ensure_native_component(
+            nyaterm_core::plugins::native::NativeComponentId::Android,
+            move |app| {
+                app.android.devices.get(&key).is_some_and(|device| {
+                    device.config.generation() == generation && device.files.runtime.is_valid()
+                })
+            },
+            move |app, result, cx| {
+                let _discovery = discovery;
+                if !app
+                    .android
+                    .devices
+                    .get(&config.device_key)
+                    .is_some_and(|device| {
+                        device.config.generation() == generation && device.files.runtime.is_valid()
+                    })
+                {
+                    return;
+                }
+                match result {
+                    Ok(component) => {
+                        config.adb_mut().expect("ADB session").client.executable = component
+                            .root
+                            .join("adb")
+                            .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+                        config.adb_mut().expect("ADB session").client.component = Some(component);
+                        app.open_android_view(config, kind, options, cx);
+                    }
+                    Err(error) => {
+                        app.shell.set_status(error.message);
+                        cx.notify();
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
     pub(in crate::features) fn open_android_view(
         &mut self,
         config: AndroidSessionConfig,
@@ -302,6 +474,9 @@ impl NyaTermApp {
         options: SavedConnectionStartOptions,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        if config.is_mtp() && kind != AndroidViewKind::Files {
+            return None;
+        }
         let options = if options.request_id.is_some() {
             self.prepare_session_start_options(options)
         } else {
@@ -388,7 +563,11 @@ impl NyaTermApp {
             let app = cx.entity();
             let key = config.device_key.clone();
             let seed = FileManagerSeed {
-                left: PaneEndpoint::Adb(key),
+                left: if config.is_mtp() {
+                    PaneEndpoint::Mtp(key)
+                } else {
+                    PaneEndpoint::Adb(key)
+                },
                 left_path: Some(RemoteFilePath::new(if config.directory.is_empty() {
                     nyaterm_core::models::android::default_android_directory()
                 } else {
@@ -401,6 +580,15 @@ impl NyaTermApp {
                 let workspace =
                     cx.new(|cx| FileManagerWorkspace::new(app, manager_id.clone(), seed, cx));
                 self.file_manager.insert_android(id.clone(), workspace);
+            }
+            if config.is_mtp()
+                && options.reconnect_session_id.is_some()
+                && let Some(workspace) = self.file_manager.workspace(&manager_id)
+            {
+                workspace.update(cx, |workspace, _| {
+                    workspace.pane_mut(PaneId::Left).renew_mtp_locations();
+                    workspace.pane_mut(PaneId::Right).renew_mtp_locations();
+                });
             }
             self.refresh_file_manager_pane(manager_id.clone(), PaneId::Left, cx);
             self.refresh_file_manager_pane(manager_id, PaneId::Right, cx);
@@ -436,7 +624,7 @@ impl NyaTermApp {
             .map(|files| files.runtime.clone())
             .unwrap_or_else(|_| {
                 let runtime = Arc::new(nyaterm_android::adb::runtime::DeviceRuntime::new(
-                    config.binding.clone(),
+                    config.adb().expect("ADB session").binding.clone(),
                 ));
                 runtime.invalidate();
                 runtime
@@ -451,17 +639,19 @@ impl NyaTermApp {
         if let Some(screen) = self.android.screens.get_mut(&id) {
             screen.settings = config.screen;
         }
-        let generation = config.binding.generation;
+        let generation = config.generation();
+        let discovery = self.android.tracker.lease();
         let task = self
             .blocking_jobs
             .submit_task("android-screen-start", move |_| {
                 ScreenHandle::start_controlled(
-                    config.client,
-                    config.binding,
+                    config.adb().expect("ADB session").client.clone(),
+                    config.adb().expect("ADB session").binding.clone(),
                     config.screen,
                     start_control,
                     ticket,
                     runtime,
+                    discovery,
                 )
             });
         cx.spawn(async move |this, cx| {
@@ -478,7 +668,7 @@ impl NyaTermApp {
                     .get(&id)
                     .and_then(|v| app.android.devices.get(&v.device_key))
                     .is_some_and(|d| {
-                        d.config.binding.generation == generation && d.files.runtime.is_valid()
+                        d.config.generation() == generation && d.files.runtime.is_valid()
                     });
                 if !valid {
                     return;
@@ -517,12 +707,16 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(config) = self.android_config_for_session(id) {
+            if config.is_mtp() {
+                self.request_android_view(config, kind, SavedConnectionStartOptions::default(), cx);
+                return;
+            }
             if self
                 .android
                 .file_service(&config.device_key)
                 .is_ok_and(|files| files.control.check_cancelled().is_ok())
             {
-                self.open_android_view(config, kind, SavedConnectionStartOptions::default(), cx);
+                self.request_android_view(config, kind, SavedConnectionStartOptions::default(), cx);
             } else if let Some(connection) = self
                 .connection_state
                 .connections()
@@ -556,6 +750,9 @@ impl NyaTermApp {
             SessionLaunchConfig::AdbShell(c)
             | SessionLaunchConfig::AdbFiles(c)
             | SessionLaunchConfig::AdbScreen(c) => {
+                if c.is_mtp() {
+                    return Some(c.clone());
+                }
                 self.android.devices.get(&c.device_key).map(|d| {
                     let mut config = d.config.clone();
                     if let Some(screen) = self.android.screens.get(id) {
@@ -584,16 +781,154 @@ impl NyaTermApp {
         }
         window.focus(&screen.focus, cx);
     }
+    /// Whether some surface in this window needs device discovery.
+    pub(in crate::features) fn android_discovery_needed(&self) -> bool {
+        // A start that is still binding its device has no view or session yet
+        // but is talking to the server right now; counting it keeps the tick
+        // from releasing the lease in the middle of that bind.
+        !self.android.pending.is_empty()
+            || self
+                .session
+                .start_pending_entries()
+                .any(|(_, pending)| android_session(pending.kind) && !pending.source_connection_id.as_ref().and_then(|id| self.connection_state.connections().iter().find(|c| &c.id == id)).is_some_and(|c| matches!(&c.config, ConnectionType::Adb { device, .. } if device.is_mtp())))
+            || self
+                .connection_state
+                .active_editor_draft()
+                .is_some_and(|editor| editor.kind == crate::models::ConnectionKindTab::Adb && !editor.android_mtp && self.android.holds_discovery())
+            || self.android.views.keys().filter(|id| self.android_config_for_session(id).is_some_and(|c| !c.is_mtp())).any(|id| {
+                self.session
+                    .metadata(id)
+                    .is_some_and(|metadata| !metadata.disconnected)
+            })
+            || self.android.devices.values().any(|lease| {
+                lease.files.runtime.is_valid()
+                    && Arc::strong_count(&lease.files) > Arc::strong_count(&lease.owners)
+            })
+            || self.session.ordered_sessions().iter().any(|session| {
+                android_session(session.kind)
+                    && self.android_config_for_session(&session.id).is_none_or(|c| !c.is_mtp())
+                    && self
+                        .session
+                        .metadata(&session.id)
+                        .is_none_or(|metadata| !metadata.disconnected)
+            })
+    }
+
+    pub(in crate::features) fn sync_android_discovery(&mut self) {
+        self.collect_android_devices();
+        let needed = self.android_discovery_needed();
+        self.android.sync_discovery(needed);
+    }
+
+    pub(in crate::features) fn prepare_android_editor_tracker(&mut self, cx: &mut Context<Self>) {
+        let installed = self.native_component_service(cx).is_some_and(|service| {
+            service.snapshot().iter().any(|entry| {
+                entry.id == nyaterm_core::plugins::native::NativeComponentId::Android
+                    && entry.installed_version.is_some()
+            })
+        });
+        #[cfg(test)]
+        let installed = installed || self.plugins.native_launch_fixture.is_some();
+        // Let a new Android editor select MTP without first installing ADB.
+        // Explicit ADB refresh and connection starts still acquire the component.
+        if installed {
+            self.prepare_android_tracker(cx);
+        }
+    }
+
     pub(in crate::features) fn prepare_android_tracker(&mut self, cx: &mut Context<Self>) {
+        if self
+            .connection_state
+            .active_editor_draft()
+            .is_some_and(|editor| editor.android_mtp)
+        {
+            self.discover_mtp_devices(cx);
+            return;
+        }
+        // Some callers arrive before the draft is visible to
+        // `active_editor_draft`, so the lease is taken here unconditionally;
+        // the editor/view/session exits give it back.
+        self.android.sync_discovery(true);
         self.ensure_android_clock(cx);
-        let custom = self.settings.summary().android_adb_path.clone();
+        self.android_ensure_tracker(cx);
+    }
+
+    /// Whether something needs discovery but no tracker is serving it.
+    ///
+    /// Split out so tests can assert the restart decision without an `adb`.
+    pub(in crate::features) fn android_needs_tracker(&self) -> bool {
+        self.android.holds_discovery()
+            && self.android.tracker_start_pending.is_none()
+            && !self.android.tracker.is_active()
+            && (self.android.tracker_error.is_none() || self.android.tracker_retry_after.is_some())
+            && self
+                .android
+                .tracker_retry_after
+                .is_none_or(|at| std::time::Instant::now() >= at)
+    }
+
+    pub(in crate::features) fn android_ensure_tracker(&mut self, cx: &mut Context<Self>) {
+        if !self.android_needs_tracker() {
+            return;
+        }
+        let attempt = super::next_generation();
+        let ticket = self.android.tracker.discovery_control();
+        self.android.tracker_start_pending = Some((attempt, ticket.clone()));
+        let valid_ticket = ticket.clone();
+        self.ensure_native_component(
+            nyaterm_core::plugins::native::NativeComponentId::Android,
+            move |_| !valid_ticket.is_cancelled(),
+            move |app, result, cx| {
+                if app
+                    .android
+                    .tracker_start_pending
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != attempt)
+                {
+                    return;
+                }
+                if ticket.is_cancelled() {
+                    app.android.tracker_start_pending = None;
+                    return;
+                }
+                match result {
+                    Ok(component) => app.start_android_tracker(component, ticket, attempt, cx),
+                    Err(error) => {
+                        app.android.tracker_start_pending = None;
+                        app.android.tracker_retry_after = None;
+                        app.android.tracker_error = Some(error.message.clone());
+                        app.shell.set_status(error.message);
+                        cx.notify();
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn start_android_tracker(
+        &mut self,
+        component: nyaterm_core::plugins::native::NativeLaunch,
+        ticket: nyaterm_android::operation::AdbOperationControl,
+        attempt: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let job_ticket = ticket.clone();
         let tracker = self.android.tracker.clone();
         let task = self
             .blocking_jobs
             .submit_task("android-discovery", move |_| {
-                let client =
-                    AdbClient::local((!custom.is_empty()).then(|| std::path::Path::new(&custom)))?;
-                tracker.ensure(&client)
+                job_ticket.check()?;
+                let client = AdbClient::local(Some(
+                    component
+                        .root
+                        .join("adb")
+                        .join(if cfg!(windows) { "adb.exe" } else { "adb" })
+                        .as_path(),
+                ))?
+                .with_component(component)
+                .with_server_manager(tracker.server_manager());
+                tracker.ensure_with_control(&client, &job_ticket)
             });
         cx.spawn(async move |this, cx| {
             let result = await_blocking_job(task)
@@ -601,8 +936,35 @@ impl NyaTermApp {
                 .map_err(|_| AndroidError::JobFailed)
                 .and_then(|v| v.map_err(AndroidError::Backend));
             let _ = this.update(cx, |app, cx| {
-                if let Err(error) = result {
-                    app.shell.set_status(error.message());
+                if app
+                    .android
+                    .tracker_start_pending
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != attempt)
+                {
+                    return;
+                }
+                app.android.tracker_start_pending = None;
+                if ticket.is_cancelled() {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        app.android.tracker_retry_after = None;
+                        app.android.tracker_error = None;
+                    }
+                    Err(error) => {
+                        // Back off so a broken adb cannot turn the 200 ms tick
+                        // into a retry storm; report only the first failure of
+                        // a streak instead of rewriting the status every 2 s.
+                        app.android.tracker_error = Some(error.message());
+                        let first = app.android.tracker_retry_after.is_none();
+                        app.android.tracker_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                        if first {
+                            app.shell.set_status(error.message());
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -610,7 +972,7 @@ impl NyaTermApp {
         .detach();
     }
     pub(super) fn collect_android_devices(&mut self) {
-        let pending = self
+        let mut pending: std::collections::HashSet<String> = self
             .session
             .start_pending_entries()
             .filter_map(|(_, p)| match &p.launch_config {
@@ -618,6 +980,17 @@ impl NyaTermApp {
                 _ => None,
             })
             .collect();
+        pending.extend(
+            self.android
+                .views
+                .iter()
+                .filter(|(id, _)| {
+                    self.session
+                        .metadata(id)
+                        .is_some_and(|metadata| !metadata.disconnected)
+                })
+                .map(|(_, view)| view.device_key.clone()),
+        );
         self.android.collect_unused_devices(&pending);
     }
     pub(in crate::features) fn ensure_android_clock(&mut self, cx: &mut Context<Self>) {
@@ -629,31 +1002,53 @@ impl NyaTermApp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(200))
                     .await;
-                if this
+                if !this
                     .update(cx, |app, cx| {
-                        app.collect_android_devices();
-                        let snapshot = app.android.tracker.snapshot();
-                        if (snapshot.revision == 0
-                            || snapshot.revision == app.android.tracker_revision)
-                            && app
+                        app.sync_android_discovery();
+                        if !app.android.holds_discovery()
+                            && app.android.tracker_start_pending.is_none()
+                        {
+                            app.android.clock = None;
+                            return false;
+                        }
+                        // Convergent restart: a consumer that took a lease
+                        // without going through the connection editor gets
+                        // its tracker from here.
+                        app.android_ensure_tracker(cx);
+                        let snapshot = match app
+                            .android
+                            .tracker
+                            .snapshot_if_changed(app.android.tracker_revision)
+                        {
+                            Some(snapshot) => snapshot,
+                            None if app
                                 .android
                                 .devices
                                 .values()
-                                .all(|lease| lease.files.runtime.is_valid())
-                        {
-                            return;
-                        }
-                        let mut changed = snapshot.revision != app.android.tracker_revision;
-                        app.android.tracker_revision = snapshot.revision;
+                                .all(|lease| lease.files.runtime.is_valid()) =>
+                            {
+                                return true;
+                            }
+                            None => app.android.tracker.snapshot(),
+                        };
+                        let mut changed = (snapshot.tracker_generation, snapshot.revision)
+                            != app.android.tracker_revision;
+                        app.android.tracker_revision =
+                            (snapshot.tracker_generation, snapshot.revision);
                         let mut missing = Vec::new();
                         for (key, lease) in &mut app.android.devices {
-                            let device = snapshot
-                                .devices
-                                .iter()
-                                .find(|d| d.serial == lease.config.binding.serial);
+                            let device = snapshot.devices.iter().find(|d| {
+                                d.serial == lease.config.adb().expect("ADB session").binding.serial
+                            });
                             if device.is_some_and(|d| {
                                 d.status == nyaterm_android::adb::client::DeviceStatus::Online
-                                    && d.transport_id == lease.config.binding.transport_id
+                                    && d.transport_id
+                                        == lease
+                                            .config
+                                            .adb()
+                                            .expect("ADB session")
+                                            .binding
+                                            .transport_id
                                     && lease.files.runtime.is_valid()
                             }) {
                                 lease.observed = true;
@@ -689,8 +1084,9 @@ impl NyaTermApp {
                         if changed {
                             cx.notify();
                         }
+                        true
                     })
-                    .is_err()
+                    .is_ok_and(|running| running)
                 {
                     break;
                 }

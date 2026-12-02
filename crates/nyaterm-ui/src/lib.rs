@@ -10,16 +10,19 @@ mod dialog;
 mod document_editor;
 pub mod document_snapshot;
 pub mod document_syntax;
+pub mod file_navigation;
 pub mod hex_editor;
 mod hover_card;
 pub mod icons;
 mod input;
+pub mod input_chrome;
 mod input_focus;
 pub mod markdown;
 mod menu;
 mod native_overlay;
 pub mod notification;
 mod number_input;
+pub mod overlay;
 pub mod plot;
 mod popover;
 pub mod presentation;
@@ -50,16 +53,20 @@ pub use dialog::{
     NyaConfirmDialog, NyaDialog, NyaDialogFooter, NyaDialogHandle, NyaDialogWindowExt,
 };
 pub use document_editor::{NyaDocumentEditor, NyaDocumentEditorEvent, NyaDocumentEditorState};
+pub use gpui_kit::component::Icon as NyaIcon;
 pub use gpui_kit::component::collapsible::Collapsible as NyaCollapsible;
 pub use gpui_kit::component::color_picker::{
     ColorPicker as NyaColorPicker, ColorPickerEvent as NyaColorPickerEvent,
-    ColorPickerState as NyaColorPickerState,
+    ColorPickerState as NyaColorPickerState, ColorSelect,
 };
 pub use gpui_kit::component::input::{
     Copy as NyaCopy, Cut as NyaCut, Paste as NyaPaste, Redo as NyaRedo, SelectAll as NyaSelectAll,
     Undo as NyaUndo,
 };
 pub use gpui_kit::component::kbd::Kbd as NyaKbd;
+pub use gpui_kit::component::list::{
+    List as NyaList, ListDelegate as NyaListDelegate, ListState as NyaListState,
+};
 pub use gpui_kit::component::scroll::ScrollableElement as NyaScrollable;
 pub use gpui_kit::component::scroll::ScrollbarAxis as NyaScrollbarAxis;
 pub use gpui_kit::component::slider::{
@@ -67,10 +74,12 @@ pub use gpui_kit::component::slider::{
     SliderValue as NyaSliderValue,
 };
 pub use gpui_kit::component::tag::Tag as NyaTag;
+pub use gpui_kit::component::{IndexPath as NyaIndexPath, Selectable as NyaSelectable};
+pub use gpui_kit_assets::IconName;
 pub use hover_card::NyaHoverCard;
 pub use input::{
-    NyaInput, NyaInputEvent, NyaInputKind, NyaInputLabels, NyaInputShell, NyaInputState,
-    NyaSearchInput, NyaTextArea, set_nya_input_label_provider,
+    NyaInput, NyaInputEvent, NyaInputKind, NyaInputLabels, NyaInputPositionChanged, NyaInputShell,
+    NyaInputState, NyaSearchInput, NyaTextArea, set_nya_input_label_provider,
 };
 pub use markdown::NyaMarkdown;
 pub use menu::{
@@ -83,7 +92,7 @@ pub use native_overlay::{
 pub use number_input::{
     NyaNumberInput, NyaNumberInputEvent, NyaNumberInputOptions, NyaNumberInputState, NyaNumberStep,
 };
-pub use popover::{NyaPopover, NyaPopoverAlign, NyaPopoverPlacement};
+pub use popover::{NyaPopover, NyaPopoverAlign, NyaPopoverGroup, NyaPopoverPlacement};
 pub use root::{NyaRoot, NyaWindowHandle, init_components, nya_root, set_nya_root_transparent};
 pub use selectable_text::NyaSelectableText;
 pub use selection::{

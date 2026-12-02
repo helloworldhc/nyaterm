@@ -4,32 +4,47 @@ use crate::models::{SessionLaunchConfig, TabActionsSubmenu};
 pub(in crate::features) enum TabSessionCapability {
     Local,
     Ssh,
+    Mosh,
+    Et,
     Telnet,
     Serial,
     Rdp,
     Vnc,
+    Spice,
     AdbShell,
     AdbView,
+    MtpFiles,
 }
 
 impl TabSessionCapability {
     pub(in crate::features) fn from_launch_config(config: &SessionLaunchConfig) -> Self {
         match config {
             SessionLaunchConfig::Local(_) => Self::Local,
+            SessionLaunchConfig::Et(_) => Self::Et,
+            SessionLaunchConfig::Mosh(_) => Self::Mosh,
             SessionLaunchConfig::Ssh(_) => Self::Ssh,
             SessionLaunchConfig::Telnet(_) => Self::Telnet,
             SessionLaunchConfig::Serial(_) => Self::Serial,
             SessionLaunchConfig::Rdp(_) => Self::Rdp,
             SessionLaunchConfig::Vnc(_) => Self::Vnc,
+            SessionLaunchConfig::Spice(_) => Self::Spice,
             SessionLaunchConfig::AdbShell(_) => Self::AdbShell,
+            SessionLaunchConfig::AdbFiles(config) if config.is_mtp() => Self::MtpFiles,
             SessionLaunchConfig::AdbFiles(_) | SessionLaunchConfig::AdbScreen(_) => Self::AdbView,
+            SessionLaunchConfig::Ftp(_) => Self::AdbView,
         }
     }
 
     pub(in crate::features) fn supports_terminal_actions(self) -> bool {
         matches!(
             self,
-            Self::Local | Self::Ssh | Self::Telnet | Self::Serial | Self::AdbShell
+            Self::Local
+                | Self::Et
+                | Self::Mosh
+                | Self::Ssh
+                | Self::Telnet
+                | Self::Serial
+                | Self::AdbShell
         )
     }
 }
@@ -42,7 +57,6 @@ pub(in crate::features) struct TabActionSupport {
     pub reconnect: bool,
     pub disconnect: bool,
     pub ai: bool,
-    pub rdp_secure_attention: bool,
     pub android_screen: bool,
     pub split: bool,
     pub session_info: bool,
@@ -55,7 +69,6 @@ pub(in crate::features) struct TabActionAvailability {
     pub reconnect: bool,
     pub disconnect: bool,
     pub use_ai: bool,
-    pub rdp_secure_attention: bool,
     pub android_screen: bool,
     pub split: bool,
     pub close_tab: bool,
@@ -78,7 +91,6 @@ pub(in crate::features) struct TabActionPolicyInput {
     pub is_disconnected: bool,
     pub reconnect_pending: bool,
     pub terminal_available: bool,
-    pub rdp_secure_attention_available: bool,
     pub locked: bool,
     pub tab_count: usize,
     pub tab_index: Option<usize>,
@@ -100,15 +112,26 @@ impl TabActionPolicy {
                 && input.has_copyable_ssh_host,
             session_spawn: supports_terminal_actions,
             ssh_multiplex: input.session == TabSessionCapability::Ssh,
-            reconnect: supports_terminal_actions || input.session == TabSessionCapability::AdbView,
-            disconnect: supports_terminal_actions || input.session == TabSessionCapability::AdbView,
+            reconnect: supports_terminal_actions
+                || matches!(
+                    input.session,
+                    TabSessionCapability::AdbView | TabSessionCapability::MtpFiles
+                ),
+            disconnect: supports_terminal_actions
+                || matches!(
+                    input.session,
+                    TabSessionCapability::AdbView | TabSessionCapability::MtpFiles
+                ),
             ai: supports_terminal_actions,
-            rdp_secure_attention: input.session == TabSessionCapability::Rdp,
             android_screen: matches!(
                 input.session,
                 TabSessionCapability::AdbShell | TabSessionCapability::AdbView
             ),
-            split: supports_terminal_actions || input.session == TabSessionCapability::AdbView,
+            split: supports_terminal_actions
+                || matches!(
+                    input.session,
+                    TabSessionCapability::AdbView | TabSessionCapability::MtpFiles
+                ),
             session_info: input.has_source_connection,
         };
         let availability = TabActionAvailability {
@@ -124,8 +147,6 @@ impl TabActionPolicy {
                 && input.terminal_available
                 && !input.is_busy
                 && !input.is_disconnected,
-            rdp_secure_attention: support.rdp_secure_attention
-                && input.rdp_secure_attention_available,
             android_screen: support.android_screen
                 && !input.is_busy
                 && !input.is_disconnected
@@ -161,7 +182,6 @@ impl TabActionPolicy {
             || self.support.reconnect
             || self.support.disconnect
             || self.support.ai
-            || self.support.rdp_secure_attention
     }
 
     pub(in crate::features) fn supports_submenu(self, submenu: TabActionsSubmenu) -> bool {
@@ -187,7 +207,6 @@ mod tests {
             is_disconnected: false,
             reconnect_pending: false,
             terminal_available: true,
-            rdp_secure_attention_available: false,
             locked: false,
             tab_count: 1,
             tab_index: Some(0),
@@ -251,47 +270,28 @@ mod tests {
     }
 
     #[test]
-    fn rdp_shows_secure_attention_with_runtime_capability_controlling_availability() {
-        let mut context = input(TabSessionCapability::Rdp);
-        context.has_source_connection = true;
-        let unavailable = TabActionPolicy::from_input(context);
+    fn remote_desktop_tabs_omit_session_actions_moved_to_the_toolbar() {
+        for session in [
+            TabSessionCapability::Rdp,
+            TabSessionCapability::Vnc,
+            TabSessionCapability::Spice,
+        ] {
+            let mut context = input(session);
+            context.has_source_connection = true;
+            let policy = TabActionPolicy::from_input(context);
 
-        assert!(!unavailable.support.session_spawn);
-        assert!(!unavailable.support.ssh_multiplex);
-        assert!(!unavailable.support.reconnect);
-        assert!(!unavailable.support.disconnect);
-        assert!(!unavailable.support.ai);
-        assert!(!unavailable.support.split);
-        assert!(unavailable.support.rdp_secure_attention);
-        assert!(!unavailable.availability.rdp_secure_attention);
-        assert!(unavailable.support.session_info);
-        assert_eq!(
-            unavailable.menu_groups(),
-            vec![
-                TabActionMenuGroup::General,
-                TabActionMenuGroup::Session,
-                TabActionMenuGroup::Close,
-            ]
-        );
-
-        context.rdp_secure_attention_available = true;
-        let available = TabActionPolicy::from_input(context);
-        assert!(available.availability.rdp_secure_attention);
-    }
-
-    #[test]
-    fn vnc_omits_terminal_and_rdp_session_actions() {
-        let mut context = input(TabSessionCapability::Vnc);
-        context.has_source_connection = true;
-        let policy = TabActionPolicy::from_input(context);
-
-        assert!(!policy.support.session_spawn);
-        assert!(!policy.support.rdp_secure_attention);
-        assert!(policy.support.session_info);
-        assert_eq!(
-            policy.menu_groups(),
-            vec![TabActionMenuGroup::General, TabActionMenuGroup::Close]
-        );
+            assert!(!policy.support.session_spawn);
+            assert!(!policy.support.ssh_multiplex);
+            assert!(!policy.support.reconnect);
+            assert!(!policy.support.disconnect);
+            assert!(!policy.support.ai);
+            assert!(!policy.support.split);
+            assert!(policy.support.session_info);
+            assert_eq!(
+                policy.menu_groups(),
+                vec![TabActionMenuGroup::General, TabActionMenuGroup::Close]
+            );
+        }
     }
 
     #[test]

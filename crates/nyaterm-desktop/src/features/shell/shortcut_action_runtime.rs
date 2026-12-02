@@ -3,15 +3,16 @@ use gpui::{Context, Div, InteractiveElement, Stateful, Window};
 use crate::features::NyaTermApp;
 use crate::models::{NavItem, StartupCommandAction};
 use crate::shortcuts::{
-    CloseTab, CopySelectedConnections, DuplicateSession, DuplicateSessionWithCommand, LockScreen,
-    ManageSyncGroups, MultiplexSsh, MultiplexSshWithCommand, NewLocalTerminal, NewSession, NextTab,
-    NextTerminalGroup, OpenChat, OpenNewSessionMenu, OpenSettings, PreviousTab,
-    PreviousTerminalGroup, QuickSwitch, RenameFile, ResetZoom, ShortcutId, ShortcutInvocation,
-    ShowAllCommands, ShowCommandSuggestions, SwitchToTab, TemporarySshLink, TerminalClear,
-    TerminalClearAll, TerminalCommandNext, TerminalCommandPrevious, TerminalCommandSelect,
-    TerminalCopy, TerminalFind, TerminalPaste, TerminalPasteSelected, TerminalSelectAll,
-    ToggleLeftSidebar, ToggleNativeFullscreen, TogglePaneFocus, ToggleRecording,
-    ToggleRightSidebar, ZoomIn, ZoomOut,
+    CloseTab, CopySelectedConnections, DownloadFiles, DuplicateSession,
+    DuplicateSessionWithCommand, LockScreen, ManageSyncGroups, MultiplexSsh,
+    MultiplexSshWithCommand, NewLocalTerminal, NewSession, NextTab, NextTerminalGroup, OpenChat,
+    OpenNewSessionMenu, OpenSettings, PreviousTab, PreviousTerminalGroup, QuickSwitch, RenameFile,
+    ResetZoom, ShortcutId, ShortcutInvocation, ShowAllCommands, ShowCommandSuggestions,
+    SwitchToTab, TemporarySshLink, TerminalClear, TerminalClearAll, TerminalCommandNext,
+    TerminalCommandPrevious, TerminalCommandSelect, TerminalCopy, TerminalCopyOrInterrupt,
+    TerminalFind, TerminalLocalMode, TerminalPaste, TerminalPasteSelected, TerminalSelectAll,
+    ToggleLeftSidebar, ToggleNativeFullscreen, TogglePaneFocus, ToggleRdpFullscreen,
+    ToggleRecording, ToggleRightSidebar, UploadFile, ZoomIn, ZoomOut,
 };
 
 fn shortcut_interceptor_dispatches(id: ShortcutId) -> bool {
@@ -51,6 +52,14 @@ impl NyaTermApp {
                         }
                         this.record_keybinding_keystroke(&event.keystroke, cx);
                         return true;
+                    }
+                    // Interceptors run before the keymap's text-input preference.
+                    // Honor it here too so AltGr cannot trigger a matching shortcut.
+                    if matches!(
+                        event.input_preference,
+                        gpui::InputPreference::CharacterInput
+                    ) {
+                        return false;
                     }
                     let window_id = window.window_handle().window_id();
                     let editor_window = this
@@ -158,6 +167,7 @@ impl NyaTermApp {
             ShortcutId::TerminalSelectAll => {
                 self.execute_title_menu_command(&TitleMenuCommand::TerminalSelectAll, window, cx)
             }
+            ShortcutId::TerminalLocalMode => self.toggle_terminal_local_mode(cx),
             ShortcutId::ManageSyncGroups => {
                 self.execute_title_menu_command(&TitleMenuCommand::ManageSyncGroups, window, cx)
             }
@@ -236,8 +246,24 @@ impl NyaTermApp {
                 }
             }
             ShortcutId::ToggleNativeFullscreen => {
-                window.toggle_fullscreen();
-                cx.notify();
+                // RDP fullscreen is owned solely by Ctrl+Shift+Alt+F11. F11 keeps
+                // its ordinary native fullscreen behaviour for the workspace and
+                // never unwinding an RDP fullscreen session.
+                if !self.has_remote_desktop_fullscreen() {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                }
+            }
+            ShortcutId::ToggleRdpFullscreen => {
+                // Exit takes precedence even if the active tab changed while
+                // the remote session owns fullscreen.
+                if self.has_remote_desktop_fullscreen() {
+                    self.exit_remote_desktop_fullscreen(cx);
+                } else if let Some(session_id) = self.session.active_id().map(str::to_string)
+                    && self.remote_desktop_fullscreen_supported(&session_id)
+                {
+                    self.toggle_remote_desktop_fullscreen(&session_id, window, cx);
+                }
             }
             ShortcutId::ZoomIn => {
                 self.execute_title_menu_command(&TitleMenuCommand::ZoomIn, window, cx)
@@ -268,6 +294,8 @@ impl NyaTermApp {
                     self.open_transfer_rename_dialog(window, cx);
                 }
             }
+            ShortcutId::UploadFile => self.upload_transfer_browser_files_shortcut(cx),
+            ShortcutId::DownloadFiles => self.download_transfer_browser_files_shortcut(window, cx),
             ShortcutId::CopySelectedConnections => self.copy_selected_connections(cx),
             ShortcutId::LockScreen => self.lock_app(window, cx),
         }
@@ -295,6 +323,30 @@ impl NyaTermApp {
             };
         }
 
+        let root = root.on_action(
+            cx.listener(|this, _: &TerminalCopyOrInterrupt, window, cx| {
+                if this.terminal.input_focus().is_focused(window)
+                    && this
+                        .session
+                        .active_id()
+                        .is_some_and(|id| this.terminal_has_selection_for_session(id))
+                {
+                    this.execute_shortcut_invocation(
+                        ShortcutInvocation {
+                            id: ShortcutId::TerminalCopy,
+                            tab_index: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                } else {
+                    // The keymap's NoAction guard has removed inherited UI Copy.
+                    // Propagating reaches the original KeyDown, never a synthetic SIGINT.
+                    cx.propagate();
+                }
+            }),
+        );
         root.on_action(direct_handler!(TerminalCopy, TerminalCopy))
             .on_action(direct_handler!(TerminalPaste, TerminalPaste))
             .on_action(direct_handler!(
@@ -314,6 +366,7 @@ impl NyaTermApp {
                 TerminalCommandSelect
             ))
             .on_action(direct_handler!(TerminalSelectAll, TerminalSelectAll))
+            .on_action(direct_handler!(TerminalLocalMode, TerminalLocalMode))
             .on_action(direct_handler!(ManageSyncGroups, ManageSyncGroups))
             .on_action(direct_handler!(
                 ShowCommandSuggestions,
@@ -361,6 +414,7 @@ impl NyaTermApp {
                 ToggleNativeFullscreen,
                 ToggleNativeFullscreen
             ))
+            .on_action(direct_handler!(ToggleRdpFullscreen, ToggleRdpFullscreen))
             .on_action(direct_handler!(ZoomIn, ZoomIn))
             .on_action(direct_handler!(ZoomOut, ZoomOut))
             .on_action(direct_handler!(ResetZoom, ResetZoom))
@@ -368,6 +422,8 @@ impl NyaTermApp {
             .on_action(direct_handler!(OpenChat, OpenChat))
             .on_action(direct_handler!(ShowAllCommands, ShowAllCommands))
             .on_action(direct_handler!(RenameFile, RenameFile))
+            .on_action(direct_handler!(UploadFile, UploadFile))
+            .on_action(direct_handler!(DownloadFiles, DownloadFiles))
             .on_action(direct_handler!(
                 CopySelectedConnections,
                 CopySelectedConnections

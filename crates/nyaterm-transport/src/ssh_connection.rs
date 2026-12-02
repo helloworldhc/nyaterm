@@ -15,8 +15,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
+
+pub(crate) mod timeouts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshMultiplexInfo {
@@ -65,7 +67,7 @@ pub(crate) struct ForwardedTcpIpDispatch {
 
 pub(crate) struct X11Registration {
     pub(crate) session_id: String,
-    pub(crate) tx: tokio_mpsc::UnboundedSender<X11ChannelOpen>,
+    pub(crate) tx: tokio_mpsc::Sender<X11ChannelOpen>,
 }
 
 /// How long an auxiliary channel waits for the interactive shell to take the
@@ -284,7 +286,7 @@ impl SshMultiplexHandle {
     pub(crate) async fn register_x11_sender(
         &self,
         session_id: &str,
-        tx: tokio_mpsc::UnboundedSender<X11ChannelOpen>,
+        tx: tokio_mpsc::Sender<X11ChannelOpen>,
     ) -> anyhow::Result<()> {
         if self.is_closed() {
             anyhow::bail!("SSH multiplex handle is closed");
@@ -311,7 +313,7 @@ impl SshMultiplexHandle {
 pub(crate) async fn register_x11_sender(
     registry: &X11Registry,
     session_id: &str,
-    tx: tokio_mpsc::UnboundedSender<X11ChannelOpen>,
+    tx: tokio_mpsc::Sender<X11ChannelOpen>,
 ) -> anyhow::Result<()> {
     let mut registration = registry.lock().await;
     if registration
@@ -361,8 +363,11 @@ pub fn open_ssh_multiplex_handle(
     config.apply_runtime_policy().map_err(anyhow::Error::msg)?;
     let agent_forwarding_config = effective_agent_forwarding_config(&config);
     let agent_stored_key_revision = current_agent_stored_key_revision(&config);
+    // Each connection owns a runtime, including connections shared by several tabs.
+    // A CPU-sized pool per connection multiplies idle threads on larger machines.
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .thread_name("nyaterm-ssh-multiplex")
             .build()
@@ -453,6 +458,7 @@ pub(crate) fn ssh_client_config(
             _ => russh::client::KeepaliveMode::Compatible,
         },
         preferred,
+        allow_short_rsa_host_keys: config.allow_short_rsa_host_keys,
         ..Default::default()
     }))
 }
@@ -483,7 +489,7 @@ pub(crate) fn open_authenticated_ssh_handle_with_forwarded_tx(
 pub(crate) fn open_authenticated_ssh_handle_with_channel_senders(
     config: &SshSessionConfig,
     forwarded_tcpip_tx: Option<tokio_mpsc::UnboundedSender<ForwardedTcpIpChannel>>,
-    x11_tx: Option<tokio_mpsc::UnboundedSender<X11ChannelOpen>>,
+    x11_tx: Option<tokio_mpsc::Sender<X11ChannelOpen>>,
     shell_environment: Arc<ShellEnvironmentCache>,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<SshHandleChain>> + Send + '_>> {
     let forwarded_tcpip = forwarded_tcpip_tx.map(|tx| {
@@ -569,6 +575,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
         )
         .await
         .map_err(|_| anyhow::anyhow!("SSH ProxyJump direct-tcpip open timed out"))??;
+        let transport_started = Instant::now();
         let mut handle = tokio::time::timeout(
             Duration::from_secs(30),
             client::connect_stream(
@@ -589,6 +596,16 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
         )
         .await
         .map_err(|_| anyhow::anyhow!("SSH ProxyJump target connection timed out"))??;
+        tracing::debug!(
+            stage = "transport",
+            host = %config.host,
+            port = config.port,
+            profile = ?config.profile,
+            via_jump = true,
+            elapsed_ms = transport_started.elapsed().as_millis(),
+            "SSH ProxyJump transport established"
+        );
+        let auth_started = Instant::now();
         authenticate_ssh(
             &mut handle,
             config,
@@ -598,6 +615,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
         .await?;
         tracing::debug!(
             stage = "authentication",
+            elapsed_ms = auth_started.elapsed().as_millis(),
             host = %config.host,
             port = config.port,
             profile = ?config.profile,
@@ -608,8 +626,9 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
         return Ok((handle, jump_handles));
     }
 
-    let mut handle = tokio::time::timeout(
-        Duration::from_secs(30),
+    let transport_started = Instant::now();
+    let mut handle = timeouts::connect_with_timeout(
+        config,
         connect_ssh_transport(
             config,
             forwarded_tcpip.clone(),
@@ -617,12 +636,22 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
             Arc::clone(&shell_environment),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("SSH connection timed out"))??;
+    .await?;
+    tracing::debug!(
+        stage = "transport",
+        elapsed_ms = transport_started.elapsed().as_millis(),
+        host = %config.host,
+        port = config.port,
+        profile = ?config.profile,
+        via_jump = false,
+        "SSH transport established"
+    );
 
+    let auth_started = Instant::now();
     authenticate_ssh(&mut handle, config, agent_attempt, shell_environment).await?;
     tracing::debug!(
         stage = "authentication",
+        elapsed_ms = auth_started.elapsed().as_millis(),
         host = %config.host,
         port = config.port,
         profile = ?config.profile,
@@ -844,7 +873,33 @@ impl client::Handler for SshClientHandler {
                 .fingerprint(Default::default())
                 .to_string(),
         };
-        match verifier.verify(&host_key) {
+        // `verify` performs blocking Store I/O (std sync_channel recv). Running
+        // it inline would stall one of this runtime's two Tokio workers for the
+        // whole Store round-trip, which can include a maintenance/compaction
+        // window. Move it to the blocking pool and time it so the cost is
+        // visible in logs instead of being silently attributed to the KEX.
+        let verifier = Arc::clone(verifier);
+        let verify_started = Instant::now();
+        let decision = match tokio::task::spawn_blocking(move || verifier.verify(&host_key)).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                tracing::warn!(
+                    host = %self.host,
+                    panicked = error.is_panic(),
+                    cancelled = error.is_cancelled(),
+                    "SSH host key verification task failed"
+                );
+                return Ok(false);
+            }
+        };
+        tracing::debug!(
+            stage = "host_key_verification",
+            elapsed_ms = verify_started.elapsed().as_millis(),
+            host = %self.host,
+            port = self.port,
+            "SSH host key verification finished (including prompt wait)"
+        );
+        match decision {
             Ok(SshHostKeyDecision::Accept) => Ok(true),
             Ok(SshHostKeyDecision::Reject(_)) | Err(_) => Ok(false),
         }
@@ -926,7 +981,7 @@ impl client::Handler for SshClientHandler {
         };
         drop(registration);
         if tx
-            .send(X11ChannelOpen {
+            .try_send(X11ChannelOpen {
                 channel,
                 originator_address: originator_address.to_string(),
                 originator_port,
@@ -1048,3 +1103,6 @@ pub(crate) fn ssh_host_identifier(host: &str, port: u16) -> String {
         format!("[{host}]:{port}")
     }
 }
+
+#[cfg(test)]
+mod tests;

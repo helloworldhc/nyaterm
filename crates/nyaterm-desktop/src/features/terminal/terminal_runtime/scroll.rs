@@ -258,7 +258,7 @@ impl NyaTermApp {
         self.terminal
             .view
             .frame_pipeline
-            .note_command_input(session_id.to_owned(), None);
+            .reset_command_navigation(session_id.to_owned());
         self.terminal.view.frame_pipeline.arm_event_wakes();
     }
 
@@ -772,6 +772,9 @@ impl NyaTermApp {
     }
 
     fn mark_terminal_user_scroll_activity(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.session.active_id() == Some(session_id) {
+            self.terminal.search.initial_anchor = None;
+        }
         if session_id.is_empty() {
             return;
         }
@@ -927,7 +930,7 @@ impl NyaTermApp {
         &self,
         session_id: &str,
     ) -> bool {
-        if session_id.is_empty() {
+        if session_id.is_empty() || self.terminal.local_mode.is_active_for(Some(session_id)) {
             return true;
         }
         let protocol = self.terminal_protocol_state_for_session(session_id);
@@ -943,6 +946,8 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         self.shell.clear_terminal_file_drop_hover();
+        // Hide the drop overlay while protocol file validation runs in the background.
+        cx.notify();
         if session_id.is_empty() || paths.is_empty() {
             cx.notify();
             return;
@@ -959,82 +964,100 @@ impl NyaTermApp {
             .into_iter()
             .find(|s| s.id == session_id)
             .map(|s| s.kind);
-        let path_strings: Vec<String> = paths
-            .iter()
-            .filter_map(|p| {
-                if p.is_dir() {
-                    None
-                } else {
-                    Some(p.display().to_string())
-                }
-            })
-            .collect();
-        let has_dirs = paths.iter().any(|p| p.is_dir());
         match kind {
             Some(SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen) => {
                 self.shell
                     .set_status(rust_i18n::t!("android.uploadUsingBrowser").into_owned());
                 cx.notify();
             }
-            Some(SessionKind::LocalPty) | None => {
-                if path_strings.is_empty() {
-                    self.shell
-                        .set_status("folders cannot be dropped into a local terminal".to_string());
-                    cx.notify();
-                    return;
-                }
+            None => {}
+            Some(SessionKind::LocalPty) => {
+                let path_strings: Vec<String> = paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
                 // Activate target session if needed.
                 if self.session.active_id() != Some(session_id.as_str()) {
                     self.activate_session_id_with_surface_sync(&session_id, cx);
                 }
                 let text = nyaterm_core::format_local_terminal_drop_input(&path_strings);
                 if self.send_terminal_paste_input_to_session(session_id, &text, cx) {
-                    self.shell.set_status(format!(
-                        "inserted {} path(s) into terminal",
-                        path_strings.len()
-                    ));
-                    cx.notify();
-                }
-            }
-            Some(SessionKind::Serial) => {
-                if has_dirs {
-                    self.shell
-                        .set_status(t!("terminalCtx.serialFoldersUnsupported").to_string());
-                    cx.notify();
-                    return;
-                }
-                let files = path_strings
-                    .into_iter()
-                    .map(std::path::PathBuf::from)
-                    .collect();
-                self.open_serial_upload_protocol_dialog(session_id, files, window, cx);
-            }
-            Some(SessionKind::Ssh | SessionKind::Telnet | SessionKind::RawTcp) => {
-                if has_dirs {
                     self.shell.set_status(
-                        "folders cannot be uploaded via ZMODEM; use the remote file browser"
-                            .to_string(),
+                        t!("terminal.dropPathsInserted", count = path_strings.len()).to_string(),
                     );
                     cx.notify();
-                    return;
                 }
-                if path_strings.is_empty() {
-                    cx.notify();
-                    return;
-                }
-                let files: Vec<std::path::PathBuf> = path_strings
-                    .into_iter()
-                    .map(std::path::PathBuf::from)
-                    .collect();
-                self.start_zmodem_upload(session_id, files, cx);
             }
-            Some(SessionKind::Rdp | SessionKind::Vnc) => {
+            Some(
+                SessionKind::Serial | SessionKind::Ssh | SessionKind::Telnet | SessionKind::RawTcp,
+            ) => {
+                self.probe_terminal_drop_files(
+                    session_id,
+                    paths,
+                    kind == Some(SessionKind::Serial),
+                    window,
+                    cx,
+                );
+            }
+            Some(SessionKind::Et) => {
+                self.shell.set_status(t!("et.terminal").to_string());
+                cx.notify();
+            }
+            Some(SessionKind::Mosh) => {
+                self.shell.set_status(t!("mosh.terminal").to_string());
+                cx.notify();
+            }
+            Some(SessionKind::Ftp) => {
+                self.shell
+                    .set_status("use the FTP file browser to upload files".to_string());
+                cx.notify();
+            }
+            Some(SessionKind::Rdp | SessionKind::Vnc | SessionKind::Spice) => {
                 self.shell.set_status(
                     "file drop is not supported for remote desktop sessions".to_string(),
                 );
                 cx.notify();
             }
         }
+    }
+
+    fn probe_terminal_drop_files(
+        &mut self,
+        session_id: String,
+        paths: Vec<std::path::PathBuf>,
+        serial: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(instance) = self.session.input_instance(&session_id) else {
+            return;
+        };
+        let scheduler = self.blocking_jobs.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = crate::features::runtime_jobs::await_blocking_result(
+                scheduler.submit_task("terminal-drop-files", move |_| {
+                    validate_terminal_drop_files(&paths, serial)?;
+                    Ok::<_, String>(paths)
+                }),
+            )
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.session.input_instance(&session_id) != Some(instance) {
+                    return;
+                }
+                match result {
+                    Ok(paths) if serial => {
+                        this.open_serial_upload_protocol_dialog(session_id, paths, window, cx)
+                    }
+                    Ok(paths) => this.start_zmodem_upload(session_id, paths, cx),
+                    Err(error) => {
+                        this.shell.set_status(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(in crate::features) fn set_terminal_file_drop_hover(
@@ -1753,8 +1776,29 @@ impl NyaTermApp {
     }
 }
 
+/// Runs only on the blocking executor; retain native paths for protocol upload.
+fn validate_terminal_drop_files(paths: &[std::path::PathBuf], serial: bool) -> Result<(), String> {
+    for path in paths {
+        let metadata =
+            std::fs::metadata(path).map_err(|_| t!("terminal.dropProbeFailed").to_string())?;
+        if metadata.is_dir() {
+            return Err(t!(if serial {
+                "terminalCtx.serialFoldersUnsupported"
+            } else {
+                "terminal.dropFoldersZmodemOnly"
+            })
+            .to_string());
+        }
+        if !metadata.is_file() {
+            return Err(t!("terminal.dropProbeFailed").to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use gpui::{AppContext as _, Bounds, TestAppContext, point, px, size};
@@ -1794,6 +1838,29 @@ mod tests {
             TerminalViewportInsets::symmetric(padding),
             gutter_width,
         )
+    }
+
+    #[test]
+    fn upload_drop_probe_accepts_native_file_paths_and_rejects_directories_and_missing_files() {
+        let dir = nyaterm_core::test_support::TestTempDir::new("nyaterm-terminal-drop-probe");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let file = dir.path().join("file 猫 with space.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        for serial in [false, true] {
+            assert!(
+                super::validate_terminal_drop_files(std::slice::from_ref(&file), serial).is_ok()
+            );
+            assert!(
+                super::validate_terminal_drop_files(
+                    &[file.clone(), dir.path().to_path_buf()],
+                    serial
+                )
+                .is_err()
+            );
+            assert!(
+                super::validate_terminal_drop_files(&[dir.path().join("missing")], serial).is_err()
+            );
+        }
     }
 
     #[test]
@@ -2179,6 +2246,91 @@ mod tests {
             overlays: cx.new(|_| OverlayStore::default()),
         };
         cx.new(|cx| NyaTermApp::new(runtime, stores, cx))
+    }
+
+    #[test]
+    fn gutter_resizes_only_for_new_numeric_width_or_explicit_timestamp_format_changes() {
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = app_for_resize(&mut cx);
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(3000.)));
+
+        cx.update_entity(&app, |app, _| {
+            app.terminal.layout.cell_metrics = Some((8.0, 20.0));
+            if !app.settings.summary().terminal_show_line_numbers {
+                app.settings.toggle_terminal_line_numbers();
+            }
+            if !app.settings.summary().terminal_show_timestamps {
+                app.settings.toggle_terminal_timestamps();
+            }
+            app.settings
+                .set_terminal_timestamp_format("HH:mm:ss".into());
+            app.terminal
+                .seed_session_view("gutter".into(), String::new(), "UTF-8");
+            app.session.select_active_session("gutter");
+            app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds);
+
+            let view = app.terminal.view.views.get_mut("gutter").unwrap();
+            assert!(view.screen.rows() >= 100);
+            view.screen.advance(b"x\r\n".repeat(9).as_slice());
+            view.apply_terminal_live_snapshot_frame(Arc::new(view.screen.snapshot()), None, 1);
+            assert_eq!(view.max_line_number_digits, 2);
+            let compact =
+                app.terminal_resize_geometry_for_bounds_for_session(bounds, Some("gutter"));
+            let compact_gutter = app.terminal_gutter_width_px_for_session(Some("gutter"));
+            assert!(!app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds));
+
+            let view = app.terminal.view.views.get_mut("gutter").unwrap();
+            view.screen.advance(b"x\r\n".repeat(53).as_slice());
+            let snapshot = view.screen.snapshot();
+            assert_eq!(snapshot.row(62).unwrap().display_line_number, Some(63));
+            view.apply_terminal_live_snapshot_frame(Arc::new(snapshot), None, 2);
+            assert_eq!(view.max_line_number_digits, 2);
+            assert_eq!(
+                app.terminal_gutter_width_px_for_session(Some("gutter")),
+                compact_gutter
+            );
+            assert_eq!(
+                app.terminal_resize_geometry_for_bounds_for_session(bounds, Some("gutter")),
+                compact
+            );
+            assert!(!app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds));
+
+            let view = app.terminal.view.views.get_mut("gutter").unwrap();
+            view.screen.advance(b"x\r\n".repeat(37).as_slice());
+            view.apply_terminal_live_snapshot_frame(Arc::new(view.screen.snapshot()), None, 3);
+            assert_eq!(view.max_line_number_digits, 3);
+            let expanded =
+                app.terminal_resize_geometry_for_bounds_for_session(bounds, Some("gutter"));
+            assert!(expanded.pixel_width < compact.pixel_width);
+            assert!(app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds));
+            assert!(!app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds));
+
+            let view = app.terminal.view.views.get_mut("gutter").unwrap();
+            view.screen.clear_except_input();
+            let snapshot = view.screen.snapshot();
+            view.clear_presentation_except_input(4, &snapshot);
+            view.apply_terminal_live_snapshot_frame(Arc::new(snapshot), None, 4);
+            assert_eq!(
+                app.terminal_resize_geometry_for_bounds_for_session(bounds, Some("gutter")),
+                expanded
+            );
+            assert!(!app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds));
+
+            app.terminal
+                .seed_session_view("new".into(), String::new(), "UTF-8");
+            assert_eq!(
+                app.terminal_gutter_width_px_for_session(Some("new")),
+                compact_gutter
+            );
+
+            app.settings
+                .set_terminal_timestamp_format("HH:mm:ss.SSS".into());
+            let changed_format =
+                app.terminal_resize_geometry_for_bounds_for_session(bounds, Some("gutter"));
+            assert!(changed_format.pixel_width < expanded.pixel_width);
+            assert!(app.remember_terminal_surface_bounds_for_session(Some("gutter"), bounds));
+        });
     }
 
     #[test]

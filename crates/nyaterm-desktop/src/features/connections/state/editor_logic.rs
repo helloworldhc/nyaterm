@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use nyaterm_remote_desktop::{RDP_ALL_DRIVES, parse_rdp_drive_letters};
 use nyaterm_ui::ChildWindowSlot;
 
 use super::super::connection_runtime::ConnectionEditorToggle;
@@ -7,7 +8,7 @@ use super::password::STORED_PASSWORD_PLACEHOLDER;
 use crate::models::{
     ConnectionEditorField, ConnectionEditorPasswordSource, ConnectionEditorSelect,
     ConnectionEditorSshAlgorithmTab, ConnectionEditorState, ConnectionGroupEditorState,
-    ConnectionKindTab, ConnectionPasswordEdit,
+    ConnectionKindTab, ConnectionPasswordEdit, local_drive_letters,
 };
 
 pub(super) fn clear_connection_editor_runtime_state(
@@ -157,6 +158,37 @@ pub(super) fn set_connection_editor_select_value(
                 },
             };
         }
+        ConnectionEditorSelect::FtpPassiveMode => {
+            editor.ftp_passive_mode = value.unwrap_or_else(|| "auto".to_string());
+        }
+        ConnectionEditorSelect::BrowserOpenMode => {
+            // The draft holds the stored string, not the parsed enum, so a value
+            // written by a newer build survives unless the user picks another.
+            editor.browser_open_mode = value
+                .unwrap_or_else(|| nyaterm_core::browser::BrowserOpenMode::STORED_AUTO.to_string());
+        }
+        ConnectionEditorSelect::FtpFilenameEncodingMode => {
+            editor.ftp_filename_encoding_mode = value.unwrap_or_else(|| "auto".to_string());
+        }
+        ConnectionEditorSelect::FtpFilenameEncoding => {
+            editor.ftp_filename_encoding = value.unwrap_or_else(|| "UTF-8".to_string());
+        }
+        ConnectionEditorSelect::FtpSecurityMode => {
+            let mode = value
+                .unwrap_or_else(|| "none".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            let port = editor.port.trim().to_string();
+            if mode == "implicit" && (port.is_empty() || port == "21") {
+                editor.port = "990".to_string();
+            } else if mode != "implicit" && port == "990" {
+                editor.port = "21".to_string();
+            }
+            editor.ftp_security_mode = mode;
+        }
+        ConnectionEditorSelect::FtpTlsVersion => {
+            editor.ftp_tls_version = value.unwrap_or_else(|| "auto".to_string());
+        }
         ConnectionEditorSelect::Group => {
             editor.group_id = value;
             editor.new_group_name.clear();
@@ -167,7 +199,10 @@ pub(super) fn set_connection_editor_select_value(
         ConnectionEditorSelect::SavedPassword => {
             if matches!(
                 editor.kind,
-                ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                ConnectionKindTab::Et
+                    | ConnectionKindTab::Mosh
+                    | ConnectionKindTab::Ssh
+                    | ConnectionKindTab::Telnet
             ) {
                 editor.account_id = value;
                 editor.password_id = None;
@@ -209,7 +244,13 @@ pub(super) fn set_connection_editor_select_value(
         }
         ConnectionEditorSelect::SshAlgorithmMode => {
             let mode = value.unwrap_or_else(|| "compatible".to_string());
-            if mode == "custom" {
+            if mode == "gm" {
+                let preset = &nyaterm_transport::supported_ssh_algorithms().gm;
+                editor.ssh_algorithm_kex.clone_from(&preset.kex);
+                editor.ssh_algorithm_ciphers.clone_from(&preset.ciphers);
+                editor.ssh_algorithm_macs.clone_from(&preset.macs);
+                editor.ssh_algorithm_host_keys.clone_from(&preset.host_keys);
+            } else if mode == "custom" {
                 let defaults = &nyaterm_transport::supported_ssh_algorithms().compatible;
                 if editor.ssh_algorithm_kex.is_empty() {
                     editor.ssh_algorithm_kex.clone_from(&defaults.kex);
@@ -231,7 +272,8 @@ pub(super) fn set_connection_editor_select_value(
                 editor.ssh_algorithm_macs.clear();
                 editor.ssh_algorithm_host_keys.clear();
             }
-            editor.ssh_algorithm_mode = mode;
+            // "gm" is an editor action, never a persisted algorithm mode.
+            editor.ssh_algorithm_mode = if mode == "gm" { "custom".into() } else { mode };
         }
         ConnectionEditorSelect::SshProfile => {
             editor.ssh_profile = match value.as_deref() {
@@ -266,6 +308,9 @@ pub(super) fn set_connection_editor_select_value(
         }
         ConnectionEditorSelect::RdpDisplayMode => {
             editor.rdp_display.mode = value.unwrap_or_else(|| "fit-window".to_string());
+        }
+        ConnectionEditorSelect::RdpAudio => {
+            editor.rdp_redirection.audio = value.unwrap_or_else(|| "no_audio".to_string());
         }
         ConnectionEditorSelect::VncSecurityMode => {
             editor.vnc_security.mode = value.unwrap_or_else(|| "auto".to_string());
@@ -588,10 +633,32 @@ pub(super) fn toggle_connection_editor_agent_allowlist_fingerprint(
     let Some(editor) = draft.as_mut() else {
         return false;
     };
-    let nyaterm_core::SshAgentForwardingPolicy::Allowlist { fingerprints } =
-        &mut editor.agent_forwarding_config.policy
-    else {
-        return false;
+    let limit = match editor.agent_picker_purpose {
+        crate::models::connections::AgentIdentityPickerPurpose::Authentication => {
+            nyaterm_core::models::connection::agent_auth::MAX_SSH_AGENT_AUTH_IDENTITIES
+        }
+        crate::models::connections::AgentIdentityPickerPurpose::Forwarding => {
+            nyaterm_core::MAX_SSH_AGENT_FORWARDING_IDENTITIES
+        }
+    };
+    let fingerprints = match editor.agent_picker_purpose {
+        crate::models::connections::AgentIdentityPickerPurpose::Authentication => {
+            let nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy::Allowlist {
+                fingerprints,
+            } = &mut editor.agent_auth_policy
+            else {
+                return false;
+            };
+            fingerprints
+        }
+        crate::models::connections::AgentIdentityPickerPurpose::Forwarding => {
+            let nyaterm_core::SshAgentForwardingPolicy::Allowlist { fingerprints } =
+                &mut editor.agent_forwarding_config.policy
+            else {
+                return false;
+            };
+            fingerprints
+        }
     };
     let fingerprint = fingerprint.trim();
     if fingerprint.is_empty() {
@@ -599,7 +666,7 @@ pub(super) fn toggle_connection_editor_agent_allowlist_fingerprint(
     }
     if let Some(index) = fingerprints.iter().position(|value| value == fingerprint) {
         fingerprints.remove(index);
-    } else if fingerprints.len() < nyaterm_core::MAX_SSH_AGENT_FORWARDING_IDENTITIES {
+    } else if fingerprints.len() < limit {
         fingerprints.push(fingerprint.to_string());
     } else {
         return false;
@@ -630,7 +697,7 @@ pub(super) fn set_connection_editor_kind(
         editor.focused_field = ConnectionEditorField::Name;
     }
     editor.port = match kind {
-        ConnectionKindTab::Ssh => {
+        ConnectionKindTab::Et | ConnectionKindTab::Mosh | ConnectionKindTab::Ssh => {
             if editor.port.trim().is_empty() || editor.port == "23" {
                 "22".to_string()
             } else {
@@ -644,6 +711,18 @@ pub(super) fn set_connection_editor_kind(
                 editor.port.clone()
             }
         }
+        ConnectionKindTab::Ftp => {
+            if editor.port.trim().is_empty()
+                || editor.port == "22"
+                || editor.port == "23"
+                || editor.port == "3389"
+                || editor.port == "5900"
+            {
+                "21".to_string()
+            } else {
+                editor.port.clone()
+            }
+        }
         ConnectionKindTab::Rdp => {
             if editor.port.trim().is_empty() || editor.port == "22" || editor.port == "23" {
                 "3389".to_string()
@@ -652,6 +731,7 @@ pub(super) fn set_connection_editor_kind(
             }
         }
         ConnectionKindTab::Adb => "5555".to_string(),
+        ConnectionKindTab::Spice => "5901".to_string(),
         ConnectionKindTab::Vnc => {
             if editor.port.trim().is_empty()
                 || editor.port == "22"
@@ -724,6 +804,9 @@ pub(super) fn toggle_connection_editor_flag(
         ConnectionEditorToggle::DynamicTabTitle => {
             editor.dynamic_tab_title = !editor.dynamic_tab_title;
         }
+        ConnectionEditorToggle::AllowShortRsaHostKeys => {
+            editor.allow_short_rsa_host_keys = !editor.allow_short_rsa_host_keys;
+        }
         ConnectionEditorToggle::SshCompatibilityMode => {
             editor.ssh_compatibility_mode = !editor.ssh_compatibility_mode;
         }
@@ -767,8 +850,12 @@ pub(super) fn toggle_connection_editor_flag(
         ConnectionEditorToggle::SftpCompatibilityMode => {
             editor.sftp_compatibility_mode = !editor.sftp_compatibility_mode;
         }
+        ConnectionEditorToggle::FtpAsciiMode => editor.ftp_ascii_mode = !editor.ftp_ascii_mode,
         ConnectionEditorToggle::RawTcp => {
             editor.raw_tcp_cli = !editor.raw_tcp_cli;
+        }
+        ConnectionEditorToggle::BrowserAllowInvalidCertificates => {
+            editor.browser_allow_invalid_certificates = !editor.browser_allow_invalid_certificates;
         }
         ConnectionEditorToggle::LocalEcho => editor.local_echo = !editor.local_echo,
         ConnectionEditorToggle::LocalLineEdit => {
@@ -803,8 +890,75 @@ pub(super) fn toggle_connection_editor_flag(
             editor.rdp_security.administrative_session =
                 !editor.rdp_security.administrative_session;
         }
+        ConnectionEditorToggle::RdpRedirectDrives => {
+            editor.rdp_redirection.drives = !editor.rdp_redirection.drives;
+        }
+        ConnectionEditorToggle::RdpCustomDriveToggled => {
+            // Checking the box seeds a usable default path; unchecking clears
+            // it so the share is not announced. An empty string is the single
+            // source of truth for "custom directory disabled".
+            editor.rdp_redirection.custom_drive_path =
+                if editor.rdp_redirection.custom_drive_path.trim().is_empty() {
+                    dirs::home_dir()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+        }
+        ConnectionEditorToggle::RdpRedirectDriveLetter(letter) => {
+            // Toggle within the drives the editor actually shows. Expanding a
+            // wildcard to all 26 letters would advertise drives absent on this
+            // machine, which appear as inaccessible in the remote session.
+            let available = local_drive_letters();
+            let mut selected: Vec<char> =
+                if editor.rdp_redirection.drive_letters.trim() == RDP_ALL_DRIVES {
+                    available.clone()
+                } else {
+                    parse_rdp_drive_letters(&editor.rdp_redirection.drive_letters)
+                        .into_iter()
+                        .filter(|value| available.contains(value))
+                        .collect()
+                };
+            if let Some(index) = selected.iter().position(|value| *value == letter) {
+                selected.remove(index);
+            } else {
+                selected.push(letter);
+                selected.sort_unstable();
+            }
+            editor.rdp_redirection.drive_letters = if !selected.is_empty() && selected == available
+            {
+                RDP_ALL_DRIVES.to_string()
+            } else {
+                selected.into_iter().collect()
+            };
+        }
+        ConnectionEditorToggle::RdpRedirectPrinters => {
+            editor.rdp_redirection.printers = !editor.rdp_redirection.printers;
+        }
+        ConnectionEditorToggle::RdpRedirectPorts => {
+            editor.rdp_redirection.ports = !editor.rdp_redirection.ports;
+        }
+        ConnectionEditorToggle::RdpRedirectSmartcards => {
+            editor.rdp_redirection.smartcards = !editor.rdp_redirection.smartcards;
+        }
+        ConnectionEditorToggle::RdpRedirectMicrophone => {
+            editor.rdp_redirection.microphone = !editor.rdp_redirection.microphone;
+        }
+        ConnectionEditorToggle::RdpRedirectClipboard => {
+            editor.rdp_redirection.clipboard = !editor.rdp_redirection.clipboard;
+            // Keep the legacy mode field in sync so the built-in helper sees it.
+            editor.rdp_clipboard.mode = if editor.rdp_redirection.clipboard {
+                "text-and-files".to_string()
+            } else {
+                "disabled".to_string()
+            };
+        }
         ConnectionEditorToggle::RdpReconnect => {
             editor.rdp_reconnect.enabled = !editor.rdp_reconnect.enabled;
+        }
+        ConnectionEditorToggle::RdpGraphicsPipeline => {
+            editor.rdp_display.graphics_pipeline = !editor.rdp_display.graphics_pipeline;
         }
         ConnectionEditorToggle::RdpDisplayWallpaper => {
             editor.rdp_display.display_wallpaper = !editor.rdp_display.display_wallpaper;
@@ -835,6 +989,39 @@ pub(super) fn toggle_connection_editor_flag(
         ConnectionEditorToggle::RdpCursorBlinking => {
             editor.rdp_display.disable_cursor_blinking =
                 !editor.rdp_display.disable_cursor_blinking;
+        }
+        ConnectionEditorToggle::SpiceRequireTls => {
+            editor.spice.settings.security.require_tls = !editor.spice.settings.security.require_tls
+        }
+        ConnectionEditorToggle::SpiceDynamicResolution => {
+            editor.spice.settings.dynamic_resolution = !editor.spice.settings.dynamic_resolution
+        }
+        ConnectionEditorToggle::SpiceFitWindow => {
+            editor.spice.settings.fit_window = !editor.spice.settings.fit_window
+        }
+        ConnectionEditorToggle::SpiceViewOnly => {
+            editor.spice.settings.view_only = !editor.spice.settings.view_only
+        }
+        ConnectionEditorToggle::SpiceAudio => {
+            editor.spice.settings.audio_playback = !editor.spice.settings.audio_playback
+        }
+        ConnectionEditorToggle::SpiceFileTransfer => {
+            editor.spice.settings.file_transfer = !editor.spice.settings.file_transfer
+        }
+        ConnectionEditorToggle::SpiceClipboardToGuest
+        | ConnectionEditorToggle::SpiceClipboardFromGuest => {
+            use nyaterm_core::spice::settings::SpiceClipboardMode;
+            let current = editor.spice.settings.clipboard;
+            let send =
+                current.can_send() ^ matches!(flag, ConnectionEditorToggle::SpiceClipboardToGuest);
+            let receive = current.can_receive()
+                ^ matches!(flag, ConnectionEditorToggle::SpiceClipboardFromGuest);
+            editor.spice.settings.clipboard = match (send, receive) {
+                (true, true) => SpiceClipboardMode::Bidirectional,
+                (true, false) => SpiceClipboardMode::ToGuest,
+                (false, true) => SpiceClipboardMode::FromGuest,
+                (false, false) => SpiceClipboardMode::Disabled,
+            };
         }
         ConnectionEditorToggle::VncClipboard => {
             editor.vnc_clipboard.enabled = !editor.vnc_clipboard.enabled;
@@ -930,6 +1117,19 @@ pub(super) fn apply_connection_editor_working_dir(
     true
 }
 
+pub(super) fn apply_connection_editor_custom_drive_path(
+    draft: &mut Option<ConnectionEditorState>,
+    path: String,
+) -> bool {
+    let Some(editor) = draft.as_mut() else {
+        return false;
+    };
+    editor.rdp_redirection.custom_drive_path = path;
+    editor.error = None;
+    editor.field_errors.clear();
+    true
+}
+
 pub(super) fn set_connection_group_editor_error(
     draft: &mut Option<ConnectionGroupEditorState>,
     error: String,
@@ -963,6 +1163,48 @@ pub(super) fn editor_field_seeds(
     use ConnectionEditorPlaceholder::{Empty, I18n, Literal};
 
     vec![
+        (
+            ConnectionEditorField::EtServerPath,
+            draft.et.server_path.clone(),
+            false,
+            Literal("etterminal"),
+        ),
+        (
+            ConnectionEditorField::EtTcpHost,
+            draft.et.tcp_host.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::EtTcpPort,
+            draft.et.tcp_port.clone(),
+            false,
+            Literal("2022"),
+        ),
+        (
+            ConnectionEditorField::MoshServerPath,
+            draft.mosh.server_path.clone(),
+            false,
+            Literal("mosh-server"),
+        ),
+        (
+            ConnectionEditorField::MoshUdpHost,
+            draft.mosh.udp_host.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::MoshPortStart,
+            draft.mosh.port_start.clone(),
+            false,
+            Literal("60000"),
+        ),
+        (
+            ConnectionEditorField::MoshPortEnd,
+            draft.mosh.port_end.clone(),
+            false,
+            Literal("61000"),
+        ),
         (
             ConnectionEditorField::AndroidMaxSize,
             draft.android_screen.max_size.to_string(),
@@ -1016,10 +1258,34 @@ pub(super) fn editor_field_seeds(
             Literal("192.168.1.100"),
         ),
         (
+            ConnectionEditorField::BrowserUrl,
+            draft.browser_url.clone(),
+            false,
+            Literal("https://192.168.1.1"),
+        ),
+        (
             ConnectionEditorField::Port,
             draft.port.clone(),
             false,
             Empty,
+        ),
+        (
+            ConnectionEditorField::FtpInitialDirectory,
+            draft.ftp_initial_directory.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::FtpLocalInitialDirectory,
+            draft.ftp_local_initial_directory.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::FtpConnectTimeout,
+            draft.ftp_connect_timeout_ms.clone(),
+            false,
+            Literal("15000"),
         ),
         (
             ConnectionEditorField::Username,
@@ -1179,8 +1445,58 @@ pub(super) fn editor_field_seeds(
             Empty,
         ),
         (
+            ConnectionEditorField::RdpCustomDrivePath,
+            // Linux/macOS have no letters: show the directory that will
+            // actually be mapped, defaulting to home for legacy sessions.
+            if draft.rdp_redirection.custom_drive_path.trim().is_empty() && !cfg!(windows) {
+                dirs::home_dir()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                draft.rdp_redirection.custom_drive_path.clone()
+            },
+            false,
+            I18n("dialog.rdpCustomDrivePlaceholder"),
+        ),
+        (
             ConnectionEditorField::RdpReconnectAttempts,
             draft.rdp_reconnect.max_attempts.to_string(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::SpiceTcpPort,
+            draft.spice.tcp_port.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::SpiceTlsPort,
+            draft.spice.tls_port.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::SpiceProxy,
+            draft.spice.proxy.clone(),
+            false,
+            Empty,
+        ),
+        (
+            ConnectionEditorField::SpiceCaPem,
+            draft.spice.ca_pem.clone(),
+            false,
+            I18n("spice.caPemPlaceholder"),
+        ),
+        (
+            ConnectionEditorField::SpiceCertificateSubject,
+            draft.spice.certificate_subject.clone(),
+            false,
+            I18n("spice.certificateSubjectPlaceholder"),
+        ),
+        (
+            ConnectionEditorField::SpiceReconnectAttempts,
+            draft.spice.reconnect_attempts.clone(),
             false,
             Empty,
         ),
@@ -1291,7 +1607,17 @@ pub(super) fn set_connection_editor_field_text(
         ConnectionEditorField::NewTag => draft.new_tag = text,
         ConnectionEditorField::Description => draft.description = text,
         ConnectionEditorField::NewGroupName => draft.new_group_name = text,
+        ConnectionEditorField::EtServerPath => draft.et.server_path = text,
+        ConnectionEditorField::EtTcpHost => draft.et.tcp_host = text,
+        ConnectionEditorField::EtTcpPort => draft.et.tcp_port = text,
+        ConnectionEditorField::MoshServerPath => draft.mosh.server_path = text,
+        ConnectionEditorField::MoshUdpHost => draft.mosh.udp_host = text,
+        ConnectionEditorField::MoshPortStart => draft.mosh.port_start = text,
+        ConnectionEditorField::MoshPortEnd => draft.mosh.port_end = text,
         ConnectionEditorField::Host => draft.host = text,
+        // Stored exactly as typed; normalization happens on save, so the user's
+        // spelling is not rewritten under the cursor.
+        ConnectionEditorField::BrowserUrl => draft.browser_url = text,
         ConnectionEditorField::Port => draft.port = text,
         ConnectionEditorField::Username => {
             let changed = draft.username != text;
@@ -1300,12 +1626,21 @@ pub(super) fn set_connection_editor_field_text(
                 && draft.account_id.is_some()
                 && matches!(
                     draft.kind,
-                    ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                    ConnectionKindTab::Et
+                        | ConnectionKindTab::Mosh
+                        | ConnectionKindTab::Ssh
+                        | ConnectionKindTab::Telnet
+                        | ConnectionKindTab::Ftp
                 )
             {
                 draft.username_source = nyaterm_core::ConnectionUsernameSource::Connection;
             }
         }
+        ConnectionEditorField::FtpInitialDirectory => draft.ftp_initial_directory = text,
+        ConnectionEditorField::FtpLocalInitialDirectory => {
+            draft.ftp_local_initial_directory = text;
+        }
+        ConnectionEditorField::FtpConnectTimeout => draft.ftp_connect_timeout_ms = text,
         ConnectionEditorField::AgentEnvironmentVariable => {
             draft.agent_endpoint = nyaterm_core::SshAgentEndpoint::Environment { variable: text };
         }
@@ -1400,11 +1735,20 @@ pub(super) fn set_connection_editor_field_text(
                 draft.rdp_display.height = value;
             }
         }
+        ConnectionEditorField::RdpCustomDrivePath => {
+            draft.rdp_redirection.custom_drive_path = text;
+        }
         ConnectionEditorField::RdpReconnectAttempts => {
             if let Ok(value) = text.parse() {
                 draft.rdp_reconnect.max_attempts = value;
             }
         }
+        ConnectionEditorField::SpiceTcpPort => draft.spice.tcp_port = text,
+        ConnectionEditorField::SpiceTlsPort => draft.spice.tls_port = text,
+        ConnectionEditorField::SpiceProxy => draft.spice.proxy = text,
+        ConnectionEditorField::SpiceCaPem => draft.spice.ca_pem = text,
+        ConnectionEditorField::SpiceCertificateSubject => draft.spice.certificate_subject = text,
+        ConnectionEditorField::SpiceReconnectAttempts => draft.spice.reconnect_attempts = text,
         ConnectionEditorField::VncReconnectAttempts => {
             if let Ok(value) = text.parse() {
                 draft.vnc_reconnect.max_attempts = value;

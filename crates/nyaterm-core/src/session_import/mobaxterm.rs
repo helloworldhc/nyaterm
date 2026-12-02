@@ -4,7 +4,8 @@ use std::path::Path;
 use crate::{
     AiExecutionProfile, ConnectionAuth, ConnectionPasswordSource, ConnectionType,
     ConnectionUsernameSource, RdpClipboardSettings, RdpDisplaySettings, RdpReconnectSettings,
-    RdpSecuritySettings, SavedPassword, SecretString, SerialConnectPrompt, SerialFlowControl,
+    RdpRedirectionSettings, RdpSecuritySettings, SavedPassword, SecretString, SerialConnectPrompt,
+    SerialFlowControl,
 };
 
 use super::{
@@ -620,6 +621,7 @@ fn connection_config(session: &MobaSession, username: String) -> ConnectionType 
             ai_execution_profile: AiExecutionProfile::Auto,
             x11_forwarding: false,
             auth_agent_endpoint: None,
+            auth_agent_policy: Default::default(),
             agent_forwarding_config: None,
             legacy_agent_forwarding: None,
             encoding: String::new(),
@@ -634,6 +636,7 @@ fn connection_config(session: &MobaSession, username: String) -> ConnectionType 
             security: RdpSecuritySettings::default(),
             display: RdpDisplaySettings::default(),
             clipboard: RdpClipboardSettings::default(),
+            redirection: RdpRedirectionSettings::default(),
             reconnect: RdpReconnectSettings::default(),
         },
         MobaProtocol::Telnet => ConnectionType::Telnet {

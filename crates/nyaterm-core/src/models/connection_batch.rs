@@ -1,4 +1,7 @@
 pub mod basis;
+pub mod et;
+pub mod mosh;
+pub mod spice;
 
 use crate::SecretString;
 
@@ -7,8 +10,9 @@ use super::{
     ConnectionRecordingSettings, ConnectionType, ConnectionUsernameSource, RecordingMode,
     SavedConnection, SerialFlowControl, SftpCwdFollowMode, SftpSettings, SshAgentEndpoint,
     SshAgentForwardingConfig, SshAgentForwardingPolicy, SshAlgorithmMode, SshAlgorithmPreferences,
-    SshProfile, SshTerminalType, default_rdp_certificate_policy, default_ssh_port,
-    default_ssh_user, default_vnc_security_mode,
+    SshProfile, SshTerminalType,
+    android::{AndroidScreenSettings, CaptureOrientation, ScreenQualityPreset},
+    default_rdp_certificate_policy, default_ssh_port, default_ssh_user, default_vnc_security_mode,
 };
 
 /// One batch-editable field with an explicit three-way state.
@@ -41,6 +45,8 @@ impl<T> BatchField<T> {
 /// Original protocol used to classify batch editing scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConnectionBatchKind {
+    Mosh,
+    Et,
     Adb,
     Ssh,
     LocalTerminal,
@@ -48,27 +54,40 @@ pub enum ConnectionBatchKind {
     Serial,
     Rdp,
     Vnc,
+    Spice,
+    Ftp,
+    Browser,
 }
 
 impl ConnectionBatchKind {
     pub fn from_config(config: &ConnectionType) -> Self {
         match config {
             ConnectionType::Adb { .. } => Self::Adb,
+            ConnectionType::Et { .. } => Self::Et,
+            ConnectionType::Mosh { .. } => Self::Mosh,
             ConnectionType::Ssh { .. } => Self::Ssh,
             ConnectionType::LocalTerminal { .. } => Self::LocalTerminal,
             ConnectionType::Telnet { .. } => Self::Telnet,
             ConnectionType::Serial { .. } => Self::Serial,
             ConnectionType::Rdp { .. } => Self::Rdp,
             ConnectionType::Vnc { .. } => Self::Vnc,
+            ConnectionType::Spice { .. } => Self::Spice,
+            ConnectionType::Ftp { .. } => Self::Ftp,
+            ConnectionType::Browser { .. } => Self::Browser,
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            Self::Ssh => default_ssh_port(),
+            Self::Ssh | Self::Mosh | Self::Et => default_ssh_port(),
             Self::Telnet => super::default_telnet_port(),
             Self::Rdp => super::default_rdp_port(),
             Self::Vnc => super::default_vnc_port(),
+            Self::Spice => 5901,
+            Self::Ftp => super::default_ftp_port(),
+            // A browser connection has no port field of its own; 443 is the
+            // only value a batch edit could sensibly apply.
+            Self::Browser => 443,
             Self::LocalTerminal | Self::Serial | Self::Adb => 0,
         }
     }
@@ -81,6 +100,9 @@ impl ConnectionBatchKind {
 /// unknown (`extensions`/`extra`) data is never rewritten.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionBatchEdit {
+    pub mosh: mosh::MoshBatchEdit,
+    pub et: et::EtBatchEdit,
+    pub spice: spice::SpiceBatchEdit,
     pub group_id: BatchField<String>,
     pub description: BatchField<String>,
     pub icon: BatchField<String>,
@@ -95,6 +117,8 @@ pub struct ConnectionBatchEdit {
     pub ssh_profile: BatchField<SshProfile>,
     pub terminal_type: BatchField<SshTerminalType>,
     pub dynamic_tab_title: BatchField<bool>,
+    /// SSH terminal compatibility mode; local shells and other protocols ignore it.
+    pub ssh_compatibility_mode: BatchField<bool>,
 
     pub sftp_enabled: BatchField<bool>,
     pub sftp_compatibility_mode: BatchField<bool>,
@@ -115,6 +139,8 @@ pub struct ConnectionBatchEdit {
     pub ssh_ciphers: BatchField<Vec<String>>,
     pub ssh_macs: BatchField<Vec<String>>,
     pub ssh_host_keys: BatchField<Vec<String>>,
+    /// Opt-in for RSA host keys shorter than modern minimums; SSH only.
+    pub allow_short_rsa_host_keys: BatchField<bool>,
 
     pub rdp_use_nla: BatchField<bool>,
     pub rdp_certificate_policy: BatchField<String>,
@@ -169,6 +195,24 @@ pub struct ConnectionBatchEdit {
     pub serial_stop_bits: BatchField<String>,
     pub serial_flow_control: BatchField<SerialFlowControl>,
 
+    pub adb_directory: BatchField<String>,
+    pub adb_screen_quality: BatchField<ScreenQualityPreset>,
+    pub adb_screen_max_size: BatchField<u32>,
+    pub adb_screen_max_fps: BatchField<u32>,
+    pub adb_screen_bit_rate: BatchField<u32>,
+    pub adb_screen_power_on: BatchField<bool>,
+    pub adb_screen_orientation: BatchField<CaptureOrientation>,
+
+    pub ftp_initial_directory: BatchField<String>,
+    pub ftp_local_initial_directory: BatchField<String>,
+    pub ftp_passive_mode: BatchField<String>,
+    pub ftp_filename_encoding_mode: BatchField<String>,
+    pub ftp_filename_encoding: BatchField<String>,
+    pub ftp_ascii_mode: BatchField<bool>,
+    pub ftp_security_mode: BatchField<String>,
+    pub ftp_tls_version: BatchField<String>,
+    pub ftp_connect_timeout_ms: BatchField<u64>,
+
     pub rdp_domain: BatchField<String>,
     pub rdp_backend: BatchField<String>,
     pub rdp_display_mode: BatchField<String>,
@@ -184,6 +228,16 @@ pub struct ConnectionBatchEdit {
     pub rdp_disable_cursor_blinking: BatchField<bool>,
     pub rdp_auto_reconnect: BatchField<bool>,
     pub rdp_reconnect_attempts: BatchField<u32>,
+    pub rdp_redirect_clipboard: BatchField<bool>,
+    pub rdp_redirect_drives: BatchField<bool>,
+    pub rdp_drive_letters: BatchField<String>,
+    pub rdp_custom_drive_path: BatchField<String>,
+    pub rdp_redirect_printers: BatchField<bool>,
+    pub rdp_redirect_ports: BatchField<bool>,
+    pub rdp_redirect_smartcards: BatchField<bool>,
+    pub rdp_redirect_microphone: BatchField<bool>,
+    pub rdp_redirect_webauthn: BatchField<bool>,
+    pub rdp_audio: BatchField<String>,
 
     pub vnc_scale_mode: BatchField<String>,
     pub vnc_clipboard: BatchField<bool>,
@@ -196,7 +250,10 @@ pub struct ConnectionBatchEdit {
 impl ConnectionBatchEdit {
     /// Whether every field is still `Unchanged`.
     pub fn is_empty(&self) -> bool {
-        self.group_id.is_unchanged()
+        self.et.is_empty()
+            && self.mosh.is_empty()
+            && self.spice.is_empty()
+            && self.group_id.is_unchanged()
             && self.description.is_unchanged()
             && self.icon.is_unchanged()
             && self.icon_auto_detect.is_unchanged()
@@ -208,6 +265,7 @@ impl ConnectionBatchEdit {
             && self.ssh_profile.is_unchanged()
             && self.terminal_type.is_unchanged()
             && self.dynamic_tab_title.is_unchanged()
+            && self.ssh_compatibility_mode.is_unchanged()
             && self.sftp_enabled.is_unchanged()
             && self.sftp_compatibility_mode.is_unchanged()
             && self.sftp_cwd_follow_mode.is_unchanged()
@@ -224,6 +282,7 @@ impl ConnectionBatchEdit {
             && self.ssh_ciphers.is_unchanged()
             && self.ssh_macs.is_unchanged()
             && self.ssh_host_keys.is_unchanged()
+            && self.allow_short_rsa_host_keys.is_unchanged()
             && self.rdp_use_nla.is_unchanged()
             && self.rdp_certificate_policy.is_unchanged()
             && self.rdp_administrative_session.is_unchanged()
@@ -270,6 +329,22 @@ impl ConnectionBatchEdit {
             && self.serial_parity.is_unchanged()
             && self.serial_stop_bits.is_unchanged()
             && self.serial_flow_control.is_unchanged()
+            && self.adb_directory.is_unchanged()
+            && self.adb_screen_quality.is_unchanged()
+            && self.adb_screen_max_size.is_unchanged()
+            && self.adb_screen_max_fps.is_unchanged()
+            && self.adb_screen_bit_rate.is_unchanged()
+            && self.adb_screen_power_on.is_unchanged()
+            && self.adb_screen_orientation.is_unchanged()
+            && self.ftp_initial_directory.is_unchanged()
+            && self.ftp_local_initial_directory.is_unchanged()
+            && self.ftp_passive_mode.is_unchanged()
+            && self.ftp_filename_encoding_mode.is_unchanged()
+            && self.ftp_filename_encoding.is_unchanged()
+            && self.ftp_ascii_mode.is_unchanged()
+            && self.ftp_security_mode.is_unchanged()
+            && self.ftp_tls_version.is_unchanged()
+            && self.ftp_connect_timeout_ms.is_unchanged()
             && self.rdp_domain.is_unchanged()
             && self.rdp_backend.is_unchanged()
             && self.rdp_display_mode.is_unchanged()
@@ -285,6 +360,16 @@ impl ConnectionBatchEdit {
             && self.rdp_disable_cursor_blinking.is_unchanged()
             && self.rdp_auto_reconnect.is_unchanged()
             && self.rdp_reconnect_attempts.is_unchanged()
+            && self.rdp_redirect_clipboard.is_unchanged()
+            && self.rdp_redirect_drives.is_unchanged()
+            && self.rdp_drive_letters.is_unchanged()
+            && self.rdp_custom_drive_path.is_unchanged()
+            && self.rdp_redirect_printers.is_unchanged()
+            && self.rdp_redirect_ports.is_unchanged()
+            && self.rdp_redirect_smartcards.is_unchanged()
+            && self.rdp_redirect_microphone.is_unchanged()
+            && self.rdp_redirect_webauthn.is_unchanged()
+            && self.rdp_audio.is_unchanged()
             && self.vnc_scale_mode.is_unchanged()
             && self.vnc_clipboard.is_unchanged()
             && self.vnc_shared.is_unchanged()
@@ -430,7 +515,9 @@ impl ConnectionBatchApplyReport {
 
 fn endpoint_user_default(config: &ConnectionType) -> String {
     match config {
-        ConnectionType::Ssh { .. } => default_ssh_user(),
+        ConnectionType::Et { .. } | ConnectionType::Mosh { .. } | ConnectionType::Ssh { .. } => {
+            default_ssh_user()
+        }
         _ => String::new(),
     }
 }
@@ -438,17 +525,30 @@ fn endpoint_user_default(config: &ConnectionType) -> String {
 fn endpoint_port_default(config: &ConnectionType) -> u16 {
     match config {
         ConnectionType::Adb { .. } => 0,
-        ConnectionType::Ssh { .. } => default_ssh_port(),
+        ConnectionType::Ssh { .. } | ConnectionType::Et { .. } | ConnectionType::Mosh { .. } => {
+            default_ssh_port()
+        }
         ConnectionType::Telnet { .. } => super::default_telnet_port(),
         ConnectionType::Rdp { .. } => super::default_rdp_port(),
         ConnectionType::Vnc { .. } => super::default_vnc_port(),
+        ConnectionType::Spice { settings, .. } => {
+            if settings.security.require_tls {
+                5901
+            } else {
+                5900
+            }
+        }
+        ConnectionType::Ftp { .. } => super::default_ftp_port(),
+        ConnectionType::Browser { .. } => 443,
         ConnectionType::LocalTerminal { .. } | ConnectionType::Serial { .. } => 0,
     }
 }
 
 fn backspace_default(config: &ConnectionType) -> String {
     match config {
-        ConnectionType::Ssh { .. } => super::default_backspace_mode_ssh(),
+        ConnectionType::Et { .. } | ConnectionType::Mosh { .. } | ConnectionType::Ssh { .. } => {
+            super::default_backspace_mode_ssh()
+        }
         ConnectionType::Telnet { .. } => super::default_backspace_mode_telnet(),
         ConnectionType::Serial { .. } => super::default_backspace_mode_serial(),
         _ => String::new(),
@@ -458,17 +558,21 @@ fn backspace_default(config: &ConnectionType) -> String {
 fn supports_endpoint(config: &ConnectionType) -> bool {
     matches!(
         config,
-        ConnectionType::Ssh { .. }
+        ConnectionType::Et { .. }
+            | ConnectionType::Mosh { .. }
+            | ConnectionType::Ssh { .. }
             | ConnectionType::Telnet { .. }
             | ConnectionType::Rdp { .. }
             | ConnectionType::Vnc { .. }
+            | ConnectionType::Spice { .. }
     )
 }
 
 fn supports_terminal_encoding(config: &ConnectionType) -> bool {
     matches!(
         config,
-        ConnectionType::Ssh { .. }
+        ConnectionType::Et { .. }
+            | ConnectionType::Ssh { .. }
             | ConnectionType::LocalTerminal { .. }
             | ConnectionType::Telnet { .. }
             | ConnectionType::Serial { .. }
@@ -478,7 +582,11 @@ fn supports_terminal_encoding(config: &ConnectionType) -> bool {
 fn supports_backspace(config: &ConnectionType) -> bool {
     matches!(
         config,
-        ConnectionType::Ssh { .. } | ConnectionType::Telnet { .. } | ConnectionType::Serial { .. }
+        ConnectionType::Et { .. }
+            | ConnectionType::Mosh { .. }
+            | ConnectionType::Ssh { .. }
+            | ConnectionType::Telnet { .. }
+            | ConnectionType::Serial { .. }
     )
 }
 
@@ -491,6 +599,9 @@ pub fn apply_connection_batch_edit(
     edit: &ConnectionBatchEdit,
 ) -> ConnectionBatchApplyReport {
     let mut report = ConnectionBatchApplyReport::default();
+    edit.spice.apply(&mut connection.config, &mut report);
+    edit.et.apply(&mut connection.config, &mut report);
+    edit.mosh.apply(&mut connection.config, &mut report);
 
     let apply = |condition: bool, touched: bool, report: &mut ConnectionBatchApplyReport| {
         report.record(
@@ -499,10 +610,15 @@ pub fn apply_connection_batch_edit(
         );
     };
 
-    let is_ssh = matches!(connection.config, ConnectionType::Ssh { .. });
+    let is_ssh = connection.config.is_ssh_backed();
+    let is_ssh_terminal = matches!(connection.config, ConnectionType::Ssh { .. });
     let is_rdp = matches!(connection.config, ConnectionType::Rdp { .. });
     let is_vnc = matches!(connection.config, ConnectionType::Vnc { .. });
-    let endpoint_ok = supports_endpoint(&connection.config);
+    let is_ftp = matches!(connection.config, ConnectionType::Ftp { .. });
+    let is_adb = matches!(connection.config, ConnectionType::Adb { .. });
+    // FTP shares the endpoint, username and credential contract even though it
+    // has no proxy or host-key alias.
+    let endpoint_ok = supports_endpoint(&connection.config) || is_ftp;
     let rdp_reason = rdp_batch_field_skip_reason(
         &connection.config,
         edit,
@@ -558,10 +674,22 @@ pub fn apply_connection_batch_edit(
                 BatchField::Unchanged => unreachable!(),
             };
             match &mut connection.config {
-                ConnectionType::Ssh { port: slot, .. }
+                ConnectionType::Et { port: slot, .. }
+                | ConnectionType::Mosh { port: slot, .. }
+                | ConnectionType::Ssh { port: slot, .. }
                 | ConnectionType::Telnet { port: slot, .. }
                 | ConnectionType::Rdp { port: slot, .. }
-                | ConnectionType::Vnc { port: slot, .. } => *slot = port,
+                | ConnectionType::Vnc { port: slot, .. }
+                | ConnectionType::Ftp { port: slot, .. } => *slot = port,
+                ConnectionType::Spice {
+                    endpoint, settings, ..
+                } => {
+                    if settings.security.require_tls {
+                        endpoint.tls_port = Some(port);
+                    } else {
+                        endpoint.port = Some(port);
+                    }
+                }
                 _ => {}
             }
         }
@@ -575,10 +703,14 @@ pub fn apply_connection_batch_edit(
                 BatchField::Unchanged => unreachable!(),
             };
             match &mut connection.config {
-                ConnectionType::Ssh { username: slot, .. }
+                ConnectionType::Et { username: slot, .. }
+                | ConnectionType::Mosh { username: slot, .. }
+                | ConnectionType::Ssh { username: slot, .. }
                 | ConnectionType::Telnet { username: slot, .. }
                 | ConnectionType::Rdp { username: slot, .. }
-                | ConnectionType::Vnc { username: slot, .. } => *slot = username,
+                | ConnectionType::Vnc { username: slot, .. }
+                | ConnectionType::Spice { username: slot, .. }
+                | ConnectionType::Ftp { username: slot, .. } => *slot = username,
                 _ => {}
             }
         }
@@ -616,7 +748,8 @@ pub fn apply_connection_batch_edit(
                 BatchField::Unchanged => unreachable!(),
             };
             match &mut connection.config {
-                ConnectionType::Ssh { encoding, .. }
+                ConnectionType::Et { encoding, .. }
+                | ConnectionType::Ssh { encoding, .. }
                 | ConnectionType::LocalTerminal { encoding, .. }
                 | ConnectionType::Telnet { encoding, .. }
                 | ConnectionType::Serial { encoding, .. } => *encoding = value,
@@ -635,7 +768,9 @@ pub fn apply_connection_batch_edit(
                 BatchField::Unchanged => unreachable!(),
             };
             match &mut connection.config {
-                ConnectionType::Ssh { backspace_mode, .. }
+                ConnectionType::Et { backspace_mode, .. }
+                | ConnectionType::Mosh { backspace_mode, .. }
+                | ConnectionType::Ssh { backspace_mode, .. }
                 | ConnectionType::Telnet { backspace_mode, .. }
                 | ConnectionType::Serial { backspace_mode, .. } => *backspace_mode = value,
                 _ => {}
@@ -644,8 +779,8 @@ pub fn apply_connection_batch_edit(
     }
 
     if !edit.ssh_profile.is_unchanged() {
-        apply(is_ssh, true, &mut report);
-        if is_ssh {
+        apply(is_ssh_terminal, true, &mut report);
+        if is_ssh_terminal {
             connection.ssh_profile = match &edit.ssh_profile {
                 BatchField::Set(value) => *value,
                 BatchField::Clear => SshProfile::default(),
@@ -654,8 +789,8 @@ pub fn apply_connection_batch_edit(
         }
     }
     if !edit.terminal_type.is_unchanged() {
-        apply(is_ssh, true, &mut report);
-        if is_ssh {
+        apply(is_ssh_terminal, true, &mut report);
+        if is_ssh_terminal {
             connection.terminal_type = match &edit.terminal_type {
                 BatchField::Set(value) => Some(*value),
                 BatchField::Clear => None,
@@ -665,14 +800,23 @@ pub fn apply_connection_batch_edit(
     }
     let dynamic_title_ok = matches!(
         connection.config,
-        ConnectionType::Ssh { .. } | ConnectionType::LocalTerminal { .. }
+        ConnectionType::Et { .. }
+            | ConnectionType::Mosh { .. }
+            | ConnectionType::Ssh { .. }
+            | ConnectionType::LocalTerminal { .. }
     );
     if !edit.dynamic_tab_title.is_unchanged() {
         apply(dynamic_title_ok, true, &mut report);
         if dynamic_title_ok {
             let value = flag_value(&edit.dynamic_tab_title, false);
             match &mut connection.config {
-                ConnectionType::Ssh {
+                ConnectionType::Et {
+                    dynamic_tab_title, ..
+                }
+                | ConnectionType::Mosh {
+                    dynamic_tab_title, ..
+                }
+                | ConnectionType::Ssh {
                     dynamic_tab_title, ..
                 }
                 | ConnectionType::LocalTerminal {
@@ -680,6 +824,14 @@ pub fn apply_connection_batch_edit(
                 } => *dynamic_tab_title = value,
                 _ => {}
             }
+        }
+    }
+
+    if !edit.ssh_compatibility_mode.is_unchanged() {
+        // Only SSH stores this switch; other connection kinds report it skipped.
+        apply(is_ssh, true, &mut report);
+        if is_ssh {
+            connection.ssh_compatibility_mode = flag_value(&edit.ssh_compatibility_mode, false);
         }
     }
 
@@ -691,29 +843,39 @@ pub fn apply_connection_batch_edit(
         || !edit.sftp_pipeline_depth.is_unchanged()
     {
         let sftp_touched = is_ssh;
-        for touched in [
-            !edit.sftp_enabled.is_unchanged(),
-            !edit.sftp_compatibility_mode.is_unchanged(),
-            !edit.sftp_cwd_follow_mode.is_unchanged(),
-            !edit.sftp_shell_detection_timeout_ms.is_unchanged(),
-            !edit.sftp_filename_encoding.is_unchanged(),
-            !edit.sftp_pipeline_depth.is_unchanged(),
+        for (supported, touched) in [
+            (sftp_touched, !edit.sftp_enabled.is_unchanged()),
+            (sftp_touched, !edit.sftp_compatibility_mode.is_unchanged()),
+            (is_ssh_terminal, !edit.sftp_cwd_follow_mode.is_unchanged()),
+            (
+                is_ssh_terminal,
+                !edit.sftp_shell_detection_timeout_ms.is_unchanged(),
+            ),
+            (sftp_touched, !edit.sftp_filename_encoding.is_unchanged()),
+            (sftp_touched, !edit.sftp_pipeline_depth.is_unchanged()),
         ] {
-            apply(sftp_touched, touched, &mut report);
+            apply(supported, touched, &mut report);
         }
         if sftp_touched {
-            apply_sftp(&mut connection.sftp, edit);
+            if is_ssh_terminal {
+                apply_sftp(&mut connection.sftp, edit);
+            } else {
+                let mut supported = edit.clone();
+                supported.sftp_cwd_follow_mode = BatchField::Unchanged;
+                supported.sftp_shell_detection_timeout_ms = BatchField::Unchanged;
+                apply_sftp(&mut connection.sftp, &supported);
+            }
         }
     }
 
     if !edit.x11_forwarding.is_unchanged() {
-        apply(is_ssh, true, &mut report);
+        apply(is_ssh_terminal, true, &mut report);
         if let ConnectionType::Ssh { x11_forwarding, .. } = &mut connection.config {
             *x11_forwarding = flag_value(&edit.x11_forwarding, false);
         }
     }
     if !edit.agent_forwarding_enabled.is_unchanged() {
-        apply(is_ssh, true, &mut report);
+        apply(is_ssh_terminal, true, &mut report);
         if let ConnectionType::Ssh {
             agent_forwarding_config,
             ..
@@ -755,6 +917,7 @@ pub fn apply_connection_batch_edit(
         || !edit.ssh_ciphers.is_unchanged()
         || !edit.ssh_macs.is_unchanged()
         || !edit.ssh_host_keys.is_unchanged()
+        || !edit.allow_short_rsa_host_keys.is_unchanged()
     {
         let touched = [
             !edit.ssh_algorithm_mode.is_unchanged(),
@@ -762,12 +925,17 @@ pub fn apply_connection_batch_edit(
             !edit.ssh_ciphers.is_unchanged(),
             !edit.ssh_macs.is_unchanged(),
             !edit.ssh_host_keys.is_unchanged(),
+            !edit.allow_short_rsa_host_keys.is_unchanged(),
         ];
         for touched in touched {
             apply(is_ssh, touched, &mut report);
         }
         if is_ssh {
             apply_ssh_algorithms(&mut connection.ssh_algorithms, edit);
+            if !edit.allow_short_rsa_host_keys.is_unchanged() {
+                connection.allow_short_rsa_host_keys =
+                    flag_value(&edit.allow_short_rsa_host_keys, false);
+            }
         }
     }
 
@@ -872,7 +1040,7 @@ pub fn apply_connection_batch_edit(
         }
     }
 
-    let account_ok = is_ssh || is_telnet;
+    let account_ok = is_ssh || is_telnet || is_ftp;
     let password_reference_ok = is_rdp || is_vnc;
 
     if !edit.auth_mode.is_unchanged() {
@@ -953,6 +1121,17 @@ pub fn apply_connection_batch_edit(
             }
         }
     }
+    // Anonymous FTP has no password contract: selecting it clears whatever
+    // inline password the record still carried.
+    if is_ftp
+        && matches!(&edit.auth_mode, BatchField::Set(mode) if mode == "none")
+        && let Some(auth) = connection.auth.as_mut()
+    {
+        auth.password = None;
+        auth.password_id = None;
+        auth.has_password = false;
+        auth.password_source = Some(ConnectionPasswordSource::Connection);
+    }
     if !edit.key_id.is_unchanged() {
         apply(is_ssh, true, &mut report);
         if is_ssh {
@@ -986,7 +1165,15 @@ pub fn apply_connection_batch_edit(
     }
     if !edit.auth_agent_endpoint.is_unchanged() {
         apply(is_ssh, true, &mut report);
-        if let ConnectionType::Ssh {
+        if let ConnectionType::Et {
+            auth_agent_endpoint,
+            ..
+        }
+        | ConnectionType::Mosh {
+            auth_agent_endpoint,
+            ..
+        }
+        | ConnectionType::Ssh {
             auth_agent_endpoint,
             ..
         } = &mut connection.config
@@ -1005,9 +1192,9 @@ pub fn apply_connection_batch_edit(
         !edit.agent_forwarding_policy.is_unchanged(),
     ];
     for touched in agent_touched {
-        apply(is_ssh, touched, &mut report);
+        apply(is_ssh_terminal, touched, &mut report);
     }
-    if is_ssh && agent_touched.iter().any(|touched| *touched) {
+    if is_ssh_terminal && agent_touched.iter().any(|touched| *touched) {
         let agent = match &mut connection.config {
             ConnectionType::Ssh {
                 agent_forwarding_config,
@@ -1037,7 +1224,7 @@ pub fn apply_connection_batch_edit(
         }
     }
 
-    let network_ok = endpoint_ok;
+    let network_ok = supports_endpoint(&connection.config);
     if !edit.proxy_id.is_unchanged() {
         apply(network_ok, true, &mut report);
         if network_ok {
@@ -1258,6 +1445,156 @@ pub fn apply_connection_batch_edit(
         }
     }
 
+    let adb_fields = [
+        !edit.adb_directory.is_unchanged(),
+        !edit.adb_screen_quality.is_unchanged(),
+        !edit.adb_screen_max_size.is_unchanged(),
+        !edit.adb_screen_max_fps.is_unchanged(),
+        !edit.adb_screen_bit_rate.is_unchanged(),
+        !edit.adb_screen_power_on.is_unchanged(),
+        !edit.adb_screen_orientation.is_unchanged(),
+    ];
+    for touched in adb_fields {
+        apply(is_adb, touched, &mut report);
+    }
+    if is_adb
+        && adb_fields.iter().any(|touched| *touched)
+        && let ConnectionType::Adb {
+            directory, screen, ..
+        } = &mut connection.config
+    {
+        if !edit.adb_directory.is_unchanged() {
+            *directory = match &edit.adb_directory {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => super::android::default_android_directory(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        // A preset expands to the three quality values; an explicit edit of any
+        // of them afterwards keeps the stream custom.
+        if !edit.adb_screen_quality.is_unchanged() {
+            match &edit.adb_screen_quality {
+                BatchField::Set(preset) => preset.apply(screen),
+                BatchField::Clear => {
+                    let defaults = AndroidScreenSettings::default();
+                    screen.max_size = defaults.max_size;
+                    screen.max_fps = defaults.max_fps;
+                    screen.bit_rate = defaults.bit_rate;
+                }
+                BatchField::Unchanged => unreachable!(),
+            }
+        }
+        if !edit.adb_screen_max_size.is_unchanged() {
+            screen.max_size = match edit.adb_screen_max_size {
+                BatchField::Set(value) => value,
+                BatchField::Clear => AndroidScreenSettings::default().max_size,
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.adb_screen_max_fps.is_unchanged() {
+            screen.max_fps = match edit.adb_screen_max_fps {
+                BatchField::Set(value) => value,
+                BatchField::Clear => AndroidScreenSettings::default().max_fps,
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.adb_screen_bit_rate.is_unchanged() {
+            screen.bit_rate = match edit.adb_screen_bit_rate {
+                BatchField::Set(value) => value,
+                BatchField::Clear => AndroidScreenSettings::default().bit_rate,
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.adb_screen_power_on.is_unchanged() {
+            screen.power_on = flag_value(&edit.adb_screen_power_on, false);
+        }
+        if !edit.adb_screen_orientation.is_unchanged() {
+            screen.capture_orientation = match edit.adb_screen_orientation {
+                BatchField::Set(value) => value,
+                BatchField::Clear => CaptureOrientation::default(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+    }
+
+    let ftp_fields = [
+        !edit.ftp_initial_directory.is_unchanged(),
+        !edit.ftp_local_initial_directory.is_unchanged(),
+        !edit.ftp_passive_mode.is_unchanged(),
+        !edit.ftp_filename_encoding_mode.is_unchanged(),
+        !edit.ftp_filename_encoding.is_unchanged(),
+        !edit.ftp_ascii_mode.is_unchanged(),
+        !edit.ftp_security_mode.is_unchanged(),
+        !edit.ftp_tls_version.is_unchanged(),
+        !edit.ftp_connect_timeout_ms.is_unchanged(),
+    ];
+    for touched in ftp_fields {
+        apply(is_ftp, touched, &mut report);
+    }
+    if is_ftp
+        && ftp_fields.iter().any(|touched| *touched)
+        && let ConnectionType::Ftp {
+            initial_directory,
+            local_initial_directory,
+            passive_mode,
+            ftp_filename_encoding_mode,
+            ftp_filename_encoding,
+            ftp_ascii_mode,
+            ftp_security_mode,
+            ftp_tls_version,
+            connect_timeout_ms,
+            ..
+        } = &mut connection.config
+    {
+        if !edit.ftp_initial_directory.is_unchanged() {
+            *initial_directory = plain_string_value(&edit.ftp_initial_directory);
+        }
+        if !edit.ftp_local_initial_directory.is_unchanged() {
+            *local_initial_directory = plain_string_value(&edit.ftp_local_initial_directory);
+        }
+        if !edit.ftp_passive_mode.is_unchanged() {
+            *passive_mode = match &edit.ftp_passive_mode {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => super::default_ftp_passive_mode(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.ftp_filename_encoding_mode.is_unchanged() {
+            *ftp_filename_encoding_mode = match &edit.ftp_filename_encoding_mode {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => super::default_ftp_filename_encoding_mode(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.ftp_filename_encoding.is_unchanged() {
+            *ftp_filename_encoding = plain_string_value(&edit.ftp_filename_encoding);
+        }
+        if !edit.ftp_ascii_mode.is_unchanged() {
+            *ftp_ascii_mode = flag_value(&edit.ftp_ascii_mode, false);
+        }
+        if !edit.ftp_security_mode.is_unchanged() {
+            *ftp_security_mode = match &edit.ftp_security_mode {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => super::default_ftp_security_mode(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.ftp_tls_version.is_unchanged() {
+            *ftp_tls_version = match &edit.ftp_tls_version {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => super::default_ftp_tls_version(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.ftp_connect_timeout_ms.is_unchanged() {
+            *connect_timeout_ms = match edit.ftp_connect_timeout_ms {
+                BatchField::Set(value) => value,
+                BatchField::Clear => super::default_ftp_connect_timeout_ms(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+    }
+
     if !edit.rdp_domain.is_unchanged() {
         apply(is_rdp, true, &mut report);
         if let ConnectionType::Rdp { domain, .. } = &mut connection.config {
@@ -1365,6 +1702,83 @@ pub fn apply_connection_batch_edit(
             reconnect.max_attempts = match edit.rdp_reconnect_attempts {
                 BatchField::Set(value) => value,
                 BatchField::Clear => super::default_rdp_reconnect_attempts(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+    }
+
+    let rdp_redirection_fields = [
+        !edit.rdp_redirect_clipboard.is_unchanged(),
+        !edit.rdp_redirect_drives.is_unchanged(),
+        !edit.rdp_drive_letters.is_unchanged(),
+        !edit.rdp_custom_drive_path.is_unchanged(),
+        !edit.rdp_redirect_printers.is_unchanged(),
+        !edit.rdp_redirect_ports.is_unchanged(),
+        !edit.rdp_redirect_smartcards.is_unchanged(),
+        !edit.rdp_redirect_microphone.is_unchanged(),
+        !edit.rdp_redirect_webauthn.is_unchanged(),
+        !edit.rdp_audio.is_unchanged(),
+    ];
+    for touched in rdp_redirection_fields {
+        report.record(touched, rdp_reason);
+    }
+    if rdp_display_ok
+        && rdp_redirection_fields.iter().any(|touched| *touched)
+        && let ConnectionType::Rdp {
+            redirection,
+            clipboard,
+            ..
+        } = &mut connection.config
+    {
+        if !edit.rdp_redirect_clipboard.is_unchanged() {
+            let enabled = flag_value(&edit.rdp_redirect_clipboard, true);
+            redirection.clipboard = enabled;
+            clipboard.mode = if enabled {
+                "text-and-files".to_string()
+            } else {
+                "disabled".to_string()
+            };
+        }
+        if !edit.rdp_redirect_drives.is_unchanged() {
+            redirection.drives = flag_value(&edit.rdp_redirect_drives, false);
+        }
+        if !edit.rdp_drive_letters.is_unchanged() {
+            redirection.drive_letters = match &edit.rdp_drive_letters {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => super::default_rdp_drive_letters(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.rdp_custom_drive_path.is_unchanged() {
+            redirection.custom_drive_path = match &edit.rdp_custom_drive_path {
+                BatchField::Set(value) => value.clone(),
+                BatchField::Clear => String::new(),
+                BatchField::Unchanged => unreachable!(),
+            };
+        }
+        if !edit.rdp_redirect_printers.is_unchanged() {
+            redirection.printers = flag_value(&edit.rdp_redirect_printers, false);
+        }
+        if !edit.rdp_redirect_ports.is_unchanged() {
+            redirection.ports = flag_value(&edit.rdp_redirect_ports, false);
+        }
+        if !edit.rdp_redirect_smartcards.is_unchanged() {
+            redirection.smartcards = flag_value(&edit.rdp_redirect_smartcards, false);
+        }
+        if !edit.rdp_redirect_microphone.is_unchanged() {
+            redirection.microphone = flag_value(&edit.rdp_redirect_microphone, false);
+        }
+        if !edit.rdp_redirect_webauthn.is_unchanged() {
+            redirection.webauthn = flag_value(&edit.rdp_redirect_webauthn, false);
+        }
+        if !edit.rdp_audio.is_unchanged() {
+            redirection.audio = match &edit.rdp_audio {
+                BatchField::Set(value) => match value.as_str() {
+                    "play_on_local" | "redirect" => "local".to_string(),
+                    "play_on_remote" | "resource_only" => "remote".to_string(),
+                    _ => value.clone(),
+                },
+                BatchField::Clear => super::default_rdp_audio_mode(),
                 BatchField::Unchanged => unreachable!(),
             };
         }
@@ -1570,6 +1984,18 @@ fn list_value(field: &BatchField<Vec<String>>) -> Vec<String> {
 
 /// Validation shared by the desktop form and the store job.
 pub fn validate_connection_batch_edit(edit: &ConnectionBatchEdit) -> Result<(), String> {
+    edit.spice.validate()?;
+    let mut et = crate::et::EtSettings::default();
+    if let BatchField::Set(value) = &edit.et.server_path {
+        et.server_path = value.clone();
+    }
+    if let BatchField::Set(value) = &edit.et.tcp_host {
+        et.tcp_host = value.clone();
+    }
+    if let BatchField::Set(value) = edit.et.tcp_port {
+        et.tcp_port = value;
+    }
+    et.validate().map_err(str::to_owned)?;
     if !edit.has_changes() {
         return Err("no fields selected".to_string());
     }
@@ -1615,6 +2041,20 @@ pub fn validate_connection_batch_edit(edit: &ConnectionBatchEdit) -> Result<(), 
         ("serial_port_name", &edit.serial_port_name),
         ("serial_parity", &edit.serial_parity),
         ("serial_stop_bits", &edit.serial_stop_bits),
+        ("adb_directory", &edit.adb_directory),
+        ("ftp_initial_directory", &edit.ftp_initial_directory),
+        (
+            "ftp_local_initial_directory",
+            &edit.ftp_local_initial_directory,
+        ),
+        ("ftp_passive_mode", &edit.ftp_passive_mode),
+        (
+            "ftp_filename_encoding_mode",
+            &edit.ftp_filename_encoding_mode,
+        ),
+        ("ftp_filename_encoding", &edit.ftp_filename_encoding),
+        ("ftp_security_mode", &edit.ftp_security_mode),
+        ("ftp_tls_version", &edit.ftp_tls_version),
         ("rdp_domain", &edit.rdp_domain),
         ("rdp_backend", &edit.rdp_backend),
         ("rdp_display_mode", &edit.rdp_display_mode),
@@ -1704,6 +2144,26 @@ pub fn validate_connection_batch_edit(edit: &ConnectionBatchEdit) -> Result<(), 
         && !matches!(value, 5..=8)
     {
         return Err("serial data bits must be between 5 and 8".to_string());
+    }
+    if let BatchField::Set(value) = edit.adb_screen_max_size
+        && !(128..=2560).contains(&value)
+    {
+        return Err("Android screen maximum edge must be between 128 and 2560".to_string());
+    }
+    if let BatchField::Set(value) = edit.adb_screen_max_fps
+        && !(1..=120).contains(&value)
+    {
+        return Err("Android screen maximum FPS must be between 1 and 120".to_string());
+    }
+    if let BatchField::Set(value) = edit.adb_screen_bit_rate
+        && !(100_000..=100_000_000).contains(&value)
+    {
+        return Err("Android screen bit rate must be between 100000 and 100000000".to_string());
+    }
+    if let BatchField::Set(value) = edit.ftp_connect_timeout_ms
+        && !(1_000..=120_000).contains(&value)
+    {
+        return Err("FTP connect timeout must be between 1000 and 120000 ms".to_string());
     }
     for (label, field) in [
         (

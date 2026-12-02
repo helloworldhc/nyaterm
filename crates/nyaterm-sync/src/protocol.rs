@@ -69,7 +69,7 @@ impl PublicationId {
     pub fn parse_legacy(path: &str) -> Option<Self> {
         Self::parse_with_prefix(path, LEGACY_WRITERS_PREFIX)
     }
-    fn parse_with_prefix(path: &str, prefix: &str) -> Option<Self> {
+    pub(crate) fn parse_with_prefix(path: &str, prefix: &str) -> Option<Self> {
         let tail = path.strip_prefix(prefix)?;
         let (writer, file) = tail.split_once('/')?;
         let (sequence, hash) = file.strip_suffix(".bin")?.split_once('-')?;
@@ -111,18 +111,19 @@ impl PublishedReplica {
         snapshot: &ReplicaSnapshot,
     ) -> Result<Self, SyncError> {
         let mut replica = SyncReplica::load(snapshot, writer)?;
+        let snapshot = replica.fixed_snapshot()?;
         Ok(Self {
-            schema: PUBLICATION_SCHEMA_VERSION,
+            schema: snapshot.schema,
             writer,
             sequence,
-            replica: replica.fixed_snapshot()?,
+            replica: snapshot,
             secret_objects: Default::default(),
         })
     }
 
     pub fn validate_fixed(&self) -> Result<(), SyncError> {
-        if self.schema != PUBLICATION_SCHEMA_VERSION
-            || self.replica.schema != 5
+        if !matches!(self.schema, 5 | 6)
+            || self.replica.schema != self.schema
             || !self.secret_objects.is_empty()
         {
             return Err(SyncError::InvalidReplica);

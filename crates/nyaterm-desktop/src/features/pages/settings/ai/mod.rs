@@ -1,12 +1,14 @@
 mod agents;
 mod general;
+mod mcp_activity;
+mod mcp_setup;
 mod mcp_tasks;
 mod models;
 mod rules;
 mod section;
 
 use crate::theme::ThemePalette;
-use gpui::{FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
+use gpui::{IntoElement, SharedString, div, prelude::*, px, rgb};
 
 fn ai_card(
     palette: ThemePalette,
@@ -14,34 +16,28 @@ fn ai_card(
     action: impl IntoElement,
     content: impl IntoElement,
 ) -> gpui::Div {
-    div()
-        .min_w_0()
-        .rounded_xl()
-        .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.surface))
-        .overflow_hidden()
-        .child(
-            div()
-                .px_5()
-                .py_4()
-                .border_b_1()
-                .border_color(rgb(palette.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(action),
-        )
-        .child(div().px_5().py_5().min_w_0().child(content))
+    nyaterm_ui::presentation::forms::ai_card_body(
+        palette,
+        title.into_any_element(),
+        action.into_any_element(),
+        content.into_any_element(),
+    )
+}
+
+fn ai_section(
+    palette: ThemePalette,
+    title: impl IntoElement,
+    action: impl IntoElement,
+    content: impl IntoElement,
+) -> gpui::Div {
+    nyaterm_ui::presentation::forms::settings_section_body(
+        palette,
+        Some(title.into_any_element()),
+        None,
+        Some(action.into_any_element()),
+        content.into_any_element(),
+        nyaterm_ui::presentation::forms::SettingsSectionStyle::Plain,
+    )
 }
 
 fn ai_provider_row(
@@ -73,30 +69,10 @@ fn ai_field(
     desc: Option<SharedString>,
     control: impl IntoElement,
 ) -> gpui::Div {
-    div()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label.into()),
-                )
-                .when_some(desc, |body, desc| {
-                    body.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.text_muted))
-                            .child(desc),
-                    )
-                }),
-        )
-        .child(div().w_full().min_w_0().child(control))
+    nyaterm_ui::presentation::forms::ai_field_body(
+        palette,
+        label.into(),
+        desc,
+        control.into_any_element(),
+    )
 }

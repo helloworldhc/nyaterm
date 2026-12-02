@@ -347,8 +347,10 @@ pub struct SshSessionConfig {
     pub username: String,
     pub password: Option<SecretString>,
     pub key_auth: Option<SshKeyAuthConfig>,
+    pub security_keys: Option<Arc<crate::security_key::SecurityKeyService>>,
     pub agent_auth: bool,
     pub agent_endpoint: SshAgentEndpoint,
+    pub agent_auth_policy: nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy,
     /// Only interactive terminal sessions request forwarding. Shared configs
     /// used by SFTP, tunnels and jump hosts never request it themselves.
     pub agent_forwarding: bool,
@@ -362,11 +364,16 @@ pub struct SshSessionConfig {
     pub allow_none_auth: bool,
     pub backspace_mode: String,
     pub profile: SshSessionProfile,
+    /// Explicit opt-in for insecure 512–1023-bit RSA host keys; defaults off.
+    pub allow_short_rsa_host_keys: bool,
     /// Only resource-management services enforce this flag; SSH channels remain available.
     pub ssh_compatibility_mode: bool,
     pub term: String,
     pub x11_forwarding: bool,
     pub x11_display: String,
+    /// Ephemeral endpoint and lifetime; never retain in restart configurations.
+    pub x11_provider: Option<Arc<dyn nyaterm_core::x11::X11ServerProvider>>,
+    pub x11_connection: Option<nyaterm_core::x11::X11Connection>,
     pub encoding: String,
     pub ssh_algorithms: Option<SshAlgorithmPreferences>,
     pub sftp: SftpSettings,
@@ -558,6 +565,7 @@ impl std::fmt::Debug for SshSessionConfig {
             .field("key_auth", &self.key_auth.as_ref().map(|_| "<redacted>"))
             .field("agent_auth", &self.agent_auth)
             .field("agent_endpoint", &self.agent_endpoint)
+            .field("agent_auth_policy", &self.agent_auth_policy)
             .field("agent_forwarding", &self.agent_forwarding)
             .field(
                 "agent_forwarding_config",
@@ -632,6 +640,7 @@ pub trait SshHostKeyVerifier: Send + Sync {
 pub enum SshCredentialPromptKind {
     Password,
     KeyPassphrase,
+    SecurityKeyPin,
     KeyboardInteractive,
 }
 
@@ -644,6 +653,8 @@ pub enum SshCredentialPromptReason {
     PublickeyRejected,
     KeyRejectedPasswordFallback,
     DockerElevation,
+    SecurityKeyPinRequired,
+    SecurityKeyPinInvalid,
     KeyPassphraseRequired,
     KeyPassphraseRejected,
     KeyboardInteractive,
@@ -746,8 +757,12 @@ pub trait SshCredentialProvider: Send + Sync {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SshAgentPromptPhase {
+    SecurityKeyQueued,
+    SecurityKeyTouch,
+    SecurityKeySystem,
     Connect,
     ListIdentities,
+    SelectIdentities,
     Sign,
 }
 
@@ -770,6 +785,21 @@ pub enum SshAgentPromptAction {
 
 /// 可在签名过程中更新状态的 SSH Agent 认证提示。
 pub trait SshAgentPromptRequest: Send + Sync {
+    /// Nonblocking action polling for native hardware operations.
+    fn try_action(&self) -> Result<Option<SshAgentPromptAction>, String> {
+        Ok(None)
+    }
+
+    /// Update a pending operation without turning it into a retryable failure.
+    fn update_pending(&self, _prompt: &SshAgentPrompt) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Opaque native owner, supplied by desktop when the prompt is displayed.
+    fn native_parent_window(&self) -> Option<usize> {
+        None
+    }
+
     /// 阻塞等待 UI 提供操作，或直到提示超时。
     fn wait_action(&self) -> Result<SshAgentPromptAction, String>;
 
@@ -826,8 +856,10 @@ impl Default for SshSessionConfig {
             username: "root".to_string(),
             password: None,
             key_auth: None,
+            security_keys: None,
             agent_auth: false,
             agent_endpoint: SshAgentEndpoint::Auto,
+            agent_auth_policy: Default::default(),
             agent_forwarding: false,
             agent_forwarding_config: None,
             otp_id: None,
@@ -837,10 +869,13 @@ impl Default for SshSessionConfig {
             allow_none_auth: false,
             backspace_mode: "del".to_string(),
             profile: SshSessionProfile::Standard,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             term: "xterm-256color".to_string(),
             x11_forwarding: false,
             x11_display: String::new(),
+            x11_provider: None,
+            x11_connection: None,
             encoding: "UTF-8".to_string(),
             ssh_algorithms: None,
             sftp: SftpSettings::default(),
@@ -1029,6 +1064,7 @@ mod tests {
                 assert!(!original.ssh_compatibility_mode);
                 assert!(original.ensure_remote_resource_probes_allowed().is_ok());
                 let compatible = SshSessionConfig {
+                    allow_short_rsa_host_keys: false,
                     ssh_compatibility_mode: true,
                     ..original.clone()
                 };

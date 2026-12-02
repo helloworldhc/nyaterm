@@ -12,6 +12,31 @@ pub(in crate::features) struct FileManagerSeed {
     pub right_path: Option<RemoteFilePath>,
 }
 
+/// Derived queue rows and viewport; transfer jobs remain owned by the app.
+pub(super) struct FileManagerQueuePresentation {
+    pub rows: Vec<nyaterm_file_browser_gpui::queue::QueueRow>,
+    pub visible: Vec<usize>,
+    pub positions: std::collections::HashMap<String, usize>,
+    pub scroll: gpui::ListState,
+    pub dirty: bool,
+    pub active_count: usize,
+    pub failed_count: usize,
+}
+
+impl Default for FileManagerQueuePresentation {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            visible: Vec::new(),
+            positions: Default::default(),
+            scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(100.)),
+            dirty: true,
+            active_count: 0,
+            failed_count: 0,
+        }
+    }
+}
+
 pub(in crate::features) struct FileManagerWorkspace {
     pub(in crate::features) app: WeakEntity<NyaTermApp>,
     pub id: String,
@@ -20,6 +45,7 @@ pub(in crate::features) struct FileManagerWorkspace {
     pub active: PaneId,
     pub split_percent: u8,
     pub queue_expanded: bool,
+    pub(super) queue_presentation: FileManagerQueuePresentation,
     pub queue_height: f32,
     pub queue_filter: FileManagerQueueFilter,
     pub show_all_jobs: bool,
@@ -41,13 +67,7 @@ pub(in crate::features) struct FileManagerWorkspace {
     pub(super) queue_resize: Option<(f32, f32)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::features) enum FileManagerQueueFilter {
-    All,
-    Active,
-    Completed,
-    Failed,
-}
+pub(in crate::features) use nyaterm_file_browser_gpui::queue::FileManagerQueueFilter;
 
 pub(in crate::features) struct FileManagerListResult {
     pub pane: PaneId,
@@ -65,24 +85,55 @@ impl FileManagerWorkspace {
         seed: FileManagerSeed,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observation = cx.observe(&app, |this, app, cx| {
-            let can_bind = [&this.left, &this.right].into_iter().any(|pane| {
-                if let PaneEndpoint::OfflineConnection(id) = &pane.endpoint {
-                    app.read(cx)
-                        .session_id_for_connection(id)
-                        .is_some_and(|session| !app.read(cx).session.is_disconnected(&session))
-                } else {
-                    false
+        let observation =
+            cx.observe(&app, |this, app, cx| {
+                this.queue_presentation.dirty = true;
+                for pane in [&mut this.left, &mut this.right] {
+                    if pane.completion.source.as_ref().is_some_and(
+                        |(endpoint, access, generation)| {
+                            endpoint != &pane.endpoint
+                                || *generation != pane.generation
+                                || !pane.path_editing
+                                || endpoint
+                                    .session_id()
+                                    .is_some_and(|id| app.read(cx).session.is_disconnected(id))
+                                || *access
+                                    != endpoint
+                                        .session_id()
+                                        .and_then(|id| app.read(cx).file_access_generation(id))
+                        },
+                    ) {
+                        pane.completion.reset();
+                    }
+                    if let Some(super::pane::PanePathMenu::Children {
+                        access_generation, ..
+                    }) = &pane.path_menu
+                        && *access_generation
+                            != pane
+                                .endpoint
+                                .session_id()
+                                .and_then(|id| app.read(cx).file_access_generation(id))
+                    {
+                        pane.path_menu = None;
+                    }
                 }
-            });
-            if can_bind {
-                let app = app.downgrade();
-                cx.defer(move |cx| {
-                    let _ = app.update(cx, |app, cx| app.bind_file_manager_sources(cx));
+                let can_bind = [&this.left, &this.right].into_iter().any(|pane| {
+                    if let PaneEndpoint::OfflineConnection(id) = &pane.endpoint {
+                        app.read(cx)
+                            .session_id_for_connection(id)
+                            .is_some_and(|session| !app.read(cx).session.is_disconnected(&session))
+                    } else {
+                        false
+                    }
                 });
-            }
-            cx.notify();
-        });
+                if can_bind {
+                    let app = app.downgrade();
+                    cx.defer(move |cx| {
+                        let _ = app.update(cx, |app, cx| app.bind_file_manager_sources(cx));
+                    });
+                }
+                cx.notify();
+            });
         let mut workspace = Self {
             app: app.downgrade(),
             id,
@@ -91,6 +142,7 @@ impl FileManagerWorkspace {
             active: PaneId::Left,
             split_percent: 50,
             queue_expanded: false,
+            queue_presentation: FileManagerQueuePresentation::default(),
             queue_height: 160.,
             queue_filter: FileManagerQueueFilter::All,
             show_all_jobs: false,
@@ -132,6 +184,8 @@ impl FileManagerWorkspace {
         self.right.generation = self.right.generation.wrapping_add(1);
         self.left.loading = false;
         self.right.loading = false;
+        self.left.path_menu = None;
+        self.right.path_menu = None;
         cx.notify();
     }
 
@@ -169,8 +223,12 @@ impl FileManagerWorkspace {
         self.right.generation = generation;
         self.left.loading = false;
         self.right.loading = false;
+        self.left.path_menu = None;
+        self.right.path_menu = None;
         self.left.path_editing = false;
+        self.left.completion.reset();
         self.right.path_editing = false;
+        self.right.completion.reset();
         self.active = self.active.other();
     }
 

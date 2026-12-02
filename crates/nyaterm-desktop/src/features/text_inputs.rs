@@ -11,42 +11,24 @@
 //! A panel needs no state of its own beyond the value it already keeps, and
 //! edits arrive as one event with the id attached.
 
+pub(in crate::features) use nyaterm_ui::presentation::number_input_box_from_state;
 use std::collections::HashMap;
 
 use gpui::{
-    App, AppContext, BoxShadow, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rgb,
+    App, AppContext, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use nyaterm_ui::{
     NYA_FORM_CONTROL_HEIGHT_PX, NyaInput, NyaInputEvent, NyaInputKind, NyaInputShell,
-    NyaInputState, NyaNumberInput, NyaNumberInputEvent, NyaNumberInputOptions, NyaNumberInputState,
-    NyaSearchInput,
+    NyaInputState, NyaNumberInputEvent, NyaNumberInputOptions, NyaNumberInputState, NyaSearchInput,
 };
 
 use super::NyaTermApp;
 
-pub(in crate::features) const ORDINARY_INPUT_SHELL_PADDING_X_PX: f32 = 4.;
-
-pub(in crate::features) fn ordinary_input_shell_border_color(
-    palette: crate::theme::ThemePalette,
-    focused: bool,
-) -> Rgba {
-    rgb(if focused {
-        palette.focus_ring
-    } else {
-        palette.border
-    })
-}
-
-pub(in crate::features) fn ordinary_input_focus_ring(
-    palette: crate::theme::ThemePalette,
-) -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(0.), rgb(palette.focus_ring).alpha(0.32).into())
-            .spread_radius(px(2.)),
-    ]
-}
+pub(in crate::features) use nyaterm_ui::input_chrome::{
+    ORDINARY_INPUT_SHELL_PADDING_X_PX, ordinary_input_focus_ring, ordinary_input_shell_border_color,
+};
 
 /// How a field should behave, for the one call that creates it.
 ///
@@ -153,6 +135,18 @@ pub(in crate::features) struct TextInputRegistry {
 }
 
 impl NyaTermApp {
+    pub(in crate::features) fn retain_acp_inputs(
+        &mut self,
+        valid: &std::collections::HashSet<String>,
+    ) {
+        self.text_inputs
+            .fields
+            .retain(|id, _| !id.starts_with("ai.agent.") || valid.contains(id.as_ref()));
+        self.text_inputs
+            .subscriptions
+            .retain(|id, _| !id.starts_with("ai.agent.") || valid.contains(id.as_ref()));
+    }
+
     /// Navigation and locking hide values without discarding unsaved drafts.
     pub(in crate::features) fn hide_secret_inputs(&mut self, cx: &mut Context<Self>) {
         self.hide_ai_provider_secret(cx);
@@ -289,6 +283,10 @@ impl NyaTermApp {
                         }
                     }
                     NyaInputEvent::Blurred(_) => {
+                        if subscription_id.as_ref() == "transfer.browser.path" {
+                            app.transfer.path_completion_mut().hide();
+                            app.defer_transfer_panel_snapshot_flush(cx);
+                        }
                         if let Some(host) = subscription_id.strip_prefix("tmux.command.") {
                             app.on_tmux_command_blurred(host, cx);
                         }
@@ -557,10 +555,18 @@ impl NyaTermApp {
             self.apply_quick_command_category_rename(text, cx);
         } else if id.as_ref() == "quick-command.category-create" {
             self.apply_quick_command_category_create(text, cx);
-        } else if id.as_ref() == "send-command.draft" {
-            self.apply_send_command_draft(text, cx);
-        } else if let Some(control) = id.strip_prefix("send-command.") {
-            self.apply_send_command_control_input(control, text, cx);
+        } else if let Some((tab_id, control)) =
+            crate::features::panels::SendCommandTabId::parse_input(&id)
+        {
+            if control == "draft" {
+                if self.send_command.apply_tab_draft(tab_id, text)
+                    && self.send_command.active_id() == tab_id
+                {
+                    cx.notify();
+                }
+            } else {
+                self.apply_send_command_control_input(&id, text, cx);
+            }
         } else if let Some(field) = id.strip_prefix("security.editor.") {
             self.apply_security_editor_input(field, text, cx);
         } else if id.starts_with("ai.agent-answer.") {
@@ -619,6 +625,8 @@ impl NyaTermApp {
             self.apply_ai_action_input(field_id, text, cx);
         } else if let Some(group_key) = id.strip_prefix("ai.settings.manual-model.") {
             self.apply_ai_manual_model_input(group_key, text, cx);
+        } else if let Some(rest) = id.strip_prefix("ai.agent.") {
+            self.apply_acp_profile_input(rest, text, cx);
         } else if let Some(rest) = id.strip_prefix("ai.credential.") {
             self.apply_ai_credential_input(rest, text, cx);
         } else if let Some(field) = id
@@ -654,8 +662,6 @@ impl NyaTermApp {
             self.apply_interaction_word_separators(text, cx);
         } else if id.as_ref() == "settings.terminal.x11-display" {
             self.apply_terminal_x11_display(text, cx);
-        } else if id.as_ref() == "settings.android.adb-path" {
-            self.apply_android_adb_path(text, cx);
         } else if id.as_ref() == "settings.terminal.timestamp-format" {
             self.apply_terminal_timestamp_format(text, cx);
         } else if id.as_ref() == "settings.security.master-password" {
@@ -670,6 +676,10 @@ impl NyaTermApp {
             self.apply_transfer_default_editor(text, cx);
         } else if id.as_ref() == "settings.transfer.default-permissions" {
             self.apply_transfer_file_permissions(text, cx);
+        } else if id.starts_with("networktools.") {
+            // The configuration form derives its field errors from the current
+            // input values on every render, so typing must repaint the window.
+            cx.notify();
         }
         if remote_panel_input {
             self.defer_remote_panel_snapshot_flush(cx);
@@ -824,34 +834,6 @@ fn parse_u32_input(text: &str) -> Option<u32> {
 
 fn parse_u64_input(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok()
-}
-
-/// The number-input box, built from a state entity the caller already holds.
-///
-/// Split out of `number_input_box` so a panel rendering from a snapshot can build the box
-/// without reaching for the app -- the app creates the entity at flush time and hands the
-/// handle over.
-pub(in crate::features) fn number_input_box_from_state(
-    id: SharedString,
-    palette: crate::theme::ThemePalette,
-    field: Entity<NyaNumberInputState>,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        // The form or toolbar owns the width, just as for text inputs and selects.
-        .w_full()
-        .h(px(NYA_FORM_CONTROL_HEIGHT_PX))
-        .min_w_0()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .text_xs()
-                .text_color(rgb(palette.text))
-                .child(NyaNumberInput::new(&field)),
-        )
 }
 
 #[cfg(test)]

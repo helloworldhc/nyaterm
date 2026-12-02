@@ -83,6 +83,27 @@ impl NyaTermApp {
                     details.push((t!("sessionInfo.workingDir"), dir.display().to_string()));
                 }
             }
+            SessionLaunchConfig::Et(config) => {
+                details.push((t!("sessionInfo.launch"), "ET".into()));
+                details.push((t!("sessionInfo.host"), config.ssh.host.clone()));
+                details.push((t!("sessionInfo.port"), config.ssh.port.to_string()));
+                details.push((t!("sessionInfo.username"), config.ssh.username.clone()));
+                details.push((
+                    t!("et.tcpHost"),
+                    if config.settings.tcp_host.is_empty() {
+                        config.ssh.host.clone()
+                    } else {
+                        config.settings.tcp_host.clone()
+                    },
+                ));
+                details.push((t!("et.tcpPort"), config.settings.tcp_port.to_string()));
+            }
+            SessionLaunchConfig::Mosh(config) => {
+                details.push((t!("sessionInfo.launch"), "Mosh".into()));
+                details.push((t!("sessionInfo.host"), config.ssh.host.clone()));
+                details.push((t!("sessionInfo.port"), config.ssh.port.to_string()));
+                details.push((t!("sessionInfo.username"), config.ssh.username.clone()));
+            }
             SessionLaunchConfig::Ssh(config) => {
                 details.push((t!("sessionInfo.launch"), t!("sessionInfo.ssh").to_string()));
                 details.push((t!("sessionInfo.host"), config.host.clone()));
@@ -221,20 +242,24 @@ impl NyaTermApp {
                     t!("sessionInfo.codecs"),
                     if native_engine {
                         t!("sessionInfo.windowsManaged").to_string()
-                    } else if config.display.advertises_graphics_pipeline() {
-                        t!("sessionInfo.notMeasured").to_string()
                     } else {
-                        t!("sessionInfo.bitmapUpdates").to_string()
+                        t!("sessionInfo.notMeasured").to_string()
                     },
                 ));
                 details.push((
                     t!("sessionInfo.graphicsPipeline"),
                     if native_engine {
                         t!("sessionInfo.windowsManaged").to_string()
-                    } else if config.display.advertises_graphics_pipeline() {
-                        yes()
                     } else {
-                        no()
+                        format!(
+                            "{} ({})",
+                            if config.display.graphics_pipeline {
+                                yes()
+                            } else {
+                                no()
+                            },
+                            t!("sessionInfo.notMeasured"),
+                        )
                     },
                 ));
                 details.push((
@@ -289,10 +314,25 @@ impl NyaTermApp {
                     },
                 ));
             }
+            SessionLaunchConfig::Spice(config) => {
+                details.push((t!("sessionInfo.launch"), "SPICE".into()));
+                if let Some((host, port)) = config.public_endpoint() {
+                    details.push((t!("sessionInfo.host"), host.to_owned()));
+                    details.push((t!("sessionInfo.port"), port.to_string()));
+                }
+            }
             SessionLaunchConfig::Vnc(config) => {
                 details.push((t!("sessionInfo.launch"), "VNC".to_string()));
                 details.push((t!("sessionInfo.host"), config.host.clone()));
                 details.push((t!("sessionInfo.port"), config.port.to_string()));
+            }
+            SessionLaunchConfig::Ftp(config) => {
+                details.push((t!("sessionInfo.launch"), "FTP".to_string()));
+                details.push((t!("sessionInfo.host"), config.host.clone()));
+                details.push((t!("sessionInfo.port"), config.port.to_string()));
+                if !config.username.trim().is_empty() {
+                    details.push((t!("sessionInfo.username"), config.username.clone()));
+                }
             }
         }
 
@@ -310,6 +350,12 @@ impl NyaTermApp {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self
+            .terminal_local_mode_session()
+            .is_some_and(|owner| owner != session_id)
+        {
+            self.exit_terminal_local_mode(cx);
+        }
         self.ensure_sftp_session_view(session_id, cx);
         if let Some(view) = self.file_manager.workspace(&format!("sftp-{session_id}")) {
             view.update(cx, |view, cx| view.request_focus(cx));
@@ -322,6 +368,9 @@ impl NyaTermApp {
         let previous_session_id = self.session.active_id_owned();
         let switching_sessions = previous_session_id.as_deref() != Some(session_id);
         if switching_sessions {
+            if let Some(previous) = previous_session_id.as_deref() {
+                self.revoke_rdp_clipboard(Some(previous), cx);
+            }
             self.close_action_link_menu(cx);
             self.clear_terminal_composition(cx);
             if let Some(previous_id) = previous_session_id.as_deref() {
@@ -350,6 +399,9 @@ impl NyaTermApp {
         }
 
         self.session.select_active_session(session_id);
+        if switching_sessions {
+            self.switch_terminal_find_pane(previous_session_id.as_deref(), session_id, cx);
+        }
         self.remote_desktop.release_inactive_textures(session_id);
         self.sync_ai_active_scope(cx);
         if switching_sessions {

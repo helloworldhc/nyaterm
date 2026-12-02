@@ -1,3 +1,4 @@
+use crate::app_shell::idle_lock::ScreenLockReason;
 use rust_i18n::t;
 
 use gpui::{Context, KeyDownEvent, Window};
@@ -24,12 +25,22 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_shared_screen_lock_for_reason(locked, ScreenLockReason::Manual, window, cx);
+    }
+
+    pub(crate) fn apply_shared_screen_lock_for_reason(
+        &mut self,
+        locked: bool,
+        reason: ScreenLockReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !locked {
             self.security.deactivate_screen_lock();
             let restore_focus = self.security.take_screen_lock_restore_focus();
-            self.ensure_idle_lock_clock(cx);
             self.forget_text_inputs("lock-screen.password");
             self.shell.set_status("screen unlocked".to_string());
+            self.networktools_resume_after_unlock(cx);
             if let Some(focus) = restore_focus {
                 window.focus(&focus, cx);
             }
@@ -38,11 +49,16 @@ impl NyaTermApp {
             cx.notify();
             return;
         }
+        self.networktools_suspend_for_lock(cx);
         self.stop_mcp_background_operations(cx);
         self.cancel_file_sudo_prompt(cx);
         self.hide_secret_inputs(cx);
         self.security.remember_screen_lock_focus(window.focused(cx));
-        self.security.activate_screen_lock(String::new());
+        if reason == ScreenLockReason::Idle {
+            self.security.activate_idle_screen_lock();
+        } else {
+            self.security.activate_screen_lock(String::new());
+        }
         self.reconcile_command_suggestion_availability(cx);
         self.forget_text_inputs("security.unlock.password");
         self.forget_text_inputs("security.editor.");
@@ -62,10 +78,9 @@ impl NyaTermApp {
     pub(in crate::features) fn unlock_app(&mut self, cx: &mut Context<Self>) {
         self.security.deactivate_screen_lock();
         let restore_focus = self.security.take_screen_lock_restore_focus();
-        // Unlocking resets the idle timer, so the clock starts counting again.
-        self.ensure_idle_lock_clock(cx);
         self.forget_text_inputs("lock-screen.password");
         self.shell.set_status("screen unlocked".to_string());
+        self.networktools_resume_after_unlock(cx);
         self.broadcast_screen_lock(false, cx);
         cx.spawn(async move |this, cx| {
             let _ = NyaTermApp::update_in_main_window(&this, cx, |this, window, cx| {
@@ -82,14 +97,19 @@ impl NyaTermApp {
         cx.notify();
     }
 
-    fn broadcast_screen_lock(&self, locked: bool, cx: &mut Context<Self>) {
+    pub(in crate::features) fn broadcast_screen_lock(&self, locked: bool, cx: &mut Context<Self>) {
+        let reason = if self.security.screen_lock_is_idle() {
+            ScreenLockReason::Idle
+        } else {
+            ScreenLockReason::Manual
+        };
         let Some(controller) = self.desktop_controller.clone() else {
             return;
         };
         let workspace_id = self.workspace_id;
         cx.defer(move |cx| {
             let _ = controller.update(cx, |controller, cx| {
-                controller.set_screen_locked(locked, workspace_id, cx)
+                controller.set_screen_locked_for_reason(locked, Some(workspace_id), reason, cx)
             });
         });
     }
@@ -314,15 +334,17 @@ impl NyaTermApp {
         for session in &sessions {
             match session.kind {
                 SessionKind::LocalPty => local_sessions += 1,
-                SessionKind::Ssh => ssh_sessions += 1,
+                SessionKind::Et | SessionKind::Mosh | SessionKind::Ssh => ssh_sessions += 1,
                 SessionKind::Telnet => telnet_sessions += 1,
                 SessionKind::RawTcp => raw_tcp_sessions += 1,
                 SessionKind::Serial => serial_sessions += 1,
                 SessionKind::Rdp => {}
                 SessionKind::Vnc
+                | SessionKind::Spice
                 | SessionKind::AdbShell
                 | SessionKind::AdbFiles
                 | SessionKind::AdbScreen => {}
+                SessionKind::Ftp => {}
             }
         }
 

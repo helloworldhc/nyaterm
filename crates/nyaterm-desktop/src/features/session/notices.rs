@@ -51,9 +51,22 @@ pub(in crate::features) struct SessionNoticeEntry {
 pub(in crate::features) struct SessionNotices {
     entries: Vec<SessionNoticeEntry>,
     pub expanded: bool,
+    dismissed_connection: Option<ConnectionNoticePhase>,
+}
+
+/// Presentation identity only; connection state remains owned by session/start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::features) enum ConnectionNoticePhase {
+    Disconnected,
+    Reconnecting,
+    Failed,
 }
 
 impl SessionNotices {
+    pub(in crate::features) fn connection_is_visible(&self, phase: ConnectionNoticePhase) -> bool {
+        self.dismissed_connection != Some(phase)
+    }
+
     pub(in crate::features) fn visible(
         &self,
     ) -> impl DoubleEndedIterator<Item = &SessionNoticeEntry> {
@@ -67,6 +80,18 @@ impl SessionNotices {
     }
 
     fn push(&mut self, kind: SessionNoticeKind) -> bool {
+        if matches!(
+            kind,
+            SessionNoticeKind::Transport(
+                SessionNotice::MoshNetwork { online: true, .. }
+                    | SessionNotice::EtNetwork { online: true }
+            )
+        ) {
+            let before = self.entries.len();
+            self.entries
+                .retain(|entry| entry.kind.category() != kind.category());
+            return before != self.entries.len();
+        }
         if let Some(index) = self
             .entries
             .iter()
@@ -86,6 +111,13 @@ impl SessionNotices {
             }
             if entry.kind == kind {
                 entry.count = entry.count.saturating_add(1);
+                // Each reset is a new loss event, not a repeated status snapshot.
+                if matches!(
+                    kind,
+                    SessionNoticeKind::Transport(SessionNotice::EtHistoryReset)
+                ) {
+                    entry.dismissed = false;
+                }
                 return !entry.dismissed;
             }
             self.entries.remove(index);
@@ -96,20 +128,8 @@ impl SessionNotices {
             count: 1,
             dismissed: false,
         });
+        self.dismissed_connection = None;
         true
-    }
-
-    pub(in crate::features) fn dismiss(&mut self, category: &str) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.kind.category() == category)
-        {
-            entry.dismissed = true;
-        }
-        if self.visible().next().is_none() {
-            self.expanded = false;
-        }
     }
 }
 
@@ -119,6 +139,25 @@ pub(in crate::features) struct SessionNoticeState {
 }
 
 impl SessionNoticeState {
+    pub(in crate::features) fn begin_reconnect(&mut self, session_id: &str) {
+        let notices = self.sessions.entry(session_id.to_owned()).or_default();
+        notices.dismissed_connection = None;
+        notices.expanded = false;
+    }
+
+    pub(in crate::features) fn dismiss_all(
+        &mut self,
+        session_id: &str,
+        connection: Option<ConnectionNoticePhase>,
+    ) {
+        let notices = self.sessions.entry(session_id.to_owned()).or_default();
+        for entry in &mut notices.entries {
+            entry.dismissed = true;
+        }
+        notices.dismissed_connection = connection;
+        notices.expanded = false;
+    }
+
     pub(in crate::features) fn push(&mut self, session_id: &str, kind: SessionNoticeKind) -> bool {
         self.sessions
             .entry(session_id.to_owned())
@@ -130,16 +169,9 @@ impl SessionNoticeState {
         self.sessions.get(session_id)
     }
 
-    pub(in crate::features) fn dismiss(&mut self, session_id: &str, category: &str) {
-        if let Some(notices) = self.sessions.get_mut(session_id) {
-            notices.dismiss(category);
-        }
-    }
-
     pub(in crate::features) fn toggle_expanded(&mut self, session_id: &str) {
-        if let Some(notices) = self.sessions.get_mut(session_id) {
-            notices.expanded = !notices.expanded;
-        }
+        let notices = self.sessions.entry(session_id.to_owned()).or_default();
+        notices.expanded = !notices.expanded;
     }
 
     pub(in crate::features) fn take(&mut self, session_id: &str) -> Option<SessionNotices> {
@@ -157,13 +189,97 @@ impl SessionNoticeState {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionNoticeKind, SessionNoticeState};
+    use super::{ConnectionNoticePhase, SessionNoticeKind, SessionNoticeState};
+    use nyaterm_transport::session_notice::SessionNotice;
+
+    #[test]
+    fn et_recovery_preserves_history_loss_until_dismissed() {
+        let mut state = SessionNoticeState::default();
+        state.push(
+            "et",
+            SessionNoticeKind::Transport(SessionNotice::EtNetwork { online: false }),
+        );
+        state.push(
+            "et",
+            SessionNoticeKind::Transport(SessionNotice::EtHistoryReset),
+        );
+        state.push(
+            "et",
+            SessionNoticeKind::Transport(SessionNotice::EtNetwork { online: true }),
+        );
+        let notices = state.get("et").unwrap();
+        assert_eq!(notices.visible().count(), 1);
+        assert!(matches!(
+            notices.visible().next().unwrap().kind,
+            SessionNoticeKind::Transport(SessionNotice::EtHistoryReset)
+        ));
+        state.dismiss_all("et", None);
+        state.push(
+            "et",
+            SessionNoticeKind::Transport(SessionNotice::EtNetwork { online: true }),
+        );
+        assert_eq!(state.get("et").unwrap().visible().count(), 0);
+        assert!(state.push(
+            "et",
+            SessionNoticeKind::Transport(SessionNotice::EtHistoryReset)
+        ));
+        assert_eq!(state.get("et").unwrap().visible().count(), 1);
+    }
+
+    #[test]
+    fn closing_connection_status_hides_only_that_phase_and_retry_reopens_it() {
+        let mut state = SessionNoticeState::default();
+        state.push("s1", SessionNoticeKind::Disconnected("offline".into()));
+        state.push("s1", SessionNoticeKind::Error("read failed".into()));
+        state.toggle_expanded("s1");
+        state.dismiss_all("s1", Some(ConnectionNoticePhase::Disconnected));
+        let notices = state.get("s1").unwrap();
+        assert_eq!(notices.visible().count(), 0);
+        assert!(!notices.expanded);
+        assert!(!notices.connection_is_visible(ConnectionNoticePhase::Disconnected));
+        state.begin_reconnect("s1");
+        assert!(
+            state
+                .get("s1")
+                .unwrap()
+                .connection_is_visible(ConnectionNoticePhase::Reconnecting)
+        );
+        state.dismiss_all("s1", Some(ConnectionNoticePhase::Reconnecting));
+        assert!(
+            state
+                .get("s1")
+                .unwrap()
+                .connection_is_visible(ConnectionNoticePhase::Failed)
+        );
+        state.dismiss_all("s1", Some(ConnectionNoticePhase::Failed));
+        assert!(
+            !state
+                .get("s1")
+                .unwrap()
+                .connection_is_visible(ConnectionNoticePhase::Failed)
+        );
+        state.begin_reconnect("s1");
+        assert!(
+            state
+                .get("s1")
+                .unwrap()
+                .connection_is_visible(ConnectionNoticePhase::Failed)
+        );
+        state.dismiss_all("s1", Some(ConnectionNoticePhase::Failed));
+        state.push("s1", SessionNoticeKind::Error("new failure".into()));
+        assert!(
+            state
+                .get("s1")
+                .unwrap()
+                .connection_is_visible(ConnectionNoticePhase::Failed)
+        );
+    }
 
     #[test]
     fn dismissed_repeats_stay_closed_but_changed_errors_reappear() {
         let mut state = SessionNoticeState::default();
         state.push("s1", SessionNoticeKind::Error("closed".into()));
-        state.dismiss("s1", "session-error");
+        state.dismiss_all("s1", None);
         assert!(!state.push("s1", SessionNoticeKind::Error("closed".into())));
         assert_eq!(state.get("s1").unwrap().visible().count(), 0);
         state.push("s1", SessionNoticeKind::Error("unavailable".into()));
@@ -179,7 +295,7 @@ mod tests {
         let entry = state.get("s1").unwrap().visible().next().unwrap();
         assert!(matches!(entry.kind, SessionNoticeKind::OutputDropped(30)));
         assert_eq!(entry.count, 2);
-        state.dismiss("s1", "output-dropped");
+        state.dismiss_all("s1", None);
         assert!(!state.push("s1", SessionNoticeKind::OutputDropped(40)));
     }
 
@@ -188,7 +304,7 @@ mod tests {
         let mut source = SessionNoticeState::default();
         source.push("s1", SessionNoticeKind::Error("closed".into()));
         source.push("s2", SessionNoticeKind::OutputDropped(5));
-        source.dismiss("s1", "session-error");
+        source.dismiss_all("s1", None);
         let bundle = source.take("s1").unwrap();
         let mut target = SessionNoticeState::default();
         target.insert("s1".into(), bundle);

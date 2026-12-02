@@ -7,6 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+semver.workspace = true
+nyaterm-x11.workspace = true
+nyaterm-remote-monitor-gpui.workspace = true
+nyaterm-connections-gpui.workspace = true
+nyaterm-file-browser-gpui.workspace = true
+nyaterm-ai-gpui.workspace = true
+nyaterm-notes-gpui.workspace = true
+nyaterm-host-tools-gpui.workspace = true
+nyaterm-executor.workspace = true
 nyaterm-completion-runtime.workspace = true
 nyaterm-i18n.workspace = true
 tempfile.workspace = true
@@ -25,6 +35,7 @@ nyaterm-core.workspace = true
 nyaterm-android.workspace = true
 nyaterm-mcp-protocol.workspace = true
 nyaterm-mcp-host.workspace = true
+nyaterm-browser.workspace = true
 nyaterm-otp.workspace = true
 nyaterm-preview.workspace = true
 nyaterm-translation-client.workspace = true
@@ -47,6 +58,7 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+same-file.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["rt"] }
@@ -59,6 +71,12 @@ zip.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+nyaterm-connections-gpui = { workspace = true, features = ["test-support"] }
+nyaterm-android = { workspace = true, features = ["test-support"] }
+nyaterm-agent-client = { workspace = true, features = ["test-support"] }
+gpui-kit-assets.workspace = true
+nyaterm-remote-monitor-gpui = { workspace = true, features = ["test-support"] }
+nyaterm-host-tools-gpui = { workspace = true, features = ["test-support"] }
 nyaterm-terminal-runtime = { workspace = true, features = ["test-support"] }
 russh.workspace = true
 nyaterm-recording = { workspace = true, features = ["test-support"] }

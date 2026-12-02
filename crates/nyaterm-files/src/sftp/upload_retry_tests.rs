@@ -42,6 +42,208 @@ fn options(
 }
 
 #[test]
+fn different_path_and_handle_modes_allow_new_overwrite_and_retried_uploads() -> anyhow::Result<()> {
+    // Windows OpenSSH uses ACL/extension-derived modes for STAT and CRT modes
+    // for FSTAT. Exercise both CRT permission projections and the application's
+    // default 0644, as well as an explicitly restricted 0600 creation mode.
+    for configured in ["", "644", "600"] {
+        for (mode, handle_mode) in [
+            (0o600, 0o600),
+            (0o604, 0o600),
+            (0o704, 0o600),
+            (0o600, 0o666),
+            (0o604, 0o666),
+            (0o704, 0o666),
+        ] {
+            for existing in [false, true] {
+                for retry in [false, true] {
+                    let (service, files) = service("UTF-8");
+                    {
+                        let mut files = files.lock().unwrap();
+                        files.fstat_permissions = Some(0o100000 | handle_mode);
+                        files.created_permissions = Some(0o100000 | mode);
+                        files.chmod_error = Some(8);
+                        files.attributes.insert(
+                            b"/file".to_vec(),
+                            russh_sftp::protocol::FileAttributes {
+                                permissions: Some(0o100000 | mode),
+                                atime: Some(1),
+                                mtime: Some(1),
+                                ..Default::default()
+                            },
+                        );
+                        if existing {
+                            files
+                                .contents
+                                .insert(b"/file".to_vec(), b"original".to_vec());
+                        }
+                        if retry {
+                            files.fail_write_once_at = Some(32768);
+                        }
+                    }
+                    let root = tempfile::tempdir()?;
+                    let local = root.path().join("source");
+                    let payload = vec![42; 128 * 1024];
+                    std::fs::write(&local, &payload)?;
+                    let (options, calls) = options(SftpDuplicateDecision::Overwrite, 1);
+                    let options = options.with_transfer_options(
+                        options
+                            .transfer_options()
+                            .clone()
+                            .with_default_file_permissions(configured),
+                    );
+                    service.upload_path_with_progress_and_path_options(
+                        &local,
+                        "/file",
+                        SftpTransferControl::new(),
+                        options,
+                        |_| {},
+                    )?;
+                    let files = files.lock().unwrap();
+                    assert_eq!(files.contents[b"/file".as_slice()], payload);
+                    assert_eq!(
+                        files.attributes[b"/file".as_slice()].permissions,
+                        Some(
+                            0o100000
+                                | if existing || configured.is_empty() {
+                                    mode
+                                } else {
+                                    (mode & !0o666) | (u32::from_str_radix(configured, 8)? & 0o606)
+                                }
+                        )
+                    );
+                    assert_eq!(
+                        files.open_permissions[0],
+                        if existing || configured.is_empty() {
+                            None
+                        } else {
+                            Some(u32::from_str_radix(configured, 8)?)
+                        }
+                    );
+                    assert!(files.open_permissions.iter().skip(1).all(Option::is_none));
+                    assert!(
+                        files
+                            .attribute_updates
+                            .iter()
+                            .all(|attrs| attrs.permissions.is_none())
+                    );
+                    assert_eq!(files.open_flags.len(), if retry { 2 } else { 1 });
+                    assert_eq!(files.open_handles, 0);
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(existing));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn different_mode_views_still_reject_permission_changes_before_retry() -> anyhow::Result<()> {
+    for handle_change in [false, true] {
+        let (service, files) = service("UTF-8");
+        {
+            let mut files = files.lock().unwrap();
+            files.created_permissions = Some(0o100604);
+            files.fstat_permissions = Some(0o100666);
+            files.fail_write_once_at = Some(32768);
+        }
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("source");
+        std::fs::write(&local, vec![42; 128 * 1024])?;
+        let (options, _) = options(SftpDuplicateDecision::Overwrite, 0);
+        let retry = options.with_transfer_options(options.transfer_options().clone());
+        assert!(
+            service
+                .upload_path_with_progress_and_path_options(
+                    &local,
+                    "/file",
+                    SftpTransferControl::new(),
+                    options,
+                    |_| {},
+                )
+                .is_err()
+        );
+        assert!(retry.upload_runtime().retry_ready());
+        let (contents, writes, updates) = {
+            let mut files = files.lock().unwrap();
+            if handle_change {
+                files.fstat_permissions = Some(0o100444);
+            } else {
+                files
+                    .attributes
+                    .get_mut(b"/file".as_slice())
+                    .unwrap()
+                    .permissions = Some(0o100600);
+            }
+            (
+                files.contents.clone(),
+                files.writes.len(),
+                files.attribute_updates.len(),
+            )
+        };
+        let error = service
+            .upload_path_with_progress_and_path_options(
+                &local,
+                "/file",
+                SftpTransferControl::new(),
+                retry,
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(error.is::<super::upload_runtime::UploadRetryUnsafe>());
+        let files = files.lock().unwrap();
+        assert_eq!(files.contents, contents);
+        assert_eq!(files.writes.len(), writes);
+        assert_eq!(files.attribute_updates.len(), updates);
+    }
+    Ok(())
+}
+
+#[test]
+fn different_mode_views_cannot_adopt_permission_changes_during_writes() -> anyhow::Result<()> {
+    for handle_change in [false, true] {
+        let (service, files) = service("UTF-8");
+        {
+            let mut files = files.lock().unwrap();
+            files.created_permissions = Some(0o100604);
+            files.fstat_permissions = Some(0o100666);
+        }
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("source");
+        std::fs::write(&local, b"payload")?;
+        let (options, _) = options(SftpDuplicateDecision::Overwrite, 1);
+        let retained = options.with_transfer_options(options.transfer_options().clone());
+        let observed_files = Arc::clone(&files);
+        let error = service
+            .upload_path_with_progress_and_path_options(
+                &local,
+                "/file",
+                SftpTransferControl::new(),
+                options,
+                move |progress| {
+                    if progress.bytes_transferred > 0 {
+                        let mut files = observed_files.lock().unwrap();
+                        if handle_change {
+                            files.fstat_permissions = Some(0o100444);
+                        } else {
+                            files
+                                .attributes
+                                .get_mut(b"/file".as_slice())
+                                .unwrap()
+                                .permissions = Some(0o100600);
+                        }
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(error.is::<super::upload_runtime::UploadRetryUnsafe>());
+        assert!(!retained.upload_runtime().retry_ready());
+        assert_eq!(files.lock().unwrap().open_flags.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn automatic_retry_of_a_new_partial_upload_never_asks_or_skips_its_own_file() -> anyhow::Result<()>
 {
     for policy in [
@@ -199,6 +401,106 @@ fn manual_retry_retains_the_selected_target_and_plain_clone_is_an_independent_up
     )?;
     assert_eq!(summary.remote_path, "/file(2).jar");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[test]
+fn restarting_an_unsafe_upload_rechecks_conflicts_without_adopting_old_targets()
+-> anyhow::Result<()> {
+    for decision in [
+        SftpDuplicateDecision::Overwrite,
+        SftpDuplicateDecision::Skip,
+    ] {
+        let (service, files) = service("UTF-8");
+        {
+            let mut files = files.lock().unwrap();
+            files
+                .contents
+                .insert(b"/file".to_vec(), b"original".to_vec());
+            files.fail_write_once_at = Some(32768);
+        }
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("source");
+        let payload = vec![49; 256 * 1024];
+        std::fs::write(&local, &payload)?;
+        let (initial, calls) = options(SftpDuplicateDecision::Rename, 0);
+        let retained = initial.with_transfer_options(initial.transfer_options().clone());
+        assert!(
+            service
+                .upload_path_with_progress_and_path_options(
+                    &local,
+                    "/file",
+                    SftpTransferControl::new(),
+                    initial,
+                    |_| {},
+                )
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!retained.upload_restart_required());
+        // A changed target invalidates the checkpoint and permanently blocks the old attempt.
+        files
+            .lock()
+            .unwrap()
+            .contents
+            .get_mut(b"/file(1)".as_slice())
+            .unwrap()
+            .push(99);
+        assert!(
+            service
+                .upload_path_with_progress_and_path_options(
+                    &local,
+                    "/file",
+                    SftpTransferControl::new(),
+                    retained.with_transfer_options(retained.transfer_options().clone()),
+                    |_| {},
+                )
+                .unwrap_err()
+                .is::<super::upload_runtime::UploadRetryUnsafe>()
+        );
+        assert!(retained.upload_restart_required());
+        let old_target = files.lock().unwrap().contents[b"/file(1)".as_slice()].clone();
+        let restarted = retained.restart_upload(
+            Arc::new(Resolver {
+                decision,
+                calls: calls.clone(),
+            }),
+            SftpTransferOptions::default().with_resume_broken_transfer(true),
+        );
+        assert!(!restarted.upload_restart_required());
+        assert!(!restarted.transfer_options().resume_broken_transfer);
+        // Unsafe attempts close the old channel. Reconnect to a peer retaining
+        // the same remote filesystem rather than the fixture's dummy SSH address.
+        let (reconnected, reconnected_files) = super::filename_tests::service("UTF-8");
+        {
+            let old = files.lock().unwrap();
+            let mut current = reconnected_files.lock().unwrap();
+            current.contents = old.contents.clone();
+            current.attributes = old.attributes.clone();
+            current.directories = old.directories.clone();
+        }
+        let summary = reconnected.upload_path_with_progress_and_path_options(
+            &local,
+            "/file",
+            SftpTransferControl::new(),
+            restarted,
+            |_| {},
+        )?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(summary.remote_path, "/file");
+        assert_eq!(summary.skipped, decision == SftpDuplicateDecision::Skip);
+        assert!(retained.upload_restart_required());
+        let files = reconnected_files.lock().unwrap();
+        assert_eq!(files.contents[b"/file(1)".as_slice()], old_target);
+        assert_eq!(
+            files.contents[b"/file".as_slice()],
+            if decision == SftpDuplicateDecision::Skip {
+                b"original".to_vec()
+            } else {
+                payload
+            }
+        );
+    }
     Ok(())
 }
 

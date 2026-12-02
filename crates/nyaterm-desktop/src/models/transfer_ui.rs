@@ -5,6 +5,30 @@ use nyaterm_files::sftp::{SftpFileEntry, SftpFileProperties};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// A projection of session runtime capabilities and its last directory report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferCwdTracking {
+    Ready,
+    Waiting,
+    Unconfigured,
+    Unavailable,
+}
+
+impl TransferCwdTracking {
+    pub(crate) fn can_follow(self) -> bool {
+        matches!(self, Self::Ready | Self::Waiting)
+    }
+
+    pub(crate) fn hint_key(self) -> &'static str {
+        match self {
+            Self::Ready => "fileExplorer.syncTerminalPath",
+            Self::Waiting => "fileExplorer.cwdNotReported",
+            Self::Unconfigured => "fileExplorer.cwdIntegrationNotInstalled",
+            Self::Unavailable => "fileExplorer.cwdTrackingUnavailable",
+        }
+    }
+}
+
 pub(crate) fn browser_sort_column_label(column: FileBrowserSortColumn) -> &'static str {
     match column {
         FileBrowserSortColumn::Name => "Name",
@@ -212,6 +236,7 @@ pub(crate) struct TransferEditorState {
     pub(crate) raw_path_token: Option<String>,
     pub(crate) name: String,
     pub(crate) content: nyaterm_ui::document_snapshot::NyaDocumentSnapshot,
+    pub(crate) encoding: crate::models::file_encoding::EditorFileEncoding,
     pub(crate) search_query: String,
     pub(crate) active_match: usize,
     pub(crate) revision: Option<RemoteTextRevision>,
@@ -246,6 +271,7 @@ impl TransferEditorState {
 
     pub(crate) fn remote_file_path(&self) -> nyaterm_files::sftp::RemoteFilePath {
         nyaterm_files::sftp::RemoteFilePath {
+            mtp_object: None,
             display_path: self.remote_path.clone(),
             raw_path_token: self.raw_path_token.clone(),
         }
@@ -335,6 +361,7 @@ mod tests {
 
     fn editor_tab(session_id: &str, remote_path: &str) -> TransferEditorState {
         TransferEditorState {
+            encoding: Default::default(),
             display: nyaterm_core::InternalEditorDisplay::Window,
             id: TransferEditorState::tab_id(Some(session_id), remote_path),
             session_id: Some(session_id.to_string()),

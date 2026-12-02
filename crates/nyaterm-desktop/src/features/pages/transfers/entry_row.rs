@@ -9,25 +9,10 @@ use gpui::{
     Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::*, px, rgb,
 };
 use nyaterm_files::sftp::{SftpFileEntry, SftpFileType};
-use nyaterm_ui::{NyaHoverCard, NyaPopoverAlign, NyaPopoverPlacement};
+use nyaterm_ui::NyaHoverCard;
 use std::collections::HashSet;
 
-pub(in crate::features) fn format_browser_file_size(size: Option<u64>) -> String {
-    match size {
-        None | Some(0) => "-".to_string(),
-        Some(size) if size < 1024 => format!("{size} B"),
-        Some(size) => {
-            const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-            let mut unit_index = 0;
-            let mut divisor = 1024_u64;
-            while size / divisor >= 1024 && unit_index < UNITS.len() - 1 {
-                divisor *= 1024;
-                unit_index += 1;
-            }
-            format!("{:.1} {}", size as f64 / divisor as f64, UNITS[unit_index])
-        }
-    }
-}
+pub(in crate::features) use nyaterm_file_browser_gpui::formatting::format_browser_file_size;
 
 pub(super) fn transfer_browser_parent_entry_row(
     palette: ThemePalette,
@@ -180,6 +165,8 @@ pub(super) fn transfer_browser_entry_row(
         .map(format_permissions_octal)
         .unwrap_or_else(|| "-".to_string());
     let detail = div()
+        .id("transfer-browser-entry-details")
+        .debug_selector(|| "transfer-browser-entry-details".to_string())
         .w(px(296.))
         .max_w(px(296.))
         .flex()
@@ -427,11 +414,10 @@ pub(super) fn transfer_browser_entry_row(
                                 .child(entry.name.clone()),
                             detail,
                         )
-                        .placement(NyaPopoverPlacement::Top)
+                        .at_pointer()
                         .flexible_trigger()
-                        .align(NyaPopoverAlign::Start)
                         .open_delay(std::time::Duration::from_millis(800))
-                        .close_delay(std::time::Duration::from_millis(100)),
+                        .close_delay(std::time::Duration::from_millis(250)),
                     )
                 }),
         )

@@ -18,7 +18,6 @@ struct TerminalSessionTransferEntry {
     session_id: String,
     frame: Option<TerminalFrameSession>,
     view: Option<TerminalViewState>,
-    search_wrap: Option<bool>,
     scroll_residual: Option<f32>,
     selection: Option<TerminalSelection>,
     editing: Option<super::editing_state::SessionEditingState>,
@@ -34,11 +33,16 @@ pub(in crate::features) struct TerminalFrameQueueMetrics {
 }
 
 impl TerminalFeatureState {
+    pub(in crate::features) fn set_ignore_alternate_screen(&self, enabled: bool) {
+        self.view
+            .frame_pipeline
+            .set_ignore_alternate_screen(enabled);
+    }
+
     pub(in crate::features) fn retains_transfer_session(&self, id: &str) -> bool {
         self.view.views.contains_key(id)
             || self.view.surfaces.contains_key(id)
             || self.view.scroll_delta_residuals.contains_key(id)
-            || self.search.wrap_around_by_session.contains_key(id)
             || self.layout.session_surface_bounds.contains_key(id)
             || self.layout.session_scrollbar_track_bounds.contains_key(id)
             || self.selection.session_id.as_deref() == Some(id)
@@ -115,7 +119,6 @@ impl TerminalFeatureState {
                 };
                 TerminalSessionTransferEntry {
                     view: self.view.views.remove(&session_id),
-                    search_wrap: self.search.wrap_around_by_session.remove(&session_id),
                     scroll_residual: self.view.scroll_delta_residuals.remove(&session_id),
                     selection,
                     editing: self.editing.sessions.remove(&session_id),
@@ -195,11 +198,6 @@ impl TerminalFeatureState {
                     .sessions
                     .insert(entry.session_id.clone(), editing);
             }
-            if let Some(wrap) = entry.search_wrap {
-                self.search
-                    .wrap_around_by_session
-                    .insert(entry.session_id.clone(), wrap);
-            }
             if let Some(residual) = entry.scroll_residual {
                 self.view
                     .scroll_delta_residuals
@@ -214,7 +212,8 @@ impl TerminalFeatureState {
                 self.selection.click_anchor = None;
                 self.selection.selection = Some(selection);
             }
-            if let Some(view) = entry.view {
+            if let Some(mut view) = entry.view {
+                view.invalidate_wrap_layout();
                 self.view.views.insert(entry.session_id, view);
             }
         }
@@ -259,7 +258,7 @@ impl TerminalFeatureState {
             .ensure_session(session_id, encoding, scrollback_limit);
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(in crate::features) fn request_frame_text_for_test(
         &self,
         session_id: &str,

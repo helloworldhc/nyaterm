@@ -55,6 +55,8 @@ pub struct SavedConnection {
     pub post_login: Option<ConnectionPostLogin>,
     pub recording: Option<ConnectionRecordingSettings>,
     pub ssh_algorithms: Option<SshAlgorithmPreferences>,
+    /// Explicit opt-in for insecure 512–1023-bit RSA host keys; defaults off.
+    pub allow_short_rsa_host_keys: bool,
     /// Disable optional remote resource probes without restricting SSH channels.
     pub ssh_compatibility_mode: bool,
     pub ssh_profile: SshProfile,
@@ -110,6 +112,8 @@ struct SavedConnectionKnown {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_algorithms: Option<SshAlgorithmPreferences>,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_short_rsa_host_keys: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub ssh_compatibility_mode: bool,
     #[serde(default, skip_serializing_if = "is_standard_ssh_profile")]
     pub ssh_profile: SshProfile,
@@ -150,20 +154,38 @@ impl SavedConnection {
 
     pub fn kind_label(&self) -> &'static str {
         match self.config {
+            ConnectionType::Adb { ref device, .. } if device.is_mtp() => "Android MTP",
             ConnectionType::Adb { .. } => "ADB",
             ConnectionType::Ssh { .. } => "SSH",
+            ConnectionType::Et { .. } => "ET",
+            ConnectionType::Mosh { .. } => "Mosh",
             ConnectionType::LocalTerminal { .. } => "Local",
             ConnectionType::Telnet { .. } => "Telnet",
             ConnectionType::Serial { .. } => "Serial",
             ConnectionType::Rdp { .. } => "RDP",
             ConnectionType::Vnc { .. } => "VNC",
+            ConnectionType::Spice { .. } => "SPICE",
+            ConnectionType::Ftp { .. } => "FTP",
+            ConnectionType::Browser { .. } => "Browser",
         }
     }
 
     pub fn endpoint(&self) -> String {
         match &self.config {
             ConnectionType::Adb { device, .. } => device.serial(),
-            ConnectionType::Ssh {
+            ConnectionType::Et {
+                host,
+                port,
+                username,
+                ..
+            }
+            | ConnectionType::Mosh {
+                host,
+                port,
+                username,
+                ..
+            }
+            | ConnectionType::Ssh {
                 host,
                 port,
                 username,
@@ -215,6 +237,32 @@ impl SavedConnection {
                 format!("{account}{host}:{port}")
             }
             ConnectionType::Vnc { host, port, .. } => format!("{host}:{port}"),
+            ConnectionType::Spice { endpoint, .. } => {
+                let port = endpoint.tls_port.or(endpoint.port).unwrap_or(5901);
+                format!("{}:{port}", endpoint.host.expose_secret())
+            }
+            ConnectionType::Ftp {
+                host,
+                port,
+                username,
+                ..
+            } => {
+                if username.is_empty() {
+                    format!("{host}:{port}")
+                } else {
+                    format!("{username}@{host}:{port}")
+                }
+            }
+            // Only the host is shown: the path and query of a management URL
+            // routinely carry session tokens and must not sit in a list column.
+            ConnectionType::Browser { url, username, .. } => {
+                let host = crate::browser::browser_url_host(url).unwrap_or(url.as_str());
+                if username.is_empty() {
+                    host.to_string()
+                } else {
+                    format!("{username}@{host}")
+                }
+            }
         }
     }
 }
@@ -314,6 +362,11 @@ fn contains_extension_keys(output: &serde_json::Value, extensions: &serde_json::
 
 impl Serialize for SavedConnection {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let ConnectionType::Spice { endpoint, .. } = &self.config {
+            endpoint
+                .validate_persistent_identity()
+                .map_err(serde::ser::Error::custom)?;
+        }
         let mut known = SavedConnectionKnown::serialize(self, serde_json::value::Serializer)
             .map_err(serde::ser::Error::custom)?;
         // The top-level catalog is authoritative; this is an output-only compatibility mirror.
@@ -346,6 +399,11 @@ impl<'de> Deserialize<'de> for SavedConnection {
         let raw = serde_json::Value::deserialize(deserializer)?;
         let mut connection =
             SavedConnectionKnown::deserialize(raw.clone()).map_err(serde::de::Error::custom)?;
+        if let ConnectionType::Spice { endpoint, .. } = &connection.config {
+            endpoint
+                .validate_persistent_identity()
+                .map_err(serde::de::Error::custom)?;
+        }
         if connection.tags.is_empty() {
             connection.tags = connection
                 .asset
@@ -386,6 +444,7 @@ fn omitted_fields(path: &str) -> &'static [&'static str] {
             "ssh_algorithms",
             "ssh_profile",
             "ssh_compatibility_mode",
+            "allow_short_rsa_host_keys",
             "terminal_type",
             "sftp",
             "asset",
@@ -394,6 +453,7 @@ fn omitted_fields(path: &str) -> &'static [&'static str] {
             "last_used_at_ms",
             "dynamic_tab_title",
             "auth_agent_endpoint",
+            "auth_agent_policy",
             "agent_endpoint",
             "agent_forwarding_config",
             "agent_forwarding",

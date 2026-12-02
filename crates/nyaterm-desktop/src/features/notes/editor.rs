@@ -1,16 +1,21 @@
+use nyaterm_notes_gpui::editor::{
+    EditorAction, EditorActionHandler, MarkdownCommand, NoteViewMode, SaveStatus, ToolbarLayout,
+    markdown_edit,
+};
+use nyaterm_notes_gpui::editor::{ceil_char_boundary, floor_char_boundary};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, Render, SharedString,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgb,
+    AppContext as _, Context, Entity, FocusHandle, IntoElement, Render, Subscription, Task,
+    WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use nyaterm_core::{NoteDocument, NotesSnapshot};
 use nyaterm_store::{StoreDomain, store_request};
+use nyaterm_ui::text::{NyaTextFormat, NyaTextState};
 use nyaterm_ui::{
-    NyaConfirmDialog, NyaDialogFooter, NyaDialogWindowExt as _, NyaDocumentEditor,
-    NyaDocumentEditorEvent, NyaDocumentEditorState, NyaDropdownMenu, NyaInput, NyaInputEvent,
-    NyaInputShell, NyaInputState, NyaMenuItem, NyaScrollable as _, NyaWindowHandle, nya_root,
+    NyaConfirmDialog, NyaDialogFooter, NyaDialogWindowExt as _, NyaDocumentEditorEvent,
+    NyaDocumentEditorState, NyaInput, NyaInputEvent, NyaInputShell, NyaInputState,
 };
 use rust_i18n::t;
 
@@ -18,32 +23,17 @@ use crate::features::{
     NyaTermApp,
     notes::NotesCatalogEvent,
     view_widgets::{
-        ChildWindowChrome, ChildWindowCloseHandler, ChildWindowSpec, child_window_header,
-        child_window_options, child_window_root, focus_child_window_shell_if_idle,
-        markdown_content_view,
+        ChildWindowChrome, ChildWindowCloseHandler, child_window_header, child_window_root,
+        focus_child_window_shell_if_idle,
     },
 };
 
+mod runbook;
+
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum NoteViewMode {
-    Source,
-    #[default]
-    Split,
-    Preview,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SaveStatus {
-    Saved,
-    Saving,
-    Unsaved,
-    Failed,
-    Conflict,
-    Deleted,
-    ExternalUpdate,
-}
+#[cfg(test)]
+mod preview_tests;
 
 fn editor_blocks_export(dirty: bool, saving: bool, refreshing: bool, status: SaveStatus) -> bool {
     dirty
@@ -92,44 +82,92 @@ fn event_revision_for_note(event: &NotesCatalogEvent, note_id: &str) -> Option<O
     }
 }
 
-#[derive(Clone, Copy)]
-enum MarkdownCommand {
-    Paragraph,
-    Heading(u8),
-    Bold,
-    Italic,
-    Underline,
-    InlineCode,
-    Quote,
-    Bullet,
-    Numbered,
-    Table,
-    Rule,
-    CodeBlock(&'static str),
-}
-
-pub(super) struct NoteEditorWindow {
-    app: Entity<NyaTermApp>,
-    note: NoteDocument,
+pub(super) struct NoteEditor {
+    run: runbook::NoteRunState,
+    toolbar_layout: ToolbarLayout,
+    has_executable_code: bool,
+    app: WeakEntity<NyaTermApp>,
+    pub(super) note: NoteDocument,
     editor: Entity<NyaDocumentEditorState>,
     title: Entity<NyaInputState>,
     mode: NoteViewMode,
+    markdown_preview: NyaTextState,
+    _preview_subscription: Subscription,
     status: SaveStatus,
-    dirty: bool,
+    pub(super) dirty: bool,
     saving: bool,
     save_again: bool,
     close_requested: bool,
+    batch_close: bool,
+    close_approved: Option<u64>,
     edit_generation: u64,
     external_refresh_pending: bool,
     debounce: Option<Task<()>>,
     shell_focus: FocusHandle,
     chrome: ChildWindowChrome,
+    pub(super) in_workspace: bool,
+    pub(super) focus_requested: bool,
+    _observation: Subscription,
     _editor_subscription: Subscription,
     _title_subscription: Subscription,
     _app_subscription: Subscription,
 }
 
-impl NoteEditorWindow {
+impl NoteEditor {
+    pub(super) fn shutdown(&mut self) {
+        self.debounce = None;
+        self.save_again = false;
+        self.close_requested = false;
+        self.run.invalidate();
+    }
+
+    pub(super) fn execute_edit_command(
+        &mut self,
+        command: &crate::features::layout::title_bar::definition::TitleMenuCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::layout::title_bar::definition::TitleMenuCommand;
+        if self.mode == NoteViewMode::Preview {
+            match command {
+                TitleMenuCommand::TerminalCopy => {
+                    let text = self.markdown_preview.selected_text(cx);
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    return;
+                }
+                TitleMenuCommand::TerminalSelectAll => {
+                    self.markdown_preview.select_all(cx);
+                    return;
+                }
+                _ => self.mode = NoteViewMode::Split,
+            }
+        }
+        self.focus(window, cx);
+        match command {
+            TitleMenuCommand::TerminalCopy => {
+                window.dispatch_action(Box::new(nyaterm_ui::NyaCopy), cx)
+            }
+            TitleMenuCommand::TerminalPaste => {
+                window.dispatch_action(Box::new(nyaterm_ui::NyaPaste), cx)
+            }
+            TitleMenuCommand::TerminalSelectAll => {
+                window.dispatch_action(Box::new(nyaterm_ui::NyaSelectAll), cx)
+            }
+            TitleMenuCommand::TerminalFind => self
+                .editor
+                .update(cx, |editor, cx| editor.open_search(false, cx)),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
     pub(super) fn blocks_export(&self) -> bool {
         editor_blocks_export(
             self.dirty,
@@ -143,7 +181,7 @@ impl NoteEditorWindow {
         matches_export_revision(&self.note.id, self.note.revision, snapshot)
     }
 
-    fn new(
+    pub(super) fn new(
         app: Entity<NyaTermApp>,
         note: NoteDocument,
         chrome: ChildWindowChrome,
@@ -151,17 +189,21 @@ impl NoteEditorWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| NyaDocumentEditorState::new(window, cx, note.markdown.clone()));
+        let markdown_preview = NyaTextState::new(NyaTextFormat::Markdown, &note.markdown, cx);
+        let preview_subscription = markdown_preview.observe_layout(cx, |_, cx| cx.notify());
         let title = cx.new(|cx| NyaInputState::new(cx, note.title.clone()).max_chars(Some(120)));
         let editor_subscription = cx.subscribe(
             &editor,
             |this, _, event: &NyaDocumentEditorEvent, cx| match event {
                 NyaDocumentEditorEvent::Changed(value) => {
                     this.note.markdown = value.to_string();
+                    this.sync_markdown_preview(cx);
                     this.mark_dirty(cx);
                 }
                 NyaDocumentEditorEvent::Blurred(value) => {
                     let changed = !value.eq(&this.note.markdown.as_str());
                     this.note.markdown = value.to_string();
+                    this.sync_markdown_preview(cx);
                     if changed {
                         this.mark_dirty_without_debounce();
                     }
@@ -209,17 +251,28 @@ impl NoteEditorWindow {
                 ExternalNoteAction::None => {}
             }
         });
+        let observation = cx.observe(&app, |_, _, cx| cx.notify());
         Self {
-            app,
+            app: app.downgrade(),
+            run: Default::default(),
+            toolbar_layout: ToolbarLayout::default(),
+            has_executable_code: nyaterm_notes_gpui::runbook::has_executable_code(&note.markdown),
+            in_workspace: false,
+            focus_requested: true,
+            _observation: observation,
             note,
             editor,
             title,
             mode: NoteViewMode::Split,
+            markdown_preview,
+            _preview_subscription: preview_subscription,
             status: SaveStatus::Saved,
             dirty: false,
             saving: false,
             save_again: false,
             close_requested: false,
+            batch_close: false,
+            close_approved: None,
             edit_generation: 0,
             external_refresh_pending: false,
             debounce: None,
@@ -231,7 +284,17 @@ impl NoteEditorWindow {
         }
     }
 
+    fn sync_markdown_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.markdown_preview.matches_source(&self.note.markdown) {
+            self.has_executable_code =
+                nyaterm_notes_gpui::runbook::has_executable_code(&self.note.markdown);
+            self.markdown_preview.set_text(&self.note.markdown, cx);
+        }
+    }
+
     fn mark_dirty_without_debounce(&mut self) {
+        self.run.invalidate();
+        self.close_approved = None;
         self.dirty = true;
         self.status = SaveStatus::Unsaved;
         self.edit_generation = self.edit_generation.wrapping_add(1);
@@ -241,6 +304,10 @@ impl NoteEditorWindow {
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |_, cx| cx.notify());
+        });
         self.mark_dirty_without_debounce();
         let generation = self.edit_generation;
         self.debounce = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -255,6 +322,9 @@ impl NoteEditorWindow {
     }
 
     fn save_now(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.batch_close && self.close_approved == Some(self.edit_generation) {
+            return;
+        }
         self.debounce = None;
         if self.saving {
             self.save_again = true;
@@ -271,7 +341,7 @@ impl NoteEditorWindow {
         let generation = self.edit_generation;
         let note = self.note.clone();
         let editor = cx.weak_entity();
-        self.app.update(cx, move |app, cx| {
+        let _ = self.app.update(cx, move |app, cx| {
             app.save_note_document(
                 note,
                 force,
@@ -312,6 +382,7 @@ impl NoteEditorWindow {
                                 editor.dirty = true;
                             }
                         }
+                        editor.sync_markdown_preview(cx);
                         if editor.save_again
                             && !matches!(editor.status, SaveStatus::Conflict | SaveStatus::Deleted)
                         {
@@ -333,7 +404,7 @@ impl NoteEditorWindow {
         cx.notify();
     }
 
-    fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.dirty && !self.saving {
             return true;
         }
@@ -342,28 +413,51 @@ impl NoteEditorWindow {
         false
     }
 
+    pub(super) fn needs_close_approval(&self) -> bool {
+        self.blocks_export() && self.close_approved != Some(self.edit_generation)
+    }
+
+    pub(super) fn reset_close_approval(&mut self) {
+        self.close_approved = None;
+        self.batch_close = false;
+        self.close_requested = false;
+    }
+
+    pub(super) fn prepare_batch_close(&mut self, cx: &mut Context<Self>) {
+        self.batch_close = true;
+        self.close_requested = true;
+        if !self.blocks_export() {
+            self.finish_close(cx);
+        } else if !matches!(
+            self.status,
+            SaveStatus::Conflict | SaveStatus::Deleted | SaveStatus::ExternalUpdate
+        ) {
+            self.save_now(false, cx);
+        }
+        cx.notify();
+    }
+
     fn finish_close(&mut self, cx: &mut Context<Self>) {
-        let note_id = self.note.id.clone();
+        if self.batch_close {
+            self.close_approved = Some(self.edit_generation);
+            self.close_requested = false;
+            let app = self.app.clone();
+            cx.defer(move |cx| {
+                let _ = app.update(cx, |app, cx| app.resume_note_batch_close(cx));
+            });
+            return;
+        }
+        let id = self.note.id.clone();
         let app = self.app.clone();
         cx.defer(move |cx| {
-            let handle = app.update(cx, |app, cx| {
-                let handle = app.notes.take_editor_window(&note_id);
-                cx.notify();
-                handle
-            });
-            if let Some(handle) = handle {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
+            let _ = app.update(cx, |app, cx| app.remove_note_editor(&id, cx));
         });
     }
 
-    fn discard_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.note.id.clone();
-        self.app.update(cx, |app, cx| {
-            app.notes.remove_editor_window(&id);
-            cx.notify();
-        });
-        window.remove_window();
+    fn discard_and_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.debounce = None;
+        self.save_again = false;
+        self.finish_close(cx);
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -382,7 +476,7 @@ impl NoteEditorWindow {
     fn submit_reload(&mut self, cx: &mut Context<Self>) {
         let id = self.note.id.clone();
         let editor_window = cx.weak_entity();
-        self.app.update(cx, |app, cx| {
+        let _ = self.app.update(cx, |app, cx| {
             app.submit_store_request(
                 0,
                 store_request(StoreDomain::Notes, move |store| store.get_note(&id)),
@@ -390,7 +484,10 @@ impl NoteEditorWindow {
                     let _ = editor_window.update(cx, |editor, cx| match event.outcome {
                         Ok(Some(note)) => {
                             editor.external_refresh_pending = false;
+                            editor.run.invalidate();
+                            editor.edit_generation = editor.edit_generation.wrapping_add(1);
                             editor.note = note.clone();
+                            editor.sync_markdown_preview(cx);
                             editor.dirty = false;
                             editor.status = SaveStatus::Saved;
                             editor
@@ -421,13 +518,19 @@ impl NoteEditorWindow {
     }
 
     fn save_copy(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        self.debounce = None;
+        let generation = self.edit_generation;
         let old_id = self.note.id.clone();
         let parent_id = self.note.parent_id.clone();
         let title = format!("{} ({})", self.note.title, t!("notes.conflictCopySuffix"));
         let markdown = self.note.markdown.clone();
         let editor_window = cx.weak_entity();
         self.status = SaveStatus::Saving;
-        self.app.update(cx, |app, cx| {
+        let _ = self.app.update(cx, |app, cx| {
             app.submit_store_request(
                 0,
                 nyaterm_store::store_mutation(StoreDomain::Notes, move |store| {
@@ -439,9 +542,28 @@ impl NoteEditorWindow {
                         let revision = note.revision;
                         app.notes
                             .upsert_note(nyaterm_core::NoteSummary::from(&note));
-                        app.notes.rekey_editor_window(&old_id, note.id.clone());
+                        app.rekey_note_editor(&old_id, &note.id, cx);
                         let _ = editor_window.update(cx, |editor, cx| {
+                            editor.saving = false;
+                            editor.run.invalidate();
+                            let latest = (editor.note.title.clone(), editor.note.markdown.clone());
                             editor.note = note.clone();
+                            if editor.edit_generation != generation {
+                                editor.note.title = latest.0;
+                                editor.note.markdown = latest.1;
+                                editor.dirty = true;
+                                editor.status = SaveStatus::Unsaved;
+                                let view = cx.weak_entity();
+                                cx.defer(move |cx| {
+                                    let _ =
+                                        view.update(cx, |editor, cx| editor.save_now(false, cx));
+                                });
+                                editor.sync_markdown_preview(cx);
+                                cx.notify();
+                                return;
+                            }
+                            editor.edit_generation = editor.edit_generation.wrapping_add(1);
+                            editor.sync_markdown_preview(cx);
                             editor.dirty = false;
                             editor.status = SaveStatus::Saved;
                             editor
@@ -457,6 +579,7 @@ impl NoteEditorWindow {
                     }
                     Err(_) => {
                         let _ = editor_window.update(cx, |editor, cx| {
+                            editor.saving = false;
                             editor.status = SaveStatus::Failed;
                             cx.notify();
                         });
@@ -469,6 +592,12 @@ impl NoteEditorWindow {
 
     fn cancel_close(&mut self, cx: &mut Context<Self>) {
         self.close_requested = false;
+        if self.batch_close {
+            let app = self.app.clone();
+            cx.defer(move |cx| {
+                let _ = app.update(cx, |app, cx| app.cancel_workspace_tabs_close(cx));
+            });
+        }
         cx.notify();
     }
 
@@ -549,12 +678,22 @@ impl NoteEditorWindow {
     }
 }
 
-impl Render for NoteEditorWindow {
+impl Render for NoteEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.app.read(cx).theme_palette();
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let palette = app.read(cx).theme_palette();
         let title = format!("{}{}", if self.dirty { "* " } else { "" }, self.note.title);
-        window.set_window_title(&title);
-        focus_child_window_shell_if_idle(&self.shell_focus, window, cx);
+        if !self.in_workspace {
+            window.set_window_title(&title);
+            focus_child_window_shell_if_idle(&self.shell_focus, window, cx);
+        }
+        if self.focus_requested {
+            self.focus_requested = false;
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
         let status = match self.status {
             SaveStatus::Saved => t!("notes.saved"),
             SaveStatus::Saving => t!("notes.saving"),
@@ -565,47 +704,93 @@ impl Render for NoteEditorWindow {
             SaveStatus::ExternalUpdate => t!("notes.externalUpdate"),
         };
         let close = cx.weak_entity();
-        let on_close: ChildWindowCloseHandler = Rc::new(move |window, cx| {
+        let on_close: ChildWindowCloseHandler = Rc::new(move |_window, cx| {
             let should_close = close
                 .update(cx, |editor, cx| editor.request_close(cx))
                 .unwrap_or(true);
             if should_close {
-                window.remove_window();
+                let _ = close.update(cx, |editor, cx| editor.finish_close(cx));
             }
         });
         let header_close = on_close.clone();
         let editor = self.editor.clone();
-        let markdown = self.note.markdown.clone();
+        let markdown = self.markdown_preview.clone();
         let mode = self.mode;
-        let mut body = div().flex_1().min_h_0().min_w_0().flex();
-        if matches!(mode, NoteViewMode::Source | NoteViewMode::Split) {
-            body = body.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .border_r_1()
-                    .border_color(rgb(palette.border))
-                    .child(NyaDocumentEditor::new(&editor)),
-            );
-        }
-        if matches!(mode, NoteViewMode::Preview | NoteViewMode::Split) {
-            body = body.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .p_4()
-                    .overflow_y_scrollbar()
-                    .child(markdown_content_view(palette, &markdown)),
-            );
-        }
-        let toolbar = self.toolbar(palette, window, cx);
+        let run_view = self.runbook_view(cx);
+        let run_handler = self.runbook_handler(cx);
+        let run_controls = (run_view.pending.is_some() || run_view.feedback.is_some()).then(|| {
+            nyaterm_notes_gpui::runbook::controls(&run_view, run_handler.clone(), palette)
+        });
+        let target_selector = self.has_executable_code.then(|| {
+            nyaterm_notes_gpui::runbook::target_selector(
+                &run_view,
+                run_handler.clone(),
+                palette,
+                self.toolbar_layout == ToolbarLayout::Narrow,
+            )
+        });
+        let actions =
+            nyaterm_notes_gpui::runbook::code_presentation(run_view, run_handler, palette);
+        let body = nyaterm_notes_gpui::editor::body_with_actions(
+            &editor,
+            &markdown,
+            mode,
+            palette,
+            Some(actions),
+        );
+        let owner = cx.weak_entity();
+        let handler: EditorActionHandler = Rc::new(move |action, window, cx| {
+            let _ = owner.update(cx, |this, cx| match action {
+                EditorAction::Format(command) => this.apply_command(command, window, cx),
+                EditorAction::Link => this.open_link_dialog(window, cx),
+                EditorAction::Mode(mode) => {
+                    this.mode = mode;
+                    cx.notify();
+                }
+                EditorAction::Reload => this.reload(cx),
+                EditorAction::SaveCopy => this.save_copy(cx),
+                EditorAction::Save(overwrite) => this.save_now(overwrite, cx),
+                EditorAction::CancelClose => this.cancel_close(cx),
+                EditorAction::DiscardAndClose => this.discard_and_close(window, cx),
+            });
+        });
+        let toolbar = nyaterm_notes_gpui::editor::toolbar(
+            &editor,
+            mode,
+            palette,
+            handler.clone(),
+            self.toolbar_layout,
+        );
         let conflict = matches!(
             self.status,
             SaveStatus::Conflict | SaveStatus::Deleted | SaveStatus::Failed
         );
-        child_window_root(&self.shell_focus, false, on_close)
+        let root = if self.in_workspace {
+            div().size_full().min_h_0().min_w_0().flex().flex_col()
+        } else {
+            child_window_root(&self.shell_focus, false, on_close)
+        };
+        let measured = cx.weak_entity();
+        root.relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let layout = ToolbarLayout::for_width(f32::from(bounds.size.width));
+                        let measured = measured.clone();
+                        cx.defer(move |cx| {
+                            let _ = measured.update(cx, |editor, cx| {
+                                if editor.toolbar_layout != layout {
+                                    editor.toolbar_layout = layout;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key.eq_ignore_ascii_case("s")
@@ -617,17 +802,20 @@ impl Render for NoteEditorWindow {
             }))
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.text))
-            .child(child_window_header(
-                palette,
-                title,
-                Some("icons/notes.svg"),
-                self.chrome,
-                window,
-                cx,
-                move |_, window, cx| header_close(window, cx),
-            ))
+            .when(!self.in_workspace, |root| {
+                root.child(child_window_header(
+                    palette,
+                    title,
+                    Some("icons/notes.svg"),
+                    self.chrome,
+                    window,
+                    cx,
+                    move |_, window, cx| header_close(window, cx),
+                ))
+            })
             .child(
                 div()
+                    .debug_selector(|| "note-editor-toolbar".into())
                     .h(px(42.))
                     .px_2()
                     .flex()
@@ -637,12 +825,18 @@ impl Render for NoteEditorWindow {
                     .border_color(rgb(palette.border))
                     .child(
                         div()
-                            .w(px(220.))
+                            .w(px(match self.toolbar_layout {
+                                ToolbarLayout::Wide => 220.,
+                                ToolbarLayout::Compact => 140.,
+                                ToolbarLayout::Narrow => 96.,
+                            }))
+                            .min_w(px(64.))
                             .h(px(30.))
                             .child(NyaInput::new(&self.title)),
                     )
-                    .child(toolbar)
-                    .child(div().flex_1())
+                    .child(div().flex_shrink_0().child(toolbar))
+                    .child(div().flex_1().min_w_0())
+                    .children(target_selector)
                     .child(
                         div()
                             .text_size(px(11.))
@@ -651,424 +845,17 @@ impl Render for NoteEditorWindow {
                     ),
             )
             .when(conflict, |root| {
-                root.child(self.conflict_bar(palette, window, cx))
+                root.child(nyaterm_notes_gpui::editor::conflict_bar(
+                    self.status,
+                    self.close_requested,
+                    palette,
+                    handler,
+                ))
             })
+            .children(run_controls)
             .child(body)
             .into_any_element()
     }
-}
-
-impl NoteEditorWindow {
-    fn toolbar(
-        &mut self,
-        palette: crate::theme::ThemePalette,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let mut bar = div().flex().items_center().gap_1();
-        let undo_editor = self.editor.clone();
-        let redo_editor = self.editor.clone();
-        bar = bar
-            .child(
-                div()
-                    .id("note-undo")
-                    .px_2()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(rgb(palette.hover)))
-                    .on_click(move |_, window, cx| {
-                        undo_editor.update(cx, |editor, cx| editor.undo(window, cx))
-                    })
-                    .child("↶"),
-            )
-            .child(
-                div()
-                    .id("note-redo")
-                    .px_2()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(rgb(palette.hover)))
-                    .on_click(move |_, window, cx| {
-                        redo_editor.update(cx, |editor, cx| editor.redo(window, cx))
-                    })
-                    .child("↷"),
-            );
-        for (label, command) in [
-            ("P", MarkdownCommand::Paragraph),
-            ("H1", MarkdownCommand::Heading(1)),
-            ("H2", MarkdownCommand::Heading(2)),
-            ("H3", MarkdownCommand::Heading(3)),
-            ("B", MarkdownCommand::Bold),
-            ("I", MarkdownCommand::Italic),
-            ("U", MarkdownCommand::Underline),
-            ("`", MarkdownCommand::InlineCode),
-            (">", MarkdownCommand::Quote),
-            ("•", MarkdownCommand::Bullet),
-            ("1.", MarkdownCommand::Numbered),
-            ("▦", MarkdownCommand::Table),
-            ("—", MarkdownCommand::Rule),
-        ] {
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("note-format-{label}")))
-                    .px_2()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(rgb(palette.hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_command(command, window, cx)
-                    }))
-                    .child(label),
-            );
-        }
-        bar = bar.child(
-            div()
-                .id("note-format-link")
-                .px_2()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(move |this| this.bg(rgb(palette.hover)))
-                .on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx)))
-                .child("↗"),
-        );
-        let editor_window = cx.weak_entity();
-        let code_languages = [
-            ("Plain text", "text"),
-            ("Rust", "rust"),
-            ("JavaScript", "javascript"),
-            ("TypeScript", "typescript"),
-            ("Python", "python"),
-            ("Shell", "shell"),
-            ("JSON", "json"),
-            ("YAML", "yaml"),
-        ];
-        bar = bar.child(
-            NyaDropdownMenu::new("note-format-code-block")
-                .label("{}")
-                .tooltip(t!("notes.codeBlockLanguage"))
-                .items(code_languages.into_iter().map(|(label, language)| {
-                    let editor_window = editor_window.clone();
-                    NyaMenuItem::action(label).on_click(move |_, window, cx| {
-                        let _ = editor_window.update(cx, |editor, cx| {
-                            editor.apply_command(MarkdownCommand::CodeBlock(language), window, cx)
-                        });
-                    })
-                })),
-        );
-        for (label, mode) in [
-            ("S", NoteViewMode::Source),
-            ("S|P", NoteViewMode::Split),
-            ("P", NoteViewMode::Preview),
-        ] {
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("note-view-{label}")))
-                    .px_2()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(if self.mode == mode {
-                        rgb(palette.surface_elevated)
-                    } else {
-                        rgb(palette.bg)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mode = mode;
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-        bar.into_any_element()
-    }
-
-    fn conflict_bar(
-        &mut self,
-        palette: crate::theme::ThemePalette,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let mut bar = div()
-            .px_3()
-            .py_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .bg(rgb(palette.surface_elevated));
-        if self.status == SaveStatus::Conflict {
-            bar = bar
-                .child(t!("notes.revisionConflictDescription").to_string())
-                .child(action_button(
-                    "note-reload",
-                    t!("notes.reload"),
-                    palette,
-                    cx.listener(|this, _, _, cx| this.reload(cx)),
-                ))
-                .child(action_button(
-                    "note-save-copy",
-                    t!("notes.saveCopy"),
-                    palette,
-                    cx.listener(|this, _, _, cx| this.save_copy(cx)),
-                ))
-                .child(action_button(
-                    "note-overwrite",
-                    t!("notes.overwrite"),
-                    palette,
-                    cx.listener(|this, _, _, cx| this.save_now(true, cx)),
-                ));
-        } else if self.status == SaveStatus::Failed {
-            bar = bar
-                .child(t!("notes.closeBlockedDescription").to_string())
-                .child(action_button(
-                    "note-retry",
-                    t!("notes.retry"),
-                    palette,
-                    cx.listener(|this, _, _, cx| this.save_now(false, cx)),
-                ));
-            if self.close_requested {
-                bar = bar.child(action_button(
-                    "note-cancel-close",
-                    t!("notes.cancelClose"),
-                    palette,
-                    cx.listener(|this, _, _, cx| this.cancel_close(cx)),
-                ));
-            }
-        } else {
-            bar = bar
-                .child(t!("notes.deletedDescription").to_string())
-                .child(action_button(
-                    "note-save-deleted-copy",
-                    t!("notes.saveCopy"),
-                    palette,
-                    cx.listener(|this, _, _, cx| this.save_copy(cx)),
-                ));
-        }
-        bar.child(action_button(
-            "note-discard",
-            t!("notes.discardAndClose"),
-            palette,
-            cx.listener(|this, _, window, cx| this.discard_and_close(window, cx)),
-        ))
-        .into_any_element()
-    }
-}
-
-fn action_button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    palette: crate::theme::ThemePalette,
-    handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .cursor_pointer()
-        .bg(rgb(palette.surface))
-        .hover(move |this| this.bg(rgb(palette.hover)))
-        .on_click(handler)
-        .child(label.into())
-        .into_any_element()
-}
-
-struct MarkdownEdit {
-    replacement: String,
-    selected_after: std::ops::Range<usize>,
-}
-
-fn markdown_edit(
-    content: &str,
-    range: std::ops::Range<usize>,
-    command: MarkdownCommand,
-) -> MarkdownEdit {
-    let start = floor_char_boundary(content, range.start.min(content.len()));
-    let end = ceil_char_boundary(content, range.end.min(content.len()));
-    let selected = &content[start..end];
-    let (replacement, inner_start, inner_len) = match command {
-        MarkdownCommand::Paragraph => {
-            let inner = if selected.is_empty() {
-                "Paragraph"
-            } else {
-                selected
-            };
-            let replacement = inner
-                .lines()
-                .map(|line| line.trim_start_matches('#').trim_start().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let len = replacement.len();
-            (replacement, 0, len)
-        }
-        MarkdownCommand::Bold => wrapped(selected, "**", "**", "bold"),
-        MarkdownCommand::Italic => wrapped(selected, "*", "*", "italic"),
-        MarkdownCommand::Underline => wrapped(selected, "<u>", "</u>", "underline"),
-        MarkdownCommand::InlineCode => wrapped(selected, "`", "`", "code"),
-        MarkdownCommand::Heading(level) => line_prefixed(
-            selected,
-            &format!("{} ", "#".repeat(level as usize)),
-            "Heading",
-        ),
-        MarkdownCommand::Quote => line_prefixed(selected, "> ", "Quote"),
-        MarkdownCommand::Bullet => line_prefixed(selected, "- ", "List item"),
-        MarkdownCommand::Numbered => line_prefixed(selected, "1. ", "List item"),
-        MarkdownCommand::Table => wrapped(
-            selected,
-            "",
-            "",
-            "| Column 1 | Column 2 |\n| --- | --- |\n| Value | Value |",
-        ),
-        MarkdownCommand::Rule => wrapped(selected, "", "", "\n---\n"),
-        MarkdownCommand::CodeBlock(language) => {
-            wrapped(selected, &format!("```{language}\n"), "\n```", "code")
-        }
-    };
-    MarkdownEdit {
-        replacement,
-        selected_after: start + inner_start..start + inner_start + inner_len,
-    }
-}
-
-fn wrapped(selected: &str, before: &str, after: &str, placeholder: &str) -> (String, usize, usize) {
-    let inner = if selected.is_empty() {
-        placeholder
-    } else {
-        selected
-    };
-    (format!("{before}{inner}{after}"), before.len(), inner.len())
-}
-
-fn line_prefixed(selected: &str, prefix: &str, placeholder: &str) -> (String, usize, usize) {
-    let inner = if selected.is_empty() {
-        placeholder
-    } else {
-        selected
-    };
-    let replacement = inner
-        .lines()
-        .map(|line| format!("{prefix}{line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    (replacement, prefix.len(), inner.len())
-}
-
-fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
-fn ceil_char_boundary(text: &str, mut offset: usize) -> usize {
-    while offset < text.len() && !text.is_char_boundary(offset) {
-        offset += 1;
-    }
-    offset
-}
-
-impl NyaTermApp {
-    pub(in crate::features) fn open_note_editor(
-        &mut self,
-        note_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(handle) = self.notes.editor_window(&note_id) {
-            let app_entity = cx.entity();
-            cx.defer(move |cx| {
-                let raised = handle.update(cx, |_, window, _| window.activate_window());
-                if raised.is_err() {
-                    app_entity.update(cx, |app, cx| {
-                        app.notes.remove_editor_window(&note_id);
-                        cx.notify();
-                    });
-                }
-            });
-            return;
-        }
-        if !self.notes.begin_editor_window(&note_id) {
-            return;
-        }
-        let request_id = note_id.clone();
-        self.submit_store_request(
-            0,
-            store_request(StoreDomain::Notes, move |store| store.get_note(&request_id)),
-            move |app, event, cx| match event.outcome {
-                Ok(Some(note)) => {
-                    let app = cx.entity();
-                    cx.defer(move |cx| open_note_editor_window(app, note, cx));
-                }
-                Ok(None) => {
-                    app.notes.finish_editor_window(note_id.clone(), None);
-                    app.refresh_notes(cx);
-                }
-                Err(error) => {
-                    app.notes.finish_editor_window(note_id.clone(), None);
-                    app.shell.set_status(error.to_string());
-                    cx.notify();
-                }
-            },
-            cx,
-        );
-    }
-}
-
-fn open_note_editor_window(app: Entity<NyaTermApp>, note: NoteDocument, cx: &mut App) {
-    let note_id = note.id.clone();
-    let title = note.title.clone();
-    let spec = ChildWindowSpec::document(title, 980., 760.).min_size(640., 480.);
-    let chrome = spec.chrome();
-    let parent = app.read(cx).shell.main_window();
-    let options = child_window_options(&spec, parent, cx);
-    let view_app = app.clone();
-    let close_app = app.clone();
-    let close_note_id = note_id.clone();
-    let result: anyhow::Result<NyaWindowHandle> = cx.open_window(options, move |window, cx| {
-        let note_for_view = note.clone();
-        let view_app_for_close = close_app.clone();
-        let close_id = close_note_id.clone();
-        let view =
-            cx.new(|cx| NoteEditorWindow::new(view_app.clone(), note_for_view, chrome, window, cx));
-        let weak_view = view.downgrade();
-        view_app.update(cx, |app, _| {
-            app.notes
-                .register_editor_view(close_note_id.clone(), weak_view.clone());
-        });
-        window.on_window_should_close(cx, move |_, cx| {
-            let should_close = weak_view
-                .update(cx, |editor, cx| editor.request_close(cx))
-                .unwrap_or(true);
-            if should_close {
-                view_app_for_close.update(cx, |app, cx| {
-                    app.notes.remove_editor_window(&close_id);
-                    cx.notify();
-                });
-            }
-            should_close
-        });
-        cx.new(|cx| nya_root(view, window, cx))
-    });
-    app.update(cx, |app, _cx| match result {
-        Ok(handle) => app.notes.finish_editor_window(note_id, Some(handle)),
-        Err(error) => {
-            app.notes.finish_editor_window(note_id, None);
-            app.shell
-                .set_status(format!("failed to open note editor: {error}"));
-        }
-    });
 }
 
 #[cfg(test)]
@@ -1076,9 +863,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AUTOSAVE_DELAY, ExternalNoteAction, MarkdownCommand, NotesCatalogEvent, SaveStatus,
-        editor_blocks_export, event_revision_for_note, external_note_action, markdown_edit,
-        matches_export_revision,
+        AUTOSAVE_DELAY, ExternalNoteAction, NotesCatalogEvent, SaveStatus, editor_blocks_export,
+        event_revision_for_note, external_note_action, matches_export_revision,
     };
 
     #[test]
@@ -1116,20 +902,6 @@ mod tests {
         assert!(matches_export_revision("n", 7, &snapshot));
         assert!(!matches_export_revision("n", 8, &snapshot));
         assert!(!matches_export_revision("missing", 7, &snapshot));
-    }
-
-    #[test]
-    fn markdown_commands_wrap_selection_and_snap_unicode_boundaries() {
-        let edit = markdown_edit("a中b", 2..3, MarkdownCommand::Bold);
-        assert_eq!(edit.replacement, "**中**");
-        assert_eq!(edit.selected_after, 3..6);
-    }
-
-    #[test]
-    fn markdown_commands_insert_and_select_placeholder() {
-        let edit = markdown_edit("", 0..0, MarkdownCommand::CodeBlock("rust"));
-        assert_eq!(edit.replacement, "```rust\ncode\n```");
-        assert_eq!(edit.selected_after, 8..12);
     }
 
     #[test]

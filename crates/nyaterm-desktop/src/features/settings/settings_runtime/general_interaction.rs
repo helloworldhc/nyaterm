@@ -18,6 +18,7 @@ pub(in crate::features) enum SettingsSaveKind {
     QuickCommands,
     Appearance,
     UiLayout,
+    HeaderStatus,
     Keybindings,
     FileExplorer,
 }
@@ -36,6 +37,7 @@ impl SettingsSaveKind {
             Self::QuickCommands => SettingsPersistenceDomain::QuickCommands,
             Self::Appearance => SettingsPersistenceDomain::Appearance,
             Self::UiLayout => SettingsPersistenceDomain::UiLayout,
+            Self::HeaderStatus => SettingsPersistenceDomain::HeaderStatus,
             Self::Keybindings => SettingsPersistenceDomain::Keybindings,
             Self::FileExplorer => SettingsPersistenceDomain::FileExplorer,
         }
@@ -54,6 +56,7 @@ impl SettingsSaveKind {
             Self::QuickCommands => "quick command UI settings",
             Self::Appearance => "appearance settings",
             Self::UiLayout => "UI layout settings",
+            Self::HeaderStatus => "header status settings",
             Self::Keybindings => "keybindings",
             Self::FileExplorer => "file explorer settings",
         }
@@ -74,6 +77,44 @@ impl NyaTermApp {
                 });
             });
         }
+    }
+
+    pub(in crate::features) fn set_connection_type_visible(
+        &mut self,
+        kind: crate::models::ConnectionKindTab,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.set_connection_type_visible(kind, visible) {
+            self.save_general_settings(cx);
+        }
+    }
+
+    pub(in crate::features) fn move_connection_type(
+        &mut self,
+        kind: crate::models::ConnectionKindTab,
+        down: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.move_connection_type(kind, down) {
+            self.save_general_settings(cx);
+        }
+    }
+
+    pub(in crate::features) fn move_connection_type_to(
+        &mut self,
+        kind: crate::models::ConnectionKindTab,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.move_connection_type_to(kind, target_index) {
+            self.save_general_settings(cx);
+        }
+    }
+
+    pub(in crate::features) fn reset_connection_type_layout(&mut self, cx: &mut Context<Self>) {
+        self.settings.reset_connection_type_layout();
+        self.save_general_settings(cx);
     }
 
     pub(in crate::features) fn update_ui_language(
@@ -258,6 +299,18 @@ impl NyaTermApp {
         self.queue_settings_save(SettingsSaveKind::General, cx);
     }
 
+    pub(in crate::features) fn toggle_interaction_free_type(&mut self, cx: &mut Context<Self>) {
+        self.settings.toggle_interaction_free_type();
+        self.sync_terminal_free_type_policy();
+        self.save_interaction_settings(cx);
+    }
+
+    pub(in crate::features) fn sync_terminal_free_type_policy(&mut self) {
+        if !self.settings.summary().interaction_free_type_enabled {
+            self.terminal.clear_free_type_interactions();
+        }
+    }
+
     pub(in crate::features) fn toggle_interaction_copy_on_select(
         &mut self,
         cx: &mut Context<Self>,
@@ -280,6 +333,26 @@ impl NyaTermApp {
         self.save_interaction_settings(cx);
     }
 
+    pub(in crate::features) fn toggle_disable_alternate_screen(&mut self, cx: &mut Context<Self>) {
+        self.settings.toggle_disable_alternate_screen();
+        self.sync_terminal_screen_policy();
+        self.save_interaction_settings(cx);
+    }
+
+    pub(in crate::features) fn sync_terminal_screen_policy(&self) {
+        self.terminal.set_ignore_alternate_screen(
+            self.settings.summary().interaction_disable_alternate_screen,
+        );
+    }
+
+    pub(in crate::features) fn toggle_interaction_alternate_scroll(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.toggle_interaction_alternate_scroll();
+        self.save_interaction_settings(cx);
+    }
+
     pub(in crate::features) fn toggle_mouse_events_require_alt(&mut self, cx: &mut Context<Self>) {
         self.settings.toggle_mouse_events_require_alt();
         self.save_interaction_settings(cx);
@@ -296,6 +369,14 @@ impl NyaTermApp {
             self.terminal.clear_command_tracking();
         }
         self.save_interaction_settings(cx);
+    }
+
+    pub(in crate::features) fn toggle_open_new_connection_after_save(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.toggle_open_new_connection_after_save();
+        self.save_general_settings(cx);
     }
 
     pub(in crate::features) fn toggle_credential_autofill(&mut self, cx: &mut Context<Self>) {
@@ -374,8 +455,7 @@ impl NyaTermApp {
 
     pub(in crate::features) fn toggle_idle_lock_enabled(&mut self, cx: &mut Context<Self>) {
         self.settings.toggle_idle_lock_enabled();
-        self.ensure_idle_lock_clock(cx);
-        self.security.reset_screen_lock_idle_timer();
+        self.request_idle_lock_refresh(cx);
         self.save_screen_lock_settings(cx);
     }
 
@@ -385,8 +465,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.set_idle_lock_minutes(value);
-        self.security.reset_screen_lock_idle_timer();
-        self.ensure_idle_lock_clock(cx);
+        self.request_idle_lock_refresh(cx);
         self.save_screen_lock_settings(cx);
     }
 
@@ -402,7 +481,7 @@ impl NyaTermApp {
         kind: SettingsSaveKind,
         cx: &mut Context<Self>,
     ) {
-        if self.shell.has_settings_draft() {
+        if self.shell.has_settings_draft() && !matches!(kind, SettingsSaveKind::UiLayout) {
             self.settings.mark_draft_domain_dirty(kind.domain());
             self.settings
                 .update_store_status(format!("{} changes staged", kind.label()), true);
@@ -437,7 +516,8 @@ impl NyaTermApp {
             SettingsSaveKind::Terminal => store.save_terminal_settings(&snapshot),
             SettingsSaveKind::QuickCommands => store.save_quick_command_ui_settings(&snapshot),
             SettingsSaveKind::Appearance => store.save_appearance_settings(&snapshot),
-            SettingsSaveKind::UiLayout => store.save_ui_layout_settings(&snapshot),
+            SettingsSaveKind::UiLayout => store.save_workspace_layout_settings(&snapshot),
+            SettingsSaveKind::HeaderStatus => store.save_header_status_settings(&snapshot),
             SettingsSaveKind::Keybindings => store.save_keybindings(&snapshot.keybindings),
             SettingsSaveKind::FileExplorer => store.save_file_explorer_favorite_dirs(&snapshot),
         };
@@ -467,10 +547,17 @@ impl NyaTermApp {
                 let completion =
                     this.settings
                         .finish_persistence(kind.domain(), event.generation, succeeded);
+                // Layout is already live. Reapplying a full store summary here
+                // could roll back a draft or a newer, still-debouncing layout.
                 if completion.apply_result
+                    && !matches!(kind, SettingsSaveKind::UiLayout)
                     && let Ok(settings) = event.outcome.as_ref()
                 {
-                    this.apply_gpui_settings(settings.clone(), cx);
+                    // The header setter already applied its values. Its completion
+                    // may arrive after a draft opens, so never reapply its snapshot.
+                    if !matches!(kind, SettingsSaveKind::HeaderStatus) {
+                        this.apply_gpui_settings(settings.clone(), cx);
+                    }
                     this.publish_shared_settings(settings.clone(), cx);
                 }
                 if completion.report_result {

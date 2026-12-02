@@ -201,6 +201,7 @@ pub fn get_asset_connection_time_ms(value: Option<u64>) -> Option<u64> {
 /// everything else shows the host.
 pub fn format_asset_address(connection: &SavedConnection, labels: &AssetDisplayLabels) -> String {
     match &connection.config {
+        ConnectionType::Spice { endpoint, .. } => text(endpoint.host.expose_secret()),
         ConnectionType::Adb { device, .. } => device.serial(),
         ConnectionType::LocalTerminal { .. } => labels.local_machine.clone(),
         ConnectionType::Serial { port_name, .. } => {
@@ -211,15 +212,25 @@ pub fn format_asset_address(connection: &SavedConnection, labels: &AssetDisplayL
                 port
             }
         }
-        ConnectionType::Ssh { host, .. }
+        ConnectionType::Et { host, .. }
+        | ConnectionType::Mosh { host, .. }
+        | ConnectionType::Ssh { host, .. }
         | ConnectionType::Telnet { host, .. }
         | ConnectionType::Rdp { host, .. }
+        | ConnectionType::Ftp { host, .. }
         | ConnectionType::Vnc { host, .. } => {
             let host = text(host);
             if host.is_empty() {
                 labels.not_applicable.clone()
             } else {
                 host
+            }
+        }
+        ConnectionType::Browser { url, .. } => {
+            let url = text(url);
+            match crate::browser::browser_url_host(&url) {
+                Some(host) => host.to_string(),
+                None => labels.not_applicable.clone(),
             }
         }
     }
@@ -345,8 +356,21 @@ pub fn build_asset_search_text(connection: &SavedConnection, group_path: &str) -
 /// The host/username/port fields relevant for search, per connection kind.
 fn connection_address_fields(connection: &SavedConnection) -> (String, String, String) {
     match &connection.config {
+        ConnectionType::Spice {
+            endpoint, username, ..
+        } => (
+            endpoint.host.expose_secret().to_owned(),
+            username.clone(),
+            endpoint
+                .tls_port
+                .or(endpoint.port)
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+        ),
         ConnectionType::Adb { device, .. } => (device.serial(), String::new(), String::new()),
-        ConnectionType::Ssh { host, username, .. } => {
+        ConnectionType::Et { host, username, .. }
+        | ConnectionType::Mosh { host, username, .. }
+        | ConnectionType::Ssh { host, username, .. } => {
             (host.clone(), username.clone(), String::new())
         }
         ConnectionType::Telnet { host, username, .. } => {
@@ -356,8 +380,21 @@ fn connection_address_fields(connection: &SavedConnection) -> (String, String, S
             (host.clone(), username.clone(), String::new())
         }
         ConnectionType::Vnc { host, .. } => (host.clone(), String::new(), String::new()),
+        ConnectionType::Ftp { host, username, .. } => {
+            (host.clone(), username.clone(), String::new())
+        }
         ConnectionType::Serial { port_name, .. } => {
             (String::new(), String::new(), port_name.clone())
+        }
+        ConnectionType::Browser { url, username, .. } => {
+            let url = text(url);
+            (
+                crate::browser::browser_url_host(&url)
+                    .unwrap_or_default()
+                    .to_owned(),
+                username.clone(),
+                String::new(),
+            )
         }
         ConnectionType::LocalTerminal { .. } => (String::new(), String::new(), String::new()),
     }

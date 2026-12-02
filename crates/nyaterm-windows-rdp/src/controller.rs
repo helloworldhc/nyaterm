@@ -22,6 +22,7 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 struct Presentation {
+    parent: usize,
     rect: NativeRdpRect,
     visible: bool,
     local_input: bool,
@@ -51,6 +52,7 @@ struct Runtime {
     fit: bool,
     dynamic_unsupported: bool,
     local_input: bool,
+    unattended: bool,
     events: VecDeque<NativeRdpConnectionEvent>,
     details: NativeRdpSessionDetails,
     last_native_status: Option<(HostStatus, NativeRdpPhase, bool, bool)>,
@@ -77,6 +79,25 @@ impl NativeRdpControl {
         rect: NativeRdpRect,
         config: &RdpSessionConfig,
     ) -> Result<Self, String> {
+        Self::create_with_dialogs(parent, rect, config, false)
+    }
+
+    /// Like [`Self::create`], but suppresses every optional system dialog. Only
+    /// an unattended connection test uses this.
+    pub fn create_unattended(
+        parent: isize,
+        rect: NativeRdpRect,
+        config: &RdpSessionConfig,
+    ) -> Result<Self, String> {
+        Self::create_with_dialogs(parent, rect, config, true)
+    }
+
+    fn create_with_dialogs(
+        parent: isize,
+        rect: NativeRdpRect,
+        config: &RdpSessionConfig,
+        unattended: bool,
+    ) -> Result<Self, String> {
         let mut config = config.clone();
         config.normalize_backend_settings();
         nyaterm_remote_desktop::activex::validate_start(&config, rect)
@@ -100,11 +121,13 @@ impl NativeRdpControl {
                 fit,
                 dynamic_unsupported: false,
                 local_input: false,
+                unattended,
                 events: VecDeque::new(),
                 details: NativeRdpSessionDetails::default(),
                 last_native_status: None,
             }),
             desired: Presentation {
+                parent: parent as usize,
                 rect,
                 visible: false,
                 local_input: false,
@@ -118,6 +141,13 @@ impl NativeRdpControl {
         })
     }
 
+    /// Change the top-level window that hosts the ActiveX child. Applied on the
+    /// next drive; an in-flight operation picks it up when it is committed.
+    pub fn set_parent(&mut self, parent: usize) {
+        if parent != 0 {
+            self.desired.parent = parent;
+        }
+    }
     pub fn set_bounds(&mut self, rect: NativeRdpRect) {
         if rect.validate().is_ok() {
             self.desired.rect = rect;
@@ -144,8 +174,12 @@ impl NativeRdpControl {
     }
 
     pub fn take_operation(&mut self) -> Option<NativeRdpOperation> {
+        let mut runtime = self.runtime.take()?;
+        // Creation must use the latest requested host too, not the one from
+        // when this control was first constructed.
+        runtime.parent = self.desired.parent;
         Some(NativeRdpOperation {
-            runtime: self.runtime.take()?,
+            runtime,
             presentation: self.desired,
             focus: self.focus_requested.replace(false),
             cancelled: self.cancelled.clone(),
@@ -235,7 +269,12 @@ impl Runtime {
             self.config = None;
         }
         if let Some(config) = self.config.take() {
-            match unsafe { NativeRdpHost::create(self.parent, self.generation, &config) } {
+            let created = if self.unattended {
+                unsafe { NativeRdpHost::create_unattended(self.parent, self.generation, &config) }
+            } else {
+                unsafe { NativeRdpHost::create(self.parent, self.generation, &config) }
+            };
+            match created {
                 Ok(host) => self.host = Some(host),
                 Err(error) => {
                     self.events
@@ -288,6 +327,10 @@ impl Runtime {
             }
             return Ok(());
         };
+        if !presentation.closing && self.parent != presentation.parent {
+            host.reparent(presentation.parent)?;
+            self.parent = presentation.parent;
+        }
         let mut focus_surface = false;
         for _ in 0..256 {
             let Some(event) = host.poll()? else {
@@ -298,39 +341,8 @@ impl Runtime {
             if !self.lifecycle.apply(event) {
                 continue;
             }
-            match event.kind {
-                NativeRdpEventKind::Connected => {
-                    focus_surface = true;
-                }
-                NativeRdpEventKind::LoginComplete | NativeRdpEventKind::Reconnected => {
-                    self.display.login_complete(now);
-                    focus_surface = true;
-                    self.events.push_back(NativeRdpConnectionEvent::Connected);
-                }
-                NativeRdpEventKind::Reconnecting => {
-                    self.display.reconnecting();
-                    self.events
-                        .push_back(NativeRdpConnectionEvent::Reconnecting);
-                }
-                NativeRdpEventKind::Disconnected { basic, extended } => {
-                    self.events
-                        .push_back(NativeRdpConnectionEvent::Disconnected(
-                            NativeRdpDisconnectInfo {
-                                basic_reason: Some(basic),
-                                extended_reason: Some(extended),
-                                description: None,
-                            },
-                        ));
-                }
-                NativeRdpEventKind::Fatal { code } => {
-                    self.events
-                        .push_back(NativeRdpConnectionEvent::Failed(RdpError::new(
-                            RdpErrorKind::Session,
-                            format!("Windows RDP control failed (0x{:08X})", code as u32),
-                        )));
-                }
-                _ => {}
-            }
+            focus_surface |=
+                apply_connection_event(event.kind, now, &mut self.display, &mut self.events);
         }
         if presentation.closing {
             let wait = host.request_close()?;
@@ -422,6 +434,53 @@ impl Runtime {
     }
 }
 
+// OnConnected only makes the remote logon surface available. Session observers,
+// including probes, must wait for OnLoginComplete before treating it as a login.
+fn apply_connection_event(
+    kind: NativeRdpEventKind,
+    now: Instant,
+    display: &mut DisplayUpdates,
+    events: &mut VecDeque<NativeRdpConnectionEvent>,
+) -> bool {
+    let mut focus_surface = false;
+    match kind {
+        NativeRdpEventKind::Connected => {
+            focus_surface = true;
+            // OnConnected can expose a logon screen before authentication.
+            // Only OnLoginComplete below reports a successful session.
+        }
+        NativeRdpEventKind::LoginComplete | NativeRdpEventKind::Reconnected => {
+            display.login_complete(now);
+            focus_surface = true;
+            events.push_back(NativeRdpConnectionEvent::Connected);
+        }
+        NativeRdpEventKind::Reconnecting => {
+            display.reconnecting();
+            events.push_back(NativeRdpConnectionEvent::Reconnecting);
+        }
+        NativeRdpEventKind::Disconnected { basic, extended } => {
+            events.push_back(NativeRdpConnectionEvent::Disconnected(
+                NativeRdpDisconnectInfo {
+                    basic_reason: Some(basic),
+                    extended_reason: Some(extended),
+                    description: None,
+                },
+            ));
+        }
+        NativeRdpEventKind::Fatal { code } => {
+            events.push_back(NativeRdpConnectionEvent::Failed(RdpError::new(
+                RdpErrorKind::Session,
+                format!("Windows RDP control failed (0x{:08X})", code as u32),
+            )));
+        }
+        NativeRdpEventKind::FullscreenToggle => {
+            events.push_back(NativeRdpConnectionEvent::ToggleFullscreen);
+        }
+        _ => {}
+    }
+    focus_surface
+}
+
 #[cfg(test)]
 mod tests {
     use crate::NativeRdpControl;
@@ -445,6 +504,57 @@ mod tests {
             &config,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn transport_connection_does_not_report_login_success() {
+        use crate::NativeRdpEventKind;
+        use nyaterm_remote_desktop::activex::NativeRdpConnectionEvent;
+        use std::time::Instant;
+        let mut control = control();
+        let runtime = control.runtime.as_mut().unwrap();
+        let now = Instant::now();
+        super::apply_connection_event(
+            NativeRdpEventKind::Connected,
+            now,
+            &mut runtime.display,
+            &mut runtime.events,
+        );
+        assert!(runtime.events.is_empty());
+        super::apply_connection_event(
+            NativeRdpEventKind::Disconnected {
+                basic: 1,
+                extended: 0,
+            },
+            now,
+            &mut runtime.display,
+            &mut runtime.events,
+        );
+        assert!(matches!(
+            runtime.events.pop_front(),
+            Some(NativeRdpConnectionEvent::Disconnected(_))
+        ));
+        assert!(runtime.events.is_empty());
+        super::apply_connection_event(
+            NativeRdpEventKind::LoginComplete,
+            now,
+            &mut runtime.display,
+            &mut runtime.events,
+        );
+        assert_eq!(
+            runtime.events.pop_front(),
+            Some(NativeRdpConnectionEvent::Connected)
+        );
+    }
+
+    #[test]
+    fn a_pending_host_change_reaches_initial_creation() {
+        let mut control = control();
+        control.set_parent(7);
+        let operation = control.take_operation().unwrap();
+        assert_eq!(operation.runtime.parent, 7);
+        // Do not run it: an invalid HWND is only used to check propagation.
+        drop(operation);
     }
 
     #[test]

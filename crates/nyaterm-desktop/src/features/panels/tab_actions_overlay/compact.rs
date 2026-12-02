@@ -220,7 +220,6 @@ impl NyaTermApp {
         let lock_session_id = tab_root_id.clone();
         let explain_session_id = session_id.clone();
         let analyze_session_id = session_id.clone();
-        let secure_attention_session_id = session_id.clone();
         let submenu_panel = active_submenu
             .filter(|submenu| policy.supports_submenu(*submenu))
             .map(|submenu| {
@@ -402,6 +401,7 @@ impl NyaTermApp {
             }
             div()
                 .id(SharedString::from("tab-actions-submenu"))
+                .debug_selector(|| "tab-actions-submenu".into())
                 .w(px(submenu_width))
                 .rounded_md()
                 .border_1()
@@ -411,6 +411,7 @@ impl NyaTermApp {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(panel)
                 .into_any_element()
@@ -463,6 +464,7 @@ impl NyaTermApp {
                     .left(px(menu_x))
                     .top(px(menu_y))
                     .w(px(TAB_ACTIONS_MENU_WIDTH))
+                    .p_1()
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(palette.border))
@@ -473,11 +475,17 @@ impl NyaTermApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .max_h(px(menu_visible_height))
+                            .max_h(px((menu_visible_height - 8.).max(0.)))
                             .overflow_y_scrollbar()
-                            .p_1()
                             .flex()
                             .flex_col()
+                            // Keep the shell's padding outside this hitbox so crossing
+                            // the gutter toward a submenu does not close it.
+                            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                if this.session.dialog_clear_tab_actions_submenu() {
+                                    cx.notify();
+                                }
+                            }))
                             .child(tab_actions_submenu_host(
                                 "tab-actions-color-submenu",
                                 tab_actions_submenu_item(
@@ -723,27 +731,6 @@ impl NyaTermApp {
                                     ai_submenu,
                                 ))
                             })
-                            .when(support.rdp_secure_attention, |this| {
-                                this.child(tab_menu_item_enabled(
-                                    palette,
-                                    "tab-ctx-rdp-secure-attention",
-                                    t!("remoteDesktop.secureAttention"),
-                                    availability.rdp_secure_attention,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.select_session(
-                                            secure_attention_session_id.clone(),
-                                            cx,
-                                        );
-                                        this.close_tab_actions(cx);
-                                        if this
-                                            .send_rdp_secure_attention(&secure_attention_session_id)
-                                        {
-                                            this.mark_user_activity();
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
                             .when(show_session_group, |this| {
                                 this.child(tab_menu_separator(palette))
                             })
@@ -977,6 +964,17 @@ where
     OnHover: Fn(&bool, &mut Window, &mut App) + 'static,
     OnClick: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
+    let enabled = item.enabled;
+    let TabActionsSubmenuHandlers { on_hover, on_click } = handlers;
+    tab_actions_submenu_item_body(palette, item)
+        .when(enabled, |this| this.on_hover(on_hover).on_click(on_click))
+}
+
+#[inline(never)]
+fn tab_actions_submenu_item_body(
+    palette: ThemePalette,
+    item: TabActionsSubmenuItem,
+) -> gpui::Stateful<gpui::Div> {
     let TabActionsSubmenuItem {
         id,
         icon_path,
@@ -984,11 +982,11 @@ where
         enabled,
         active,
     } = item;
-    let TabActionsSubmenuHandlers { on_hover, on_click } = handlers;
     let text_color = rgb(palette.text);
     let icon_color = rgb(palette.text_muted);
     div()
         .id(SharedString::from(id))
+        .debug_selector(move || id.to_string())
         .h(px(28.))
         .flex_none()
         .px_2()
@@ -1003,8 +1001,7 @@ where
         .when(enabled, |this| {
             this.cursor_pointer()
                 .hover(|this| this.bg(rgb(palette.hover)))
-                .on_hover(on_hover)
-                .on_click(on_click)
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
         })
         .child(
             div()
@@ -1067,5 +1064,73 @@ mod tests {
                 ordinal: 4,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_row_tests {
+    use super::{TabActionsSubmenuHandlers, TabActionsSubmenuItem, tab_actions_submenu_item};
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div, prelude::*, px};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct SubmenuFixture {
+        clicks: Rc<Cell<usize>>,
+        hovers: Rc<Cell<usize>>,
+    }
+    impl Render for SubmenuFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut menu = div().w(px(200.)).flex().flex_col();
+            for (id, enabled) in [("submenu-enabled", true), ("submenu-disabled", false)] {
+                let clicks = self.clicks.clone();
+                let hovers = self.hovers.clone();
+                menu = menu.child(tab_actions_submenu_item(
+                    nyaterm_ui::theme_palette("github-dark"),
+                    TabActionsSubmenuItem {
+                        id,
+                        icon_path: "icons/copy.svg",
+                        label: "Actions".into(),
+                        enabled,
+                        active: enabled,
+                    },
+                    TabActionsSubmenuHandlers {
+                        on_click: move |_: &gpui::ClickEvent, _: &mut Window, _: &mut gpui::App| {
+                            clicks.set(clicks.get() + 1)
+                        },
+                        on_hover: move |hovered: &bool, _: &mut Window, _: &mut gpui::App| {
+                            if *hovered {
+                                hovers.set(hovers.get() + 1);
+                            }
+                        },
+                    },
+                ));
+            }
+            menu
+        }
+    }
+
+    #[gpui::test]
+    fn submenu_visual_sharing_preserves_disabled_hover_and_clicks(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let hovers = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| SubmenuFixture {
+            clicks: clicks.clone(),
+            hovers: hovers.clone(),
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(gpui::point(px(500.), px(500.)), None, Default::default());
+        hovers.set(0);
+        let disabled = cx.debug_bounds("submenu-disabled").unwrap();
+        assert_eq!(disabled.size.height, px(28.));
+        cx.simulate_mouse_move(disabled.center(), None, Default::default());
+        cx.simulate_click(disabled.center(), Default::default());
+        assert_eq!(clicks.get(), 0);
+        assert_eq!(hovers.get(), 0);
+        let enabled = cx.debug_bounds("submenu-enabled").unwrap();
+        assert_eq!(enabled.size.height, px(28.));
+        cx.simulate_mouse_move(enabled.center(), None, Default::default());
+        cx.simulate_click(enabled.center(), Default::default());
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(hovers.get(), 1);
     }
 }

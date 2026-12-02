@@ -2,6 +2,7 @@
 
 pub(in crate::features) mod approvals;
 mod background_targets;
+mod file_transfers;
 mod idempotency;
 mod session_open;
 pub(in crate::features) mod terminal_execution;
@@ -106,6 +107,7 @@ pub(in crate::features) struct CapabilityRuntimeState {
     pub(in crate::features) approval_order: VecDeque<String>,
     pub(in crate::features) session_grants: HashSet<(String, String, String)>,
     pub(in crate::features) terminal_executions: terminal_execution::TerminalExecutionState,
+    pub(in crate::features) file_transfers: file_transfers::FileTransferState,
     session_opens: session_open::SessionOpenState,
     ledger: idempotency::IdempotencyLedger,
     pub(in crate::features) outputs: HashMap<String, nyaterm_core::OutputStore>,
@@ -115,13 +117,20 @@ pub(in crate::features) struct CapabilityRuntimeState {
 
 impl CapabilityRuntimeState {
     pub(in crate::features) fn has_active_requests(&self) -> bool {
-        self.active_requests
-            .values()
-            .any(|(_, cancellation)| !cancellation.is_cancelled())
+        self.file_transfers.has_active()
+            || self
+                .active_requests
+                .values()
+                .any(|(_, cancellation)| !cancellation.is_cancelled())
     }
 
     pub(in crate::features) fn expire_mcp_owner(&mut self, owner: &str) {
+        self.file_transfers.cancel_owner(owner);
         self.ledger.forget_expired_owner(owner);
+        // Recovery has expired, rather than merely losing a socket. Stop these
+        // jobs before discarding the owner-to-generation association.
+        self.terminal_executions
+            .request_owner_background_shutdown(owner);
     }
     fn read_output(&mut self, owner: &str, args: OutputReadArgs) -> Result<Value, RpcError> {
         self.outputs
@@ -171,6 +180,9 @@ impl CapabilityRuntimeState {
             .map(|(owner, _)| owner.clone())
             .collect::<Vec<_>>();
         for owner in owners {
+            self.file_transfers.cancel_owner(&owner);
+            self.terminal_executions
+                .request_owner_background_shutdown(&owner);
             for request in self.connection_disconnected(&owner) {
                 let _ = request.reply.send(Err(rpc_failure(
                     "cancelled",
@@ -382,6 +394,7 @@ impl NyaTermApp {
         owner: &str,
         cx: &mut Context<Self>,
     ) {
+        self.mcp.capabilities.file_transfers.cancel_owner(owner);
         self.mcp
             .capabilities
             .terminal_executions
@@ -554,6 +567,19 @@ impl NyaTermApp {
             return;
         }
         nyaterm_mcp_protocol::normalize_session_target(&mut request.arguments);
+        if nyaterm_mcp_protocol::transfers::is_transfer_tool(&request.tool)
+            && (self.security.screen_locked()
+                || !matches!(request.caller, CapabilityCaller::Mcp)
+                || !self.mcp.is_external_generation(&request.generation))
+        {
+            self.reject_capability(
+                request,
+                "scope_denied",
+                "Local file uploads require an unlocked Host and an external MCP credential.",
+                cx,
+            );
+            return;
+        }
         if request.terminal_plan.is_none() {
             request.terminal_plan = self.resolve_public_mcp_terminal_plan(&request);
         }
@@ -627,6 +653,32 @@ impl NyaTermApp {
                 }
             }
         }
+        if matches!(
+            request.tool.as_str(),
+            tool::SFTP_TRANSFER_STATUS | tool::SFTP_TRANSFER_CANCEL
+        ) {
+            let id = request.arguments["jobId"].as_str().unwrap_or_default();
+            match self.mcp.capabilities.file_transfers.authorize(
+                id,
+                &request.connection_id,
+                &request.scope,
+                &self.mcp_live_sessions(),
+            ) {
+                Ok(target) => {
+                    if let Some(id) = target.connection_id()
+                        && let Err(error) = self.authorize_saved_target(&request, id)
+                    {
+                        self.reject_capability(request, &error.code, &error.message, cx);
+                        return;
+                    }
+                    request.resolved_session_id = target.session_id().map(str::to_owned);
+                }
+                Err(error) => {
+                    self.reject_capability(request, &error.code, &error.message, cx);
+                    return;
+                }
+            }
+        }
         let mut assessment =
             nyaterm_core::capabilities::assess_tool_risk(&request.tool, &request.arguments);
         if saved_target.is_some()
@@ -648,7 +700,11 @@ impl NyaTermApp {
                     .ledger
                     .contains(&request.connection_id, &request.tool, key)
             });
-        let policy = if request.tool == tool::TERMINAL_POLL || known_operation {
+        let policy = if matches!(
+            request.tool.as_str(),
+            tool::TERMINAL_POLL | tool::SFTP_TRANSFER_STATUS
+        ) || known_operation
+        {
             PolicyDecision::Allow
         } else {
             match &request.caller {
@@ -936,6 +992,10 @@ impl NyaTermApp {
             tool::SFTP_HOME | tool::SFTP_LIST | tool::SFTP_STAT | tool::SFTP_READ_TEXT => {
                 self.dispatch_mcp_sftp_read(request, &scope, cx);
             }
+            tool::SFTP_UPLOAD => self.dispatch_mcp_upload(request, cx),
+            tool::SFTP_TRANSFER_STATUS | tool::SFTP_TRANSFER_CANCEL => {
+                self.dispatch_mcp_transfer_control(request)
+            }
             tool::SFTP_WRITE_TEXT
             | tool::SFTP_MKDIR
             | tool::SFTP_RENAME
@@ -1124,8 +1184,10 @@ impl NyaTermApp {
             connected: !metadata.disconnected,
             cwd: self.session.cwd(session_id).map(str::to_string),
             terminal_execution: execution_profile_name(metadata.ai_execution_profile).to_string(),
-            sftp_available: session.kind == SessionKind::Ssh
-                && metadata.ssh_config.is_some()
+            sftp_available: matches!(
+                session.kind,
+                SessionKind::Ssh | SessionKind::Mosh | SessionKind::Et
+            ) && metadata.ssh_config.is_some()
                 && !metadata.disconnected,
         })
     }
@@ -1507,14 +1569,18 @@ fn session_kind_name(kind: SessionKind) -> &'static str {
     match kind {
         SessionKind::LocalPty => "local",
         SessionKind::Ssh => "ssh",
+        SessionKind::Et => "et",
+        SessionKind::Mosh => "mosh",
         SessionKind::Telnet => "telnet",
         SessionKind::RawTcp => "raw_tcp",
         SessionKind::Serial => "serial",
         SessionKind::Rdp => "rdp",
         SessionKind::Vnc => "vnc",
+        SessionKind::Spice => "spice",
         SessionKind::AdbShell => "adb_shell",
         SessionKind::AdbFiles => "adb_files",
         SessionKind::AdbScreen => "adb_screen",
+        SessionKind::Ftp => "ftp",
     }
 }
 
@@ -1533,11 +1599,17 @@ pub(in crate::features) fn connection_type_name(
 ) -> Option<&'static str> {
     match connection {
         ConnectionType::Ssh { .. } => Some("ssh"),
+        ConnectionType::Et { .. } => Some("et"),
+        ConnectionType::Mosh { .. } => Some("mosh"),
         ConnectionType::LocalTerminal { .. } => Some("local_terminal"),
         ConnectionType::Telnet { .. } => Some("telnet"),
         ConnectionType::Serial { .. } => Some("serial"),
         ConnectionType::Adb { .. } => Some("adb"),
-        ConnectionType::Rdp { .. } | ConnectionType::Vnc { .. } => None,
+        ConnectionType::Rdp { .. }
+        | ConnectionType::Vnc { .. }
+        | ConnectionType::Spice { .. }
+        | ConnectionType::Ftp { .. }
+        | ConnectionType::Browser { .. } => None,
     }
 }
 
@@ -1639,6 +1711,15 @@ pub(in crate::features) fn mcp_grant_key(
 
 fn mcp_parameter_summary(tool_name: &str, arguments: &Value) -> String {
     match tool_name {
+        tool::SFTP_UPLOAD => format!(
+            "upload Host file {} -> {} (overwrite: {})",
+            arguments["localPath"].as_str().unwrap_or("?"),
+            arguments["remotePath"].as_str().unwrap_or("?"),
+            arguments["overwrite"].as_bool().unwrap_or(false),
+        ),
+        tool::SFTP_TRANSFER_STATUS | tool::SFTP_TRANSFER_CANCEL => {
+            format!("upload job {}", arguments["jobId"].as_str().unwrap_or("?"))
+        }
         tool::TERMINAL_EXECUTE | tool::TERMINAL_START => arguments
             .get("command")
             .and_then(Value::as_str)

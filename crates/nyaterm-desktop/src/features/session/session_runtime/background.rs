@@ -250,6 +250,7 @@ impl NyaTermApp {
             request_id.clone(),
             PendingSessionStart {
                 preparing: false,
+                offer_serial_reconnect_selection: false,
                 mcp_open_operation_id,
                 requested_ssh_runtime_mode,
                 attempt: Default::default(),
@@ -403,8 +404,13 @@ impl NyaTermApp {
             request_id,
         } = options;
         let kind = session_kind_for_launch_config(&launch_config);
-        let multiplex_key = matches!(launch_config, SessionLaunchConfig::Ssh(_))
-            .then(|| format!("ssh-session:{}", uuid()));
+        let ftp_session_id = matches!(launch_config, SessionLaunchConfig::Ftp(_))
+            .then(|| reconnect_session_id.clone().unwrap_or_else(uuid));
+        let multiplex_key = matches!(
+            launch_config,
+            SessionLaunchConfig::Ssh(_) | SessionLaunchConfig::Mosh(_) | SessionLaunchConfig::Et(_)
+        )
+        .then(|| format!("ssh-session:{}", uuid()));
         let request_id = self.register_pending_session_start(
             PendingSessionStartRegistration {
                 request_id,
@@ -437,6 +443,12 @@ impl NyaTermApp {
         );
 
         let attempt = self.session.start.attempt(&request_id);
+        if let SessionLaunchConfig::Et(config) = &mut launch_config {
+            config.ssh.bind_attempt(attempt.clone());
+        }
+        if let SessionLaunchConfig::Mosh(config) = &mut launch_config {
+            config.ssh.bind_attempt(attempt.clone());
+        }
         if let SessionLaunchConfig::Ssh(config) = &mut launch_config {
             config.bind_attempt(attempt.clone());
         }
@@ -452,6 +464,7 @@ impl NyaTermApp {
         let ssh_connections = self.session.ssh_connection_pool();
         let session_start_tx = self.session.start.sender();
         let request_id_for_worker = request_id.clone();
+        let x11 = self.x11_startup(cx);
         submit_session_start_job(
             &self.blocking_jobs,
             "session-start",
@@ -461,6 +474,10 @@ impl NyaTermApp {
             session_start_tx,
             move || {
                 attempt.check()?;
+                if let SessionLaunchConfig::Ssh(config) = &mut launch_config {
+                    config.apply_runtime_policy()?;
+                    x11.prepare(config)?;
+                }
                 let result = if let SessionLaunchConfig::Telnet(config) = &mut launch_config {
                     if let Some((connection, mut context)) = preparation {
                         context.attempt = attempt.clone();
@@ -487,7 +504,7 @@ impl NyaTermApp {
                         .create_adb_session_with_cancel(
                             nyaterm_transport::adb_shell::AdbShellConfig {
                                 name: config.name.clone(),
-                                binding: config.binding.clone(),
+                                binding: config.adb().expect("ADB session").binding.clone(),
                                 cols: config.cols,
                                 rows: config.rows,
                             },
@@ -502,6 +519,27 @@ impl NyaTermApp {
                             SessionStartSuccess::channel(Arc::clone(&session_manager), info, None)
                         })
                         .map_err(crate::features::android::labels::session_start_error_message)
+                } else if let SessionLaunchConfig::Ftp(config) = &launch_config {
+                    attempt.check()?;
+                    let cancelled_attempt = attempt.clone();
+                    let service = nyaterm_files::ftp::FtpFileService::connect_with_cancel(
+                        config.config.clone(),
+                        config.login.clone(),
+                        move || cancelled_attempt.check().is_err(),
+                    )
+                    .map_err(|error| crate::features::ftp::labels::error_message(&error))?;
+                    attempt.check()?;
+                    let session_info = SessionInfo {
+                        id: ftp_session_id
+                            .clone()
+                            .ok_or_else(|| "missing FTP session id".to_string())?,
+                        name: config.name.clone(),
+                        kind: SessionKind::Ftp,
+                        working_dir: None,
+                        cols: 80,
+                        rows: 24,
+                    };
+                    Ok(SessionStartSuccess::ftp(session_info, Arc::new(service)))
                 } else {
                     create_session_from_launch_config(
                         &session_manager,
@@ -510,6 +548,10 @@ impl NyaTermApp {
                         launch_config.clone(),
                     )
                 };
+                if let SessionLaunchConfig::Ssh(config) = &mut launch_config {
+                    config.x11_connection = None;
+                    config.x11_provider = None;
+                }
                 result
                     .map(|success| SessionStartSuccess {
                         launch_config: Some(launch_config),
@@ -616,6 +658,7 @@ impl NyaTermApp {
         let ssh_connections = self.session.ssh_connection_pool();
         let session_start_tx = self.session.start.sender();
         let request_id_for_worker = request_id.clone();
+        let x11 = self.x11_startup(cx);
         submit_session_start_job(
             &self.blocking_jobs,
             "ssh-session-start",
@@ -645,12 +688,15 @@ impl NyaTermApp {
                     config.runtime_mode = mode;
                 }
                 config.apply_runtime_policy()?;
+                x11.prepare(&mut config)?;
                 let multiplex =
                     open_ssh_multiplex_handle(config.clone()).map_err(|error| error.to_string())?;
                 let connection = ssh_connections.register(multiplex_key, multiplex);
                 let session_info = session_manager
                     .create_ssh_session_with_multiplex(config.clone(), connection.handle())
                     .map_err(|error| error.to_string())?;
+                config.x11_connection = None;
+                config.x11_provider = None;
                 Ok(SessionStartSuccess::ssh(
                     Arc::clone(&session_manager),
                     session_info,
@@ -721,6 +767,15 @@ impl NyaTermApp {
             config.pixel_width = geometry.pixel_width;
             config.pixel_height = geometry.pixel_height;
         }
+        let (existing_multiplex, existing_multiplex_key) = if config.x11_forwarding {
+            config.x11_connection = None;
+            config.x11_provider = None;
+            self.shell
+                .set_status(rust_i18n::t!("x11.independentConnection").to_string());
+            (None, None)
+        } else {
+            (existing_multiplex, existing_multiplex_key)
+        };
         let multiplex_key = existing_multiplex_key
             .filter(|_| existing_multiplex.is_some())
             .unwrap_or_else(|| format!("ssh-session:{}", uuid()));
@@ -756,6 +811,7 @@ impl NyaTermApp {
         let ssh_connections = self.session.ssh_connection_pool();
         let session_start_tx = self.session.start.sender();
         let request_id_for_worker = request_id.clone();
+        let x11 = self.x11_startup(cx);
         submit_session_start_job(
             &self.blocking_jobs,
             "ssh-multiplex-session-start",
@@ -765,6 +821,7 @@ impl NyaTermApp {
             session_start_tx,
             move || {
                 config.apply_runtime_policy()?;
+                x11.prepare(&mut config)?;
                 let connection = match existing_multiplex {
                     Some(connection)
                         if !connection.is_closed()
@@ -781,6 +838,8 @@ impl NyaTermApp {
                 let session_info = session_manager
                     .create_ssh_session_with_multiplex(config.clone(), connection.handle())
                     .map_err(|error| error.to_string())?;
+                config.x11_connection = None;
+                config.x11_provider = None;
                 Ok(SessionStartSuccess::ssh(
                     Arc::clone(&session_manager),
                     session_info,
@@ -898,7 +957,7 @@ impl NyaTermApp {
                 .devices
                 .get(&config.device_key)
                 .is_some_and(|lease| {
-                    lease.config.binding.generation == config.binding.generation
+                    lease.config.generation() == config.generation()
                         && lease.files.runtime.is_valid()
                 })
         {
@@ -942,6 +1001,7 @@ impl NyaTermApp {
                     return;
                 }
                 success.accept();
+                let ftp_service = success.ftp_service.take();
                 let session_info = success.session_info;
                 let launch_config = success
                     .launch_config
@@ -952,6 +1012,8 @@ impl NyaTermApp {
                     })
                     .unwrap_or_else(|| launch_config_for_session_info(&session_info));
                 let ssh_config = match &launch_config {
+                    SessionLaunchConfig::Et(config) => Some(config.ssh.clone()),
+                    SessionLaunchConfig::Mosh(config) => Some(config.ssh.clone()),
                     SessionLaunchConfig::Ssh(config) => Some(config.as_ref().clone()),
                     _ => None,
                 };
@@ -1003,6 +1065,13 @@ impl NyaTermApp {
                     launch_config,
                     disconnected: false,
                 };
+                // Register the FTP service before the tab activates so its first
+                // file-browser refresh can list the remote directory.
+                if let Some(service) = ftp_service
+                    && let SessionLaunchConfig::Ftp(config) = &metadata.launch_config
+                {
+                    self.register_ftp_service(session_id.clone(), service, config, cx);
+                }
                 let rekey_queued = if let Some(old_id) = reconnect_session_id.as_deref()
                     && old_id != session_id
                 {
@@ -1052,6 +1121,17 @@ impl NyaTermApp {
                         fallback_insert_index,
                     );
                 }
+                if self.ftp.service(&session_id).is_some() {
+                    let workspace_id = format!("sftp-{session_id}");
+                    if self.file_manager.workspace(&workspace_id).is_some() {
+                        self.refresh_file_manager_pane(
+                            workspace_id,
+                            crate::features::file_manager::PaneId::Left,
+                            cx,
+                        );
+                    }
+                }
+                self.extension_session_event(&session_id, true, cx);
                 if let Some(custom_name) = pending
                     .as_ref()
                     .and_then(|pending| pending.custom_name.clone())
@@ -1182,6 +1262,9 @@ impl NyaTermApp {
                 let mcp_failure_id = pending
                     .as_ref()
                     .and_then(|p| p.mcp_open_operation_id.clone());
+                let offer_serial_selection = pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.offer_serial_reconnect_selection);
                 let reconnect_failure = self.session.start.record_failure(
                     request_id.clone(),
                     pending,
@@ -1189,6 +1272,12 @@ impl NyaTermApp {
                     was_active_pending,
                     reconnect_session_exists,
                 );
+                if offer_serial_selection
+                    && reconnect_session_exists
+                    && let Some(session_id) = reconnect_session_id
+                {
+                    self.offer_serial_reconnect_selection(session_id, cx);
+                }
                 if let Some(id) = mcp_failure_id.as_deref() {
                     self.complete_mcp_session_open_failure(id, &error);
                 }
@@ -1247,14 +1336,23 @@ impl NyaTermApp {
             } else {
                 "terminal history could not be transferred".to_string()
             };
+            let serial_config = self
+                .session
+                .metadata(new_id)
+                .and_then(|metadata| match &metadata.launch_config {
+                    SessionLaunchConfig::Serial(config) => Some(config.clone()),
+                    _ => None,
+                });
             let _ = self.session.manager().close(new_id);
             if self.session.has_session(new_id) {
                 self.remove_session_state(new_id, cx);
             }
             if self.session.has_session(old_id) {
-                self.session
-                    .start
-                    .set_reconnect_failure(old_id.to_string(), error.clone());
+                self.session.start.set_reconnect_failure(
+                    old_id.to_string(),
+                    error.clone(),
+                    serial_config,
+                );
             }
             if let Some(id) = completion.mcp_open_operation_id.as_deref() {
                 self.complete_mcp_session_open_failure(id, &error);
@@ -1286,6 +1384,13 @@ impl NyaTermApp {
             self.load_transfer_browser_for_active_session_if_needed(cx);
         }
         self.enter_connect_settle();
+        // An optional wake belongs to the accepted reconnect, never a first
+        // connect or a replacement whose history handoff failed.
+        if completion.kind == SessionKind::Serial
+            && self.settings.summary().terminal_serial_reconnect_send_enter
+        {
+            self.schedule_serial_reconnect_enter(new_id.to_string(), cx);
+        }
         self.terminal.enter_session_render_degraded(new_id);
         self.shell
             .set_status(if completion.kind == SessionKind::AdbShell {
@@ -1313,12 +1418,16 @@ fn session_kind_for_launch_config(config: &SessionLaunchConfig) -> SessionKind {
         SessionLaunchConfig::AdbFiles(_) => SessionKind::AdbFiles,
         SessionLaunchConfig::AdbScreen(_) => SessionKind::AdbScreen,
         SessionLaunchConfig::Local(_) => SessionKind::LocalPty,
+        SessionLaunchConfig::Et(_) => SessionKind::Et,
+        SessionLaunchConfig::Mosh(_) => SessionKind::Mosh,
         SessionLaunchConfig::Ssh(_) => SessionKind::Ssh,
         SessionLaunchConfig::Telnet(config) if config.raw_tcp => SessionKind::RawTcp,
         SessionLaunchConfig::Telnet(_) => SessionKind::Telnet,
         SessionLaunchConfig::Serial(_) => SessionKind::Serial,
         SessionLaunchConfig::Rdp(_) => SessionKind::Rdp,
         SessionLaunchConfig::Vnc(_) => SessionKind::Vnc,
+        SessionLaunchConfig::Spice(_) => SessionKind::Spice,
+        SessionLaunchConfig::Ftp(_) => SessionKind::Ftp,
     }
 }
 
@@ -1334,7 +1443,7 @@ fn create_session_from_launch_config(
         SessionLaunchConfig::AdbShell(config) => session_manager
             .create_adb_session(nyaterm_transport::adb_shell::AdbShellConfig {
                 name: config.name.clone(),
-                binding: config.binding.clone(),
+                binding: config.adb().expect("ADB session").binding.clone(),
                 cols: config.cols,
                 rows: config.rows,
             })
@@ -1356,8 +1465,39 @@ fn create_session_from_launch_config(
                 multiplex_handle: None,
                 cleanup: None,
                 launch_config: None,
+                ftp_service: None,
             })
             .map_err(|error| error.to_string()),
+        SessionLaunchConfig::Et(config) => {
+            let handle =
+                open_ssh_multiplex_handle(config.ssh.clone()).map_err(|error| error.to_string())?;
+            let connection =
+                ssh_connections.register(multiplex_key.expect("Et SSH connection key"), handle);
+            let info = session_manager
+                .create_et_session(*config, connection.handle())
+                .map_err(|error| error.to_string())?;
+            Ok(SessionStartSuccess::ssh(
+                Arc::clone(session_manager),
+                info,
+                connection,
+                None,
+            ))
+        }
+        SessionLaunchConfig::Mosh(config) => {
+            let handle =
+                open_ssh_multiplex_handle(config.ssh.clone()).map_err(|error| error.to_string())?;
+            let connection =
+                ssh_connections.register(multiplex_key.expect("Mosh SSH connection key"), handle);
+            let info = session_manager
+                .create_mosh_session(*config, connection.handle())
+                .map_err(|error| error.to_string())?;
+            Ok(SessionStartSuccess::ssh(
+                Arc::clone(session_manager),
+                info,
+                connection,
+                None,
+            ))
+        }
         SessionLaunchConfig::Ssh(config) => {
             let config = *config;
             let multiplex =
@@ -1387,10 +1527,16 @@ fn create_session_from_launch_config(
                 multiplex_handle: None,
                 cleanup: None,
                 launch_config: None,
+                ftp_service: None,
             })
             .map_err(|error| error.to_string()),
-        SessionLaunchConfig::Rdp(_) | SessionLaunchConfig::Vnc(_) => {
+        SessionLaunchConfig::Rdp(_)
+        | SessionLaunchConfig::Vnc(_)
+        | SessionLaunchConfig::Spice(_) => {
             unreachable!("remote desktop sessions are created by RemoteDesktopFeatureState")
+        }
+        SessionLaunchConfig::Ftp(_) => {
+            unreachable!("FTP sessions are created by the FTP connection worker")
         }
     }
 }
@@ -1411,6 +1557,8 @@ fn launch_config_for_session_info(info: &SessionInfo) -> SessionLaunchConfig {
             pixel_width: 0,
             pixel_height: 0,
         }),
+        SessionKind::Et => SessionLaunchConfig::Et(Box::default()),
+        SessionKind::Mosh => SessionLaunchConfig::Mosh(Box::default()),
         SessionKind::Ssh => SessionLaunchConfig::Ssh(Box::default()),
         SessionKind::Telnet | SessionKind::RawTcp => {
             SessionLaunchConfig::Telnet(TelnetSessionConfig {
@@ -1448,8 +1596,11 @@ fn launch_config_for_session_info(info: &SessionInfo) -> SessionLaunchConfig {
             backspace_mode: "delete".to_string(),
             encoding: "UTF-8".to_string(),
         }),
-        SessionKind::Rdp | SessionKind::Vnc => {
+        SessionKind::Rdp | SessionKind::Vnc | SessionKind::Spice => {
             unreachable!("remote desktop session metadata does not originate from SessionManager")
+        }
+        SessionKind::Ftp => {
+            unreachable!("FTP metadata is supplied by its launcher")
         }
     }
 }
@@ -1547,6 +1698,7 @@ mod focus_tests {
                                 multiplex_handle: None,
                                 launch_config: Some(SessionLaunchConfig::Ssh(Box::default())),
                                 cleanup: None,
+                                ftp_service: None,
                             }),
                         },
                         cx,

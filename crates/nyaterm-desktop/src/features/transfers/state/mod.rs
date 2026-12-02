@@ -23,6 +23,7 @@ mod preview;
 pub(in crate::features) use self::preview::{PdfPageRequest, TransferPreviewCloseOutcome};
 
 use super::external_sync_runtime::ExternalEditorWatcher;
+use crate::features::file_manager::properties::FileManagerPropertiesTarget;
 use crate::models::{
     TransferBrowserColumnResizeState, TransferBrowserColumnWidths, TransferBrowserContextTarget,
     TransferBrowserDragSelectionState, TransferBrowserFavoritesMenuState,
@@ -67,6 +68,8 @@ pub(in crate::features) struct TransferFeatureState {
     worker_cleanup: BackgroundCleanup,
     paths: TransferPathState,
     pub(super) browser: TransferBrowserState,
+    temporary_browser_favorites:
+        HashMap<super::file_operations::FileOperationEndpoint, Vec<String>>,
     /// The memo over `browser.entries`.
     ///
     /// A coalesced progress batch moves job byte counts and nothing this listing is
@@ -110,6 +113,7 @@ struct TransferQueueState {
     /// delivery from then on. `None` afterwards, so a second start is a no-op.
     rx: Option<UnboundedReceiver<TransferJobResult>>,
     jobs: Vec<TransferJobState>,
+    positions: HashMap<String, usize>,
     next_job_sequence: u64,
     selected_job_id: Option<String>,
     job_menu: Option<TransferJobMenuState>,
@@ -135,6 +139,7 @@ pub(in crate::features) struct TransferBrowserView<'a> {
     pub home_dir_pending: bool,
     pub path_draft: &'a String,
     pub path_editing: bool,
+    pub completion: &'a crate::features::path_completion::PathCompletionState,
     pub entries: &'a Arc<Vec<SftpFileEntry>>,
     pub loading: bool,
     pub error: &'a Option<String>,
@@ -170,6 +175,7 @@ pub(super) struct TransferBrowserState {
     pub(super) home_dir_pending: bool,
     pub(super) path_draft: String,
     pub(super) path_editing: bool,
+    pub(super) completion: crate::features::path_completion::PathCompletionState,
     /// Shared, and always replaced whole.
     ///
     /// The browser listing is swapped in and out of caches and navigation snapshots,
@@ -227,6 +233,7 @@ struct TransferFileOpsState {
     new_file: Option<TransferNewFileState>,
     new_symlink: Option<TransferNewSymlinkState>,
     properties: Option<TransferPropertiesState>,
+    properties_target: Option<FileManagerPropertiesTarget>,
     unknown_file: Option<TransferUnknownFileState>,
 }
 
@@ -285,6 +292,12 @@ pub(in crate::features) enum TransferEditorCloseAfterSave {
 
 /// Handing a remote file to an external editor and syncing it back.
 struct TransferExternalSyncState {
+    uploading: HashSet<String>,
+    pending: HashSet<String>,
+    targets: HashMap<
+        String,
+        std::sync::Arc<nyaterm_files::file_browser::external_edit::ExternalEditTarget>,
+    >,
     prompts: HashMap<String, TransferExternalSyncPromptState>,
     /// One slot per prompt id: several files can be modified at once, so
     /// several prompt windows can be open at once.
@@ -388,6 +401,7 @@ impl TransferFeatureState {
             worker_cleanup: BackgroundCleanup::new(background_executor),
             paths: TransferPathState::new(remote_path, local_path, duplicate_policy),
             browser_filter: BrowserFilterCache::default(),
+            temporary_browser_favorites: HashMap::new(),
             browser: TransferBrowserState {
                 path: ".".to_string(),
                 raw_path_token: None,
@@ -395,6 +409,7 @@ impl TransferFeatureState {
                 home_dir_pending: false,
                 path_draft: String::new(),
                 path_editing: false,
+                completion: Default::default(),
                 entries: Arc::new(Vec::new()),
                 loading: false,
                 error: None,
@@ -667,6 +682,35 @@ impl TransferFeatureState {
         self.path_options_by_job
             .get(job_id)
             .is_some_and(|context| context.options.is_promised_download())
+    }
+
+    pub(in crate::features) fn upload_restart_required(&self, job_id: &str) -> bool {
+        self.queue.job(job_id).is_some_and(|job| {
+            matches!(job.kind, crate::models::TransferJobKind::Upload { .. })
+                && matches!(
+                    job.status,
+                    TransferJobStatus::Failed | TransferJobStatus::Cancelled
+                )
+        }) && self
+            .path_options_by_job
+            .get(job_id)
+            .is_some_and(|context| context.options.upload_restart_required())
+    }
+
+    pub(in crate::features) fn restart_upload_path_options(
+        &mut self,
+        job_id: &str,
+        resolver: Arc<dyn nyaterm_files::sftp_transfer_types::SftpDuplicateResolver>,
+        transfer: nyaterm_files::sftp_transfer_types::SftpTransferOptions,
+    ) -> SftpPathTransferOptions {
+        let context = self
+            .path_options_by_job
+            .get_mut(job_id)
+            .expect("restart requires retained upload options");
+        context.options = context.options.restart_upload(resolver, transfer);
+        context
+            .options
+            .with_transfer_options(context.options.transfer_options().clone())
     }
 
     /// 已有任务沿用原策略和 Ask 决定，只接受当前的执行参数；旧任务才使用回退值。
@@ -1062,11 +1106,24 @@ impl TransferFeatureState {
     }
 
     pub(in crate::features) fn open_properties_dialog(&mut self, state: TransferPropertiesState) {
+        self.file_ops.properties_target = None;
         self.file_ops.properties = Some(state);
+    }
+
+    pub(in crate::features) fn properties_target(&self) -> Option<&FileManagerPropertiesTarget> {
+        self.file_ops.properties_target.as_ref()
+    }
+
+    pub(in crate::features) fn set_properties_target(
+        &mut self,
+        target: FileManagerPropertiesTarget,
+    ) {
+        self.file_ops.properties_target = Some(target);
     }
 
     pub(in crate::features) fn close_properties_dialog(&mut self) {
         self.file_ops.properties = None;
+        self.file_ops.properties_target = None;
     }
 
     pub(in crate::features) fn close_properties_dialog_for_session(
@@ -1076,7 +1133,7 @@ impl TransferFeatureState {
         if !self.file_ops.properties_matches(Some(session_id), None) {
             return false;
         }
-        self.file_ops.properties = None;
+        self.close_properties_dialog();
         true
     }
 
@@ -1293,6 +1350,17 @@ impl TransferFeatureState {
         self.external_sync
             .windows
             .retain(|prompt_id, _| prompts.contains_key(prompt_id));
+        let target_ids: Vec<_> = self
+            .transfer_jobs()
+            .iter()
+            .filter(|job| job.session_id.as_deref() == Some(session_id))
+            .map(|job| job.id.clone())
+            .collect();
+        for id in target_ids {
+            self.external_sync.targets.remove(&id);
+            self.external_sync.uploading.remove(&id);
+            self.external_sync.pending.remove(&id);
+        }
         let watcher_ids: Vec<String> = self
             .external_sync
             .watchers
@@ -1302,10 +1370,39 @@ impl TransferFeatureState {
             .collect();
         for job_id in watcher_ids {
             self.external_sync.watchers.remove(&job_id);
+            self.external_sync.targets.remove(&job_id);
+            self.external_sync.uploading.remove(&job_id);
+            self.external_sync.pending.remove(&job_id);
         }
         before.saturating_sub(self.external_sync.prompts.len())
     }
 
+    pub(in crate::features) fn begin_external_upload(&mut self, id: &str) -> bool {
+        if !self.external_sync.uploading.insert(id.to_owned()) {
+            self.external_sync.pending.insert(id.to_owned());
+            false
+        } else {
+            true
+        }
+    }
+    pub(in crate::features) fn finish_external_upload(&mut self, id: &str) -> bool {
+        self.external_sync.uploading.remove(id);
+        self.external_sync.pending.remove(id)
+    }
+    pub(in crate::features) fn external_edit_target(
+        &self,
+        id: &str,
+    ) -> Option<std::sync::Arc<nyaterm_files::file_browser::external_edit::ExternalEditTarget>>
+    {
+        self.external_sync.targets.get(id).cloned()
+    }
+    pub(in crate::features) fn register_external_edit_target(
+        &mut self,
+        id: String,
+        target: std::sync::Arc<nyaterm_files::file_browser::external_edit::ExternalEditTarget>,
+    ) {
+        self.external_sync.targets.insert(id, target);
+    }
     pub(in crate::features) fn start_external_editor_watcher(
         &mut self,
         session_id: Option<String>,
@@ -1557,6 +1654,7 @@ impl TransferFileOpsState {
             new_file: None,
             new_symlink: None,
             properties: None,
+            properties_target: None,
             unknown_file: None,
         }
     }
@@ -1610,6 +1708,9 @@ impl TransferFileOpsState {
         session_id: Option<&str>,
         remote_path: &str,
     ) -> Option<&mut TransferPropertiesState> {
+        if self.properties_target.is_some() {
+            return None;
+        }
         self.properties.as_mut().filter(|state| {
             state.session_id.as_deref() == session_id && state.entry.path == remote_path
         })
@@ -1619,6 +1720,9 @@ impl TransferFileOpsState {
 impl TransferExternalSyncState {
     fn new(focus: FocusHandle) -> Self {
         Self {
+            uploading: HashSet::new(),
+            pending: HashSet::new(),
+            targets: HashMap::new(),
             prompts: HashMap::new(),
             windows: HashMap::new(),
             always_uploads: HashSet::new(),
@@ -1732,6 +1836,7 @@ impl TransferQueueState {
             tx,
             rx: Some(rx),
             jobs: Vec::new(),
+            positions: HashMap::new(),
             next_job_sequence: 0,
             selected_job_id: None,
             job_menu: None,
@@ -1748,11 +1853,16 @@ impl TransferQueueState {
     }
 
     fn job(&self, job_id: &str) -> Option<&TransferJobState> {
-        self.jobs.iter().find(|job| job.id == job_id)
+        self.positions
+            .get(job_id)
+            .and_then(|&index| self.jobs.get(index))
     }
 
     fn job_mut(&mut self, job_id: &str) -> Option<&mut TransferJobState> {
-        self.jobs.iter_mut().find(|job| job.id == job_id)
+        self.positions
+            .get(job_id)
+            .copied()
+            .and_then(|index| self.jobs.get_mut(index))
     }
 
     fn visit_jobs_mut(&mut self, visit: impl FnMut(&mut TransferJobState)) {
@@ -1760,7 +1870,17 @@ impl TransferQueueState {
     }
 
     fn enqueue(&mut self, job: TransferJobState) {
+        self.positions.insert(job.id.clone(), self.jobs.len());
         self.jobs.push(job);
+    }
+
+    fn rebuild_positions(&mut self) {
+        self.positions = self
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(index, job)| (job.id.clone(), index))
+            .collect();
     }
 
     fn event_sender(&self) -> UnboundedSender<TransferJobResult> {
@@ -1776,19 +1896,23 @@ impl TransferQueueState {
         self.jobs.retain(|job| job.id != job_id);
         let removed = self.jobs.len() != before;
         if removed {
+            self.rebuild_positions();
             self.clear_job_interaction(job_id);
         }
         removed
     }
 
     fn take_job(&mut self, job_id: &str) -> Option<(usize, TransferJobState)> {
-        let index = self.jobs.iter().position(|job| job.id == job_id)?;
-        Some((index, self.jobs.remove(index)))
+        let index = *self.positions.get(job_id)?;
+        let job = self.jobs.remove(index);
+        self.rebuild_positions();
+        Some((index, job))
     }
 
     fn restore_job(&mut self, queued: (usize, TransferJobState)) {
         let (index, job) = queued;
         self.jobs.insert(index.min(self.jobs.len()), job);
+        self.rebuild_positions();
     }
 
     fn next_job_id(&mut self, prefix: &str) -> String {
@@ -1968,6 +2092,7 @@ impl TransferQueueState {
             !job.is_visible_for_session(session_id) || job.status != TransferJobStatus::Completed
         });
         let removed = before.saturating_sub(self.jobs.len());
+        self.rebuild_positions();
         self.prune_missing_interaction();
         removed
     }
@@ -1985,6 +2110,7 @@ impl TransferQueueState {
                 )
         });
         let removed = before.saturating_sub(self.jobs.len());
+        self.rebuild_positions();
         self.prune_missing_interaction();
         removed
     }

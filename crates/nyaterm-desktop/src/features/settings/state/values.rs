@@ -13,6 +13,48 @@ impl SettingsFeatureState {
     ) {
         self.draft_dirty_domains.insert(domain);
     }
+    pub(in crate::features) fn set_connection_type_visible(
+        &mut self,
+        kind: crate::models::ConnectionKindTab,
+        visible: bool,
+    ) -> bool {
+        self.summary.connection_type_layout.set_visible(
+            &crate::models::ConnectionKindTab::catalog_ids(),
+            kind.persistence_id(),
+            visible,
+        )
+    }
+
+    pub(in crate::features) fn move_connection_type(
+        &mut self,
+        kind: crate::models::ConnectionKindTab,
+        down: bool,
+    ) -> bool {
+        self.summary.connection_type_layout.move_relative(
+            &crate::models::ConnectionKindTab::catalog_ids(),
+            kind.persistence_id(),
+            down,
+        )
+    }
+
+    pub(in crate::features) fn move_connection_type_to(
+        &mut self,
+        kind: crate::models::ConnectionKindTab,
+        target_index: usize,
+    ) -> bool {
+        self.summary.connection_type_layout.move_to(
+            &crate::models::ConnectionKindTab::catalog_ids(),
+            kind.persistence_id(),
+            target_index,
+        )
+    }
+
+    pub(in crate::features) fn reset_connection_type_layout(&mut self) {
+        self.summary
+            .connection_type_layout
+            .reset_known(&crate::models::ConnectionKindTab::catalog_ids());
+    }
+
     pub(in crate::features) fn set_language(&mut self, language: &str) {
         self.summary.language = language.to_string();
         crate::i18n::apply_locale(&self.summary.language);
@@ -94,6 +136,10 @@ impl SettingsFeatureState {
         self.summary.diagnostics_log_shard_bytes = bytes;
         true
     }
+    pub(in crate::features) fn toggle_interaction_free_type(&mut self) {
+        self.summary.interaction_free_type_enabled = !self.summary.interaction_free_type_enabled;
+    }
+
     pub(in crate::features) fn toggle_interaction_copy_on_select(&mut self) {
         self.summary.interaction_copy_on_select = !self.summary.interaction_copy_on_select;
     }
@@ -109,6 +155,14 @@ impl SettingsFeatureState {
         self.summary.interaction_right_click_paste =
             action == nyaterm_core::TerminalRightClickAction::Paste;
     }
+    pub(in crate::features) fn toggle_disable_alternate_screen(&mut self) {
+        self.summary.interaction_disable_alternate_screen =
+            !self.summary.interaction_disable_alternate_screen;
+    }
+
+    pub(in crate::features) fn toggle_interaction_alternate_scroll(&mut self) {
+        self.summary.interaction_alternate_scroll = !self.summary.interaction_alternate_scroll;
+    }
     pub(in crate::features) fn toggle_mouse_events_require_alt(&mut self) {
         self.summary.interaction_mouse_events_require_alt =
             !self.summary.interaction_mouse_events_require_alt;
@@ -121,6 +175,10 @@ impl SettingsFeatureState {
         self.summary.interaction_command_suggestions_enabled =
             !self.summary.interaction_command_suggestions_enabled;
         self.summary.interaction_command_suggestions_enabled
+    }
+    pub(in crate::features) fn toggle_open_new_connection_after_save(&mut self) -> bool {
+        self.summary.open_new_connection_after_save = !self.summary.open_new_connection_after_save;
+        self.summary.open_new_connection_after_save
     }
     pub(in crate::features) fn toggle_credential_autofill(&mut self) -> bool {
         self.summary.interaction_credential_autofill_enabled =
@@ -160,12 +218,19 @@ impl SettingsFeatureState {
     pub(in crate::features) fn set_idle_lock_minutes(&mut self, value: u32) {
         self.summary.idle_lock_minutes = value.clamp(0, 1440);
     }
+    pub(in crate::features) fn set_x11_mode(&mut self, mode: nyaterm_core::x11::X11Mode) {
+        self.summary.x11_mode = mode;
+    }
+    pub(in crate::features) fn toggle_x11_clipboard(&mut self) {
+        self.summary.x11_clipboard = !self.summary.x11_clipboard;
+    }
     pub(in crate::features) fn set_terminal_x11_display(&mut self, text: String) {
         self.summary.x11_display = text;
     }
-    pub(in crate::features) fn set_android_adb_path(&mut self, text: String) {
-        self.summary.android_adb_path = text;
+    pub(in crate::features) fn toggle_terminal_bell(&mut self) {
+        self.summary.terminal_bell_enabled = !self.summary.terminal_bell_enabled;
     }
+
     pub(in crate::features) fn toggle_terminal_zebra_stripes(&mut self) {
         self.summary.terminal_zebra_stripes_enabled = !self.summary.terminal_zebra_stripes_enabled;
     }
@@ -196,6 +261,9 @@ impl SettingsFeatureState {
         self.summary.terminal_show_workspace_padding =
             !self.summary.terminal_show_workspace_padding;
     }
+    pub(in crate::features) fn set_terminal_command_blocks(&mut self, enabled: bool) {
+        self.summary.terminal_show_command_blocks = enabled;
+    }
     pub(in crate::features) fn toggle_terminal_line_numbers(&mut self) {
         self.summary.terminal_show_line_numbers = !self.summary.terminal_show_line_numbers;
     }
@@ -213,6 +281,10 @@ impl SettingsFeatureState {
     }
     pub(in crate::features) fn toggle_terminal_reconnect_restore_cwd(&mut self) {
         self.summary.terminal_reconnect_restore_cwd = !self.summary.terminal_reconnect_restore_cwd;
+    }
+    pub(in crate::features) fn toggle_terminal_serial_reconnect_send_enter(&mut self) {
+        self.summary.terminal_serial_reconnect_send_enter =
+            !self.summary.terminal_serial_reconnect_send_enter;
     }
     pub(in crate::features) fn toggle_multi_line_paste_dialog(&mut self) {
         self.summary.terminal_show_multi_line_paste_dialog =
@@ -239,8 +311,25 @@ impl SettingsFeatureState {
     pub(in crate::features) fn set_docker_manager_interval(&mut self, value: u32) {
         self.summary.ui_docker_manager_interval = value.clamp(3, 120);
     }
+    pub(in crate::features) fn reset_remote_monitoring(&mut self) -> bool {
+        let defaults = nyaterm_core::AppSettingsSummary::default();
+        self.set_remote_stats_interval(defaults.ui_remote_stats_interval);
+        self.set_gpu_monitor_interval(defaults.ui_gpu_monitor_interval);
+        self.set_ascend_npu_monitor_interval(defaults.ui_ascend_npu_monitor_interval);
+        self.set_process_manager_interval(defaults.ui_process_manager_interval);
+        self.set_docker_manager_interval(defaults.ui_docker_manager_interval);
+        let users_changed =
+            self.summary.ui_remote_stats_show_users != defaults.ui_remote_stats_show_users;
+        self.summary.ui_remote_stats_show_users = defaults.ui_remote_stats_show_users;
+        users_changed
+    }
     pub(in crate::features) fn toggle_terminal_action_links(&mut self) {
         self.summary.terminal_action_links_enabled = !self.summary.terminal_action_links_enabled;
+    }
+    pub(in crate::features) fn toggle_terminal_action_links_insert_commands(&mut self) -> bool {
+        self.summary.terminal_action_links_insert_commands =
+            !self.summary.terminal_action_links_insert_commands;
+        self.summary.terminal_action_links_insert_commands
     }
     pub(in crate::features) fn toggle_terminal_action_link_matcher(&mut self, which: &str) -> bool {
         let matcher = &mut self.summary.terminal_action_links_matchers;
@@ -319,6 +408,11 @@ impl SettingsFeatureState {
     ) {
         self.summary.transfer_internal_editor_display = display;
     }
+    pub(in crate::features) fn toggle_transfer_external_editor_auto_upload(&mut self) {
+        self.summary.transfer_external_editor_auto_upload =
+            !self.summary.transfer_external_editor_auto_upload;
+    }
+
     pub(in crate::features) fn toggle_transfer_ask_save_location(&mut self) {
         self.summary.transfer_ask_save_location = !self.summary.transfer_ask_save_location;
     }
@@ -352,6 +446,12 @@ impl SettingsFeatureState {
     }
     pub(in crate::features) fn set_quick_command_selected_category(&mut self, category: String) {
         self.summary.ui_quick_cmd_selected_category = category;
+    }
+    pub(in crate::features) fn set_quick_command_sidebar_expanded_categories(
+        &mut self,
+        ids: Vec<String>,
+    ) {
+        self.summary.ui_quick_cmd_sidebar_expanded_category_ids = ids;
     }
     pub(in crate::features) fn set_saved_connections_sort_mode(&mut self, mode: String) {
         self.summary.ui_saved_connections_sort_mode = mode;

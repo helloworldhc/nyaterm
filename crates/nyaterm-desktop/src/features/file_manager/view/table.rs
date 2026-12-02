@@ -1,25 +1,19 @@
-use super::FileManagerNameKind;
 use super::interaction::{
     FileManagerDragPayload, FileManagerDragPreview, accepts_drop, drag_operation,
 };
 use crate::features::file_manager::layout::{COLUMNS, column_key};
 use crate::features::file_manager::pane::PaneId;
 use crate::features::file_manager::workspace::FileManagerWorkspace;
-use crate::features::formatting::format_permissions_octal;
-use crate::features::pages::transfers::{format_browser_file_size, format_sftp_modified};
 use crate::features::transfers::file_open::FileOpenMode;
 use crate::features::transfers::file_operations::FileTransferOperation;
-use crate::features::view_widgets::transfer_entry_icon;
 use crate::theme::ThemePalette;
 use gpui::{
     AnyElement, Context, CursorStyle, DragMoveEvent, IntoElement, MouseButton, MouseDownEvent,
     SharedString, div, prelude::*, px, rgb, uniform_list,
 };
-use nyaterm_files::file_browser::listing::FileBrowserSortColumn;
+use nyaterm_files::file_browser::listing::{FileBrowserSortColumn, FileBrowserSortDirection};
 use nyaterm_files::sftp::SftpFileEntry;
-use nyaterm_ui::{
-    NyaContextMenu, NyaHorizontalScrollbar, NyaMenuItem, NyaTooltip, NyaUniformListScrollbar,
-};
+use nyaterm_ui::{NyaContextMenu, NyaHorizontalScrollbar, NyaMenuItem, NyaUniformListScrollbar};
 use rust_i18n::t;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -266,12 +260,10 @@ impl FileManagerWorkspace {
             .border_color(rgb(palette.border));
         for &(column, width) in columns {
             let label_key = format!("fileManager.columns.{}", column_key(column));
-            let marker = if self.pane(pane).sort_column == column {
-                crate::models::transfer_ui::browser_sort_direction_marker(
-                    self.pane(pane).sort_direction,
-                )
-            } else {
-                ""
+            let is_active = self.pane(pane).sort_column == column;
+            let direction_icon = match self.pane(pane).sort_direction {
+                FileBrowserSortDirection::Ascending => "icons/fe/sort-ascending.svg",
+                FileBrowserSortDirection::Descending => "icons/fe/sort-descending.svg",
             };
             let mut label = div()
                 .id(SharedString::from(format!(
@@ -285,15 +277,20 @@ impl FileManagerWorkspace {
                 .relative()
                 .flex()
                 .items_center()
+                .gap_1()
                 .px_2()
                 .text_xs()
                 .cursor_pointer()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{} {marker}", t!(&label_key))),
-                )
+                .child(div().min_w_0().truncate().child(t!(&label_key).to_string()))
+                .when(is_active, |label| {
+                    label.child(
+                        gpui::svg()
+                            .size(px(14.))
+                            .flex_none()
+                            .path(direction_icon)
+                            .text_color(rgb(palette.link)),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     let state = this.pane_mut(pane);
@@ -472,67 +469,12 @@ impl FileManagerWorkspace {
                     payload: payload.clone(),
                 })
             });
-        for &(column, width) in columns {
-            let text = match column {
-                FileBrowserSortColumn::Name => entry.name.clone(),
-                FileBrowserSortColumn::Size => {
-                    if entry.is_directory() {
-                        "—".into()
-                    } else {
-                        format_browser_file_size(entry.size)
-                    }
-                }
-                FileBrowserSortColumn::Modified => format_sftp_modified(entry.modified_at),
-                FileBrowserSortColumn::Permissions => entry
-                    .permissions
-                    .map(format_permissions_octal)
-                    .unwrap_or_else(|| "—".into()),
-                FileBrowserSortColumn::Owner => entry.owner.clone(),
-                FileBrowserSortColumn::Group => entry.group.clone(),
-            };
-            let mut cell = div()
-                .w(width)
-                .flex_none()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .px_2()
-                .text_xs()
-                .overflow_hidden();
-            if column == FileBrowserSortColumn::Name {
-                let tooltip = entry.name.clone();
-                cell = cell
-                    .gap_2()
-                    .child(transfer_entry_icon(
-                        palette,
-                        &entry.name,
-                        entry.is_directory(),
-                        false,
-                        false,
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "fm-name-{}-{}",
-                                pane.as_str(),
-                                entry.identity_key()
-                            )))
-                            .min_w_0()
-                            .truncate()
-                            .child(text)
-                            .tooltip(move |window, cx| {
-                                NyaTooltip::new(tooltip.clone()).build(window, cx)
-                            }),
-                    );
-            } else {
-                if column == FileBrowserSortColumn::Size {
-                    cell = cell.justify_end();
-                }
-                cell = cell.child(div().min_w_0().truncate().child(text));
-            }
-            row = row.child(cell);
-        }
+        row = row.children(nyaterm_file_browser_gpui::table::entry_cells(
+            palette,
+            pane.as_str(),
+            &entry,
+            columns,
+        ));
         let drop_directory = entry.remote_path();
         let external_directory = drop_directory.clone();
         let external_is_directory = entry.is_directory();
@@ -608,101 +550,5 @@ impl FileManagerWorkspace {
                 .unwrap_or_default()
         })
         .into_any_element()
-    }
-
-    fn entry_menu(
-        &self,
-        pane: PaneId,
-        entry: SftpFileEntry,
-        cx: &mut Context<Self>,
-    ) -> Vec<NyaMenuItem> {
-        let mut items = Vec::new();
-        for (key, label) in [
-            ("c", t!("menu.copy")),
-            ("x", t!("menu.cut")),
-            ("v", t!("menu.paste")),
-        ] {
-            let disabled = if key == "v" {
-                !self.read_app(cx, |app| app.can_paste_transfer_file_clipboard(cx))
-            } else {
-                self.pane(pane).selected_paths.is_empty()
-            };
-            items.push(
-                NyaMenuItem::action(label)
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.clipboard_action(key, window, cx);
-                    })),
-            );
-        }
-        for (operation, label) in [
-            (FileTransferOperation::Copy, t!("fileManager.copyToOther")),
-            (FileTransferOperation::Move, t!("fileManager.moveToOther")),
-        ] {
-            let intent = self.transfer_intent(operation);
-            items.push(NyaMenuItem::action(label).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    let id = this.id.clone();
-                    let intent = intent.clone();
-                    this.dispatch_app(window, cx, move |app, _, cx| {
-                        app.submit_file_transfer(id, intent, cx)
-                    });
-                },
-            )));
-        }
-        for (kind, label) in [
-            (FileManagerNameKind::Rename, t!("fileExplorer.cmRename")),
-            (FileManagerNameKind::Folder, t!("fileExplorer.newFolder")),
-            (FileManagerNameKind::File, t!("fileExplorer.newFile")),
-        ] {
-            let selection = self.selection(pane);
-            items.push(
-                NyaMenuItem::action(label)
-                    .disabled(
-                        matches!(kind, FileManagerNameKind::Rename) && selection.entries.len() != 1,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let id = this.id.clone();
-                        let selection = selection.clone();
-                        this.dispatch_app(window, cx, move |app, window, cx| {
-                            app.open_file_manager_name_target(id, selection, kind, window, cx)
-                        });
-                    })),
-            );
-        }
-        let selection = self.selection(pane);
-        items.push(
-            NyaMenuItem::action(t!("fileExplorer.delete"))
-                .danger()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let id = this.id.clone();
-                    let selection = selection.clone();
-                    this.dispatch_app(window, cx, move |app, window, cx| {
-                        app.confirm_file_manager_delete_selection(id, selection, window, cx)
-                    });
-                })),
-        );
-        for (mode, label) in [
-            (FileOpenMode::Default, t!("fileExplorer.cmOpen")),
-            (FileOpenMode::Preview, t!("fileManager.viewFile")),
-            (FileOpenMode::Edit, t!("fileManager.editFile")),
-        ] {
-            let entry = entry.clone();
-            let endpoint = self.pane(pane).endpoint.clone();
-            items.push(NyaMenuItem::action(label).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if entry.is_directory() {
-                        this.navigate_to(pane, entry.remote_path(), window, cx);
-                    } else {
-                        let entry = entry.clone();
-                        let endpoint = endpoint.clone();
-                        this.dispatch_app(window, cx, move |app, window, cx| {
-                            app.open_file_for_endpoint(endpoint, entry, mode, window, cx)
-                        });
-                    }
-                },
-            )));
-        }
-        items
     }
 }

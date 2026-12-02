@@ -17,6 +17,8 @@ pub struct SessionInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
+    Mosh,
+    Et,
     AdbShell,
     AdbFiles,
     AdbScreen,
@@ -27,11 +29,17 @@ pub enum SessionKind {
     Serial,
     Rdp,
     Vnc,
+    Spice,
+    Ftp,
 }
 
 // `Eq` is impossible: `TmuxState` carries `f64` layout ratios.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
+    MoshFrame {
+        session_id: String,
+        frame: crate::mosh::MoshFrame,
+    },
     /// Established mode of this session, independent of other SSH channels.
     SshRuntimeModeConfirmed {
         session_id: String,
@@ -133,6 +141,10 @@ pub struct SessionDrain {
 
 #[derive(Debug, Error)]
 pub enum SessionError {
+    #[error("ET: {0}")]
+    Et(String),
+    #[error("Mosh: {0}")]
+    Mosh(String),
     #[error("Android session failed: {0}")]
     Adb(#[source] anyhow::Error),
     #[error("session background worker unavailable: {0}")]

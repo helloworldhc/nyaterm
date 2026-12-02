@@ -56,20 +56,18 @@ impl NyaTermApp {
         changed
     }
 
-    pub(in crate::features) fn quick_switch_command_state(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Entity<NyaCommandState>> {
-        self.quick_switch_state(cx).command_state()
-    }
-
     pub(in crate::features) fn open_quick_switch(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let command_state = cx.new(|cx| NyaCommandState::new(window, cx));
-        self.update_quick_switch_state(cx, |store| store.open_quick_switch(command_state.clone()));
+        let view = self.new_quick_switch_view(command_state.clone(), cx);
+        self.update_quick_switch_state(cx, |store| {
+            store.open_quick_switch(command_state.clone());
+            store.set_quick_switch_view(view);
+            true
+        });
         command_state.update(cx, |state, cx| state.focus(window, cx));
         self.shell.set_status("quick switch opened".to_string());
         cx.notify();
@@ -97,6 +95,10 @@ impl NyaTermApp {
     ) {
         if let Some(key) = self.active_workspace_tab() {
             match crate::models::WorkspaceTabId::from_layout_key(&key) {
+                // The page owns its own keyboard focus; activating the tab is
+                // all the application can do, and `activate_browser_tab` already
+                // forwards focus to the helper.
+                crate::models::WorkspaceTabId::Browser(_) => {}
                 crate::models::WorkspaceTabId::Editor(id) => {
                     if let Some(view) = self.transfer.workspace_editor_view(&id) {
                         view.update(cx, |view, cx| view.focus(window, cx));
@@ -109,11 +111,22 @@ impl NyaTermApp {
                         return;
                     }
                 }
+                crate::models::WorkspaceTabId::Plugin(key) => {
+                    if let Some(detail) = self.plugins.details.get(&key) {
+                        let focus = detail.read(cx).focus.clone();
+                        window.focus(&focus, cx);
+                    }
+                    return;
+                }
                 crate::models::WorkspaceTabId::Settings => {
                     let focus = self.settings_panel.read(cx).focus_handle(cx);
                     if !focus.contains_focused(window, cx) {
                         window.focus(&focus, cx);
                     }
+                    return;
+                }
+                crate::models::WorkspaceTabId::Note(id) => {
+                    self.focus_note_editor(&id, window, cx);
                     return;
                 }
                 crate::models::WorkspaceTabId::Session(_) => {}
@@ -129,7 +142,7 @@ impl NyaTermApp {
         }
     }
 
-    pub(in crate::features) fn quick_switch_items(&self) -> Vec<QuickSwitchItem> {
+    pub(in crate::features) fn quick_switch_session_items(&self) -> Vec<QuickSwitchItem> {
         let sessions = self.ordered_tab_sessions();
         let active_tab = self
             .selected_session_strip_tab(&self.current_terminal_group())
@@ -154,17 +167,35 @@ impl NyaTermApp {
                 active,
                 endpoint: self.session.metadata(&session.id).and_then(|metadata| {
                     match &metadata.launch_config {
-                        SessionLaunchConfig::Ssh(config) => Some((&config.host, config.port)),
-                        SessionLaunchConfig::Telnet(config) => Some((&config.host, config.port)),
-                        SessionLaunchConfig::Rdp(config) => Some((&config.host, config.port)),
-                        SessionLaunchConfig::Vnc(config) => Some((&config.host, config.port)),
+                        SessionLaunchConfig::Et(config) => {
+                            Some((config.ssh.host.as_str(), config.ssh.port))
+                        }
+                        SessionLaunchConfig::Mosh(config) => {
+                            Some((config.ssh.host.as_str(), config.ssh.port))
+                        }
+                        SessionLaunchConfig::Ssh(config) => {
+                            Some((config.host.as_str(), config.port))
+                        }
+                        SessionLaunchConfig::Telnet(config) => {
+                            Some((config.host.as_str(), config.port))
+                        }
+                        SessionLaunchConfig::Rdp(config) => {
+                            Some((config.host.as_str(), config.port))
+                        }
+                        SessionLaunchConfig::Spice(config) => config.public_endpoint(),
+                        SessionLaunchConfig::Vnc(config) => {
+                            Some((config.host.as_str(), config.port))
+                        }
+                        SessionLaunchConfig::Ftp(config) => {
+                            Some((config.host.as_str(), config.port))
+                        }
                         SessionLaunchConfig::AdbShell(_)
                         | SessionLaunchConfig::AdbFiles(_)
                         | SessionLaunchConfig::AdbScreen(_)
                         | SessionLaunchConfig::Local(_)
                         | SessionLaunchConfig::Serial(_) => None,
                     }
-                    .map(|(host, port)| (host.clone(), port))
+                    .map(|(host, port)| (host.to_owned(), port))
                 }),
             });
         }
@@ -191,12 +222,43 @@ impl NyaTermApp {
                         endpoint: None,
                     });
                 }
+                crate::models::WorkspaceTabId::Plugin(id) => {
+                    session_items.push(QuickSwitchItem::Session {
+                        active: active_tab.as_deref() == Some(&key),
+                        id: key,
+                        title: id.id(),
+                        subtitle: t!("plugins.title").to_string(),
+                        endpoint: None,
+                    });
+                }
                 crate::models::WorkspaceTabId::Settings => {
                     session_items.push(QuickSwitchItem::Session {
                         active: active_tab.as_deref() == Some(&key),
                         id: key,
                         title: t!("settings.title").to_string(),
                         subtitle: t!("settings.title").to_string(),
+                        endpoint: None,
+                    });
+                }
+                crate::models::WorkspaceTabId::Note(id) => {
+                    session_items.push(QuickSwitchItem::Session {
+                        active: active_tab.as_deref() == Some(&key),
+                        id: key,
+                        title: self
+                            .notes
+                            .node(&id)
+                            .map(|(_, _, title)| title)
+                            .unwrap_or_else(|| t!("panel.notes").to_string()),
+                        subtitle: t!("panel.notes").to_string(),
+                        endpoint: None,
+                    });
+                }
+                crate::models::WorkspaceTabId::Browser(id) => {
+                    session_items.push(QuickSwitchItem::Session {
+                        active: active_tab.as_deref() == Some(&key),
+                        id: key,
+                        title: self.browser_tab_title(&id),
+                        subtitle: t!("browser.openExternal").to_string(),
                         endpoint: None,
                     });
                 }
@@ -300,30 +362,33 @@ impl NyaTermApp {
             session_items.insert((insert_index + offset).min(session_items.len()), item);
         }
 
-        let mut items = session_items;
-
-        let mut connections = self.connection_state.connections().to_vec();
-        connections.sort_by(|left, right| {
-            left.name
-                .to_ascii_lowercase()
-                .cmp(&right.name.to_ascii_lowercase())
-                .then(left.id.cmp(&right.id))
-        });
-        for connection in connections {
-            items.push(QuickSwitchItem::Connection {
-                title: connection.name.clone(),
-                subtitle: format!("{} - {}", connection.kind_label(), connection.endpoint()),
-                connection: Box::new(connection),
-            });
-        }
-        items
+        session_items
     }
 
-    pub(in crate::features) fn filtered_quick_switch_items(
-        &self,
-        query: &str,
-    ) -> Vec<QuickSwitchItem> {
-        filter_quick_switch_items(self.quick_switch_items(), query)
+    pub(in crate::features) fn quick_switch_connection_items(&self) -> Vec<QuickSwitchItem> {
+        let mut connections = self
+            .connection_state
+            .connections()
+            .iter()
+            .collect::<Vec<_>>();
+        connections.sort_by_cached_key(|connection| {
+            (connection.name.to_ascii_lowercase(), connection.id.clone())
+        });
+        connections
+            .into_iter()
+            .map(|connection| QuickSwitchItem::Connection {
+                title: connection.name.clone(),
+                subtitle: format!("{} - {}", connection.kind_label(), connection.endpoint()),
+                connection: std::sync::Arc::new(connection.clone()),
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn quick_switch_items(&self) -> Vec<QuickSwitchItem> {
+        let mut items = self.quick_switch_session_items();
+        items.extend(self.quick_switch_connection_items());
+        items
     }
 
     pub(in crate::features) fn select_quick_switch_item(
@@ -334,13 +399,41 @@ impl NyaTermApp {
     ) {
         let command_focus = window.focused(cx);
         self.close_quick_switch(cx);
-        self.mark_user_activity();
+
         match item {
+            QuickSwitchItem::Extension { contribution, .. } => {
+                let current = self
+                    .plugins
+                    .panel
+                    .read(cx)
+                    .catalog(cx)
+                    .contributions
+                    .into_iter()
+                    .find(|current| {
+                        current.id == contribution.id
+                            && current.plugin_id == contribution.plugin_id
+                            && current.revision == contribution.revision
+                    });
+                if let Some(current) = current {
+                    self.open_panel(crate::models::NavItem::Plugins, cx);
+                    self.plugins
+                        .panel
+                        .update(cx, |panel, cx| panel.run_contribution(current, None, cx));
+                }
+            }
             QuickSwitchItem::Session { id, .. } => {
                 self.select_session(id, cx);
             }
             QuickSwitchItem::Connection { connection, .. } => {
-                self.start_saved_connection(*connection, window, cx);
+                if let Some(current) = self
+                    .connection_state
+                    .connections()
+                    .iter()
+                    .find(|current| current.id == connection.id)
+                    .cloned()
+                {
+                    self.start_saved_connection(current, window, cx);
+                }
             }
             QuickSwitchItem::Pending {
                 request_id, failed, ..
@@ -359,7 +452,8 @@ impl NyaTermApp {
     }
 }
 
-mod quick_switch_search;
+pub(in crate::features) mod quick_switch_search;
+#[cfg(test)]
 use quick_switch_search::filter_quick_switch_items;
 
 fn quick_switch_transient_insert_index(

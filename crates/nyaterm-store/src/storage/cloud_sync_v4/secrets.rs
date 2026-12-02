@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use nyaterm_core::sync_schema::secrets::{
     EncryptedSecretValue, SecretReference, SecretValueCodec, payload_fields, secret_fields,
 };
+use nyaterm_core::sync_schema::selection::CloudSyncSelection;
 use nyaterm_core::sync_schema::{
     SyncFieldId, SyncProjection, SyncResourceId, SyncValue, SyncValues,
 };
@@ -24,6 +25,7 @@ use crate::storage::{
 const CATALOG: &str = "v4_secret_catalog";
 const MATERIALIZATIONS: &str = "v4_secret_materializations";
 const TOKEN: &str = "v4_secret_master_key_token";
+pub(super) const SELECTION: &str = "sync_extension_selection";
 
 type VaultTable = TableDefinition<'static, &'static str, &'static [u8]>;
 
@@ -75,6 +77,14 @@ fn normalize(kind: &str, value: &Value) -> Result<Value, StorageError> {
     Ok(normalized)
 }
 
+// Keep the legacy direct-credential payload byte shape (and its keyed identity).
+// Optional reference fields are emitted only when the credential uses them.
+fn absent_credential_reference_field(kind: &str, field: &str, value: &Value) -> bool {
+    kind == "credential"
+        && matches!(field, "auth_source" | "account_id" | "account_ids")
+        && value.get(field).is_none_or(Value::is_null)
+}
+
 fn plaintext(
     kind: &str,
     source: &Value,
@@ -83,6 +93,9 @@ fn plaintext(
 ) -> Result<SecretJson, StorageError> {
     let mut payload = SecretJson(json!({}));
     for field in payload_fields(kind) {
+        if absent_credential_reference_field(kind, field, source) {
+            continue;
+        }
         payload.0[*field] = source.get(*field).cloned().unwrap_or(Value::Null);
     }
     for field in secret_fields(kind) {
@@ -103,7 +116,20 @@ pub(super) fn attach(
     password: &str,
     objects: &mut BTreeMap<String, EncryptedSecretValue>,
 ) -> Result<SyncProjection, StorageError> {
-    attach_source(store, entities, password, objects, None)
+    attach_source(store, entities, password, objects, None, None)
+}
+
+/// Category checks run before reading or decrypting each vault. This entry
+/// point never changes the legacy all-secret migration reader.
+pub(super) fn attach_selected(
+    store: &ConnectionStore,
+    entities: &mut BTreeMap<String, String>,
+    password: &str,
+    objects: &mut BTreeMap<String, EncryptedSecretValue>,
+    selection: &CloudSyncSelection,
+) -> Result<SyncProjection, StorageError> {
+    entities.insert(SELECTION.into(), serde_json::to_string(selection)?);
+    attach_source(store, entities, password, objects, None, Some(selection))
 }
 
 pub(super) fn legacy_projection(
@@ -122,7 +148,14 @@ pub(super) fn legacy_projection(
         .entry("settings".into())
         .or_insert_with(|| json!({}).to_string());
     let mut objects = BTreeMap::new();
-    let projection = attach_source(store, &mut entities, password, &mut objects, Some(snapshot))?;
+    let projection = attach_source(
+        store,
+        &mut entities,
+        password,
+        &mut objects,
+        Some(snapshot),
+        None,
+    )?;
     Ok((projection, objects))
 }
 
@@ -132,7 +165,15 @@ fn attach_source(
     password: &str,
     objects: &mut BTreeMap<String, EncryptedSecretValue>,
     snapshot: Option<&nyaterm_core::RawPortableSnapshot>,
+    selection: Option<&CloudSyncSelection>,
 ) -> Result<SyncProjection, StorageError> {
+    // Portable entities are untrusted input. Only the explicit local caller
+    // can install this transient selection marker.
+    if let Some(selection) = selection {
+        entities.insert(SELECTION.into(), serde_json::to_string(selection)?);
+    } else {
+        entities.remove(SELECTION);
+    }
     let codec = SecretValueCodec::new(password)?;
     let crypto = if snapshot.is_some() {
         CredentialCrypto::new(None, Some(password.into()))
@@ -195,8 +236,11 @@ fn attach_source(
     let mut catalog = json!({});
     let mut materializations = json!({});
     for (kind, table, prefix) in VAULTS {
-        projection.complete.insert((*kind).into());
         catalog[*kind] = json!({});
+        if selection.is_some_and(|selection| !selection.includes(kind)) {
+            continue;
+        }
+        projection.complete.insert((*kind).into());
         let source_records = if let Some(snapshot) = snapshot {
             let (entity, section) = match *kind {
                 "key" => ("keys", "keys"),
@@ -220,6 +264,14 @@ fn attach_source(
             store.list_raw_json_values_by_prefix(*table, prefix)?
         };
         for raw in source_records {
+            if selection.is_some() && *kind == "otp" && !is_totp(&raw) {
+                // Opaque/HOTP records are preserved without decrypting them.
+                // Their absence from this projection cannot prove deletion.
+                projection.complete.remove("otp");
+                let id = raw.get("id").and_then(Value::as_str).ok_or_else(invalid)?;
+                catalog[*kind][id] = raw.clone();
+                continue;
+            }
             let source = normalize(kind, &raw)?;
             let id = source["id"].as_str().ok_or_else(invalid)?;
             let resource = SyncResourceId::new(*kind, id);
@@ -240,6 +292,9 @@ fn attach_source(
                 .map_err(|_| invalid())?;
             let mut encrypted_payload = json!({});
             for field in payload_fields(kind) {
+                if absent_credential_reference_field(kind, field, &source) {
+                    continue;
+                }
                 encrypted_payload[*field] = source.get(*field).cloned().unwrap_or(Value::Null);
             }
             materializations[&reference.version] = encrypted_payload;
@@ -264,13 +319,18 @@ fn attach_source(
     )?;
     for (version, object) in objects.iter() {
         let kind = object.reference.resource.kind.as_str();
-        if payload_fields(kind).is_empty() {
+        if payload_fields(kind).is_empty()
+            || selection.is_some_and(|selection| !selection.includes(kind))
+        {
             continue;
         }
         if version != &object.reference.version {
             return Err(invalid());
         }
         let payload = SecretJson(codec.open(&object.reference, object)?.decode()?);
+        if selection.is_some() && kind == "otp" && !is_totp(&payload.0) {
+            return Err(invalid());
+        }
         // Keep existing local ciphertext byte for byte. A reference matches a
         // local value only after deriving its keyed version from decrypted data.
         if materializations.get(version).is_some() {
@@ -288,6 +348,9 @@ fn attach_source(
             .iter()
             .filter(|field| !secret_fields(kind).contains(field))
         {
+            if absent_credential_reference_field(kind, field, &payload.0) {
+                continue;
+            }
             encrypted[*field] = payload.0.get(*field).cloned().unwrap_or(Value::Null);
         }
         for field in secret_fields(kind) {
@@ -312,6 +375,11 @@ fn attach_source(
     Ok(projection)
 }
 
+fn is_totp(raw: &Value) -> bool {
+    raw.get("otp_type")
+        .is_none_or(|kind| kind.as_str() == Some("totp"))
+}
+
 pub(super) fn reconstruct(
     entities: &mut BTreeMap<String, Value>,
     values: &SyncValues,
@@ -321,9 +389,27 @@ pub(super) fn reconstruct(
         .get(MATERIALIZATIONS)
         .cloned()
         .ok_or_else(invalid)?;
-    let mut catalog = json!({});
+    let selection = entities
+        .get(SELECTION)
+        .cloned()
+        .map(serde_json::from_value::<CloudSyncSelection>)
+        .transpose()?;
+    let mut catalog = original.clone();
     for (kind, _, _) in VAULTS {
+        if selection
+            .as_ref()
+            .is_some_and(|selection| !selection.includes(kind))
+        {
+            continue;
+        }
         catalog[*kind] = json!({});
+        if selection.is_some() && *kind == "otp" {
+            for (id, raw) in original[*kind].as_object().ok_or_else(invalid)? {
+                if !is_totp(raw) {
+                    catalog[*kind][id] = raw.clone();
+                }
+            }
+        }
         for (id, record) in crate::storage::cloud_sync_v4::records(values, kind)? {
             let reference: SecretReference =
                 serde_json::from_value(record.get("value").cloned().ok_or_else(invalid)?)?;
@@ -338,6 +424,10 @@ pub(super) fn reconstruct(
                 .cloned()
                 .unwrap_or_else(|| json!({"id":id}));
             for field in payload_fields(kind) {
+                if absent_credential_reference_field(kind, field, encrypted) {
+                    next.as_object_mut().ok_or_else(invalid)?.remove(*field);
+                    continue;
+                }
                 next[*field] = encrypted.get(*field).cloned().unwrap_or(Value::Null);
             }
             for field in ["name", "sort_order"] {
@@ -348,6 +438,12 @@ pub(super) fn reconstruct(
                 }
             }
             normalize(kind, &next)?;
+            if selection.is_some()
+                && *kind == "otp"
+                && (!is_totp(&next) || original[*kind].get(&id).is_some_and(|raw| !is_totp(raw)))
+            {
+                return Err(invalid());
+            }
             catalog[*kind][id] = next;
         }
     }
@@ -356,6 +452,12 @@ pub(super) fn reconstruct(
         .ok_or_else(invalid)?;
     let mut ids: std::collections::BTreeSet<String> = serde_json::from_value(identities.clone())?;
     for (kind, _, prefix) in VAULTS {
+        if selection
+            .as_ref()
+            .is_some_and(|selection| !selection.includes(kind))
+        {
+            continue;
+        }
         ids.retain(|key| !key.starts_with(prefix));
         for id in catalog[*kind].as_object().ok_or_else(invalid)?.keys() {
             ids.insert(entity_key(prefix, id));
@@ -543,4 +645,46 @@ pub(super) fn validate_excluded_bindings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod credential_reference_tests {
+    use super::{normalize, plaintext};
+    use nyaterm_core::CredentialCrypto;
+    use serde_json::json;
+
+    #[test]
+    fn credential_reference_preserves_legacy_direct_sync_payload_and_reference_only_links() {
+        let crypto = CredentialCrypto::new(None, None);
+        let mut raw = json!({"id":"c", "name":"Login", "username":"alice", "enabled":true});
+        let normalized = normalize("credential", &raw).unwrap();
+        let payload = plaintext("credential", &normalized, &crypto, None).unwrap();
+        assert_eq!(
+            payload.0,
+            json!({"username":"alice", "password":null, "username_prompt_regex":null, "password_prompt_regex":null, "enabled":true})
+        );
+        raw["auth_source"] = json!("account");
+        raw["account_id"] = json!("a");
+        raw["username"] = json!("");
+        let normalized = normalize("credential", &raw).unwrap();
+        let payload = plaintext("credential", &normalized, &crypto, None).unwrap();
+        assert_eq!(payload.0["auth_source"], "account");
+        assert_eq!(payload.0["account_id"], "a");
+        assert_eq!(payload.0["username"], "");
+        assert!(payload.0["password"].is_null());
+        assert!(payload.0.get("account_ids").is_none());
+        raw["auth_source"] = json!("account_group");
+        raw.as_object_mut().unwrap().remove("account_id");
+        raw["account_ids"] = json!(["a", "b"]);
+        let normalized = normalize("credential", &raw).unwrap();
+        let payload = plaintext("credential", &normalized, &crypto, None).unwrap();
+        assert_eq!(payload.0["account_ids"], json!(["a", "b"]));
+        assert_eq!(payload.0["auth_source"], "account_group");
+        assert!(payload.0.get("account_id").is_none());
+        assert!(payload.0["password"].is_null());
+        let old_materialized = json!({"id":"c", "name":"Login", "username":"alice", "auth_source":null, "account_id":null});
+        let normalized = normalize("credential", &old_materialized).unwrap();
+        assert!(normalized.get("auth_source").is_none());
+        assert!(normalized.get("account_id").is_none());
+    }
 }

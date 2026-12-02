@@ -48,6 +48,7 @@ impl NyaTermApp {
                 let delete_id = entry.id.clone();
                 let reveal_id = entry.id.clone();
                 let copy_id = entry.id.clone();
+                let send_id = entry.id.clone();
                 let revealed_value = self
                     .security
                     .revealed_password(&entry.id)
@@ -64,7 +65,7 @@ impl NyaTermApp {
                 } else {
                     t!("secretUnlock.emptySecret").to_string()
                 };
-                rows = rows.child(security_sortable_row(
+                let row = security_sortable_row(
                     div()
                         .min_h(px(42.))
                         .when(index + 1 < entry_count, |this| {
@@ -161,6 +162,22 @@ impl NyaTermApp {
                                 .gap_1()
                                 .child(
                                     nyaterm_ui::NyaIconButton::new(
+                                        format!("security-pw-send-{id}"),
+                                        "icons/play.svg",
+                                    )
+                                    .tooltip(t!("passwordManager.sendToSession"))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.send_security_password_to_session(
+                                                send_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    nyaterm_ui::NyaIconButton::new(
                                         format!("security-pw-show-{id}"),
                                         if is_revealed {
                                             "icons/eye-off.svg"
@@ -217,7 +234,27 @@ impl NyaTermApp {
                                 ),
                         ),
                     SecurityAuthTab::Passwords, entry.id.clone(), palette, self, cx,
-                ));
+                );
+                let app = cx.weak_entity();
+                let account_id = entry.id.clone();
+                rows = rows.child(nyaterm_ui::NyaContextMenu::new_dynamic(row, move |_, _| {
+                    let app = app.clone();
+                    let account_id = account_id.clone();
+                    vec![
+                        nyaterm_ui::NyaMenuItem::action(
+                            t!("credentialManager.createLinked").to_string(),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let app = app.clone();
+                            let account_id = account_id.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    app.create_account_credential(account_id, window, cx)
+                                });
+                            });
+                        }),
+                    ]
+                }));
             }
             body = body.child(rows);
         }

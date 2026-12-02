@@ -61,7 +61,9 @@ impl ConnectionStore {
         let raw: Value = self
             .read_json_table(CONNECTIONS_TABLE, &entity_key(CONNECTION_PREFIX, id))?
             .ok_or_else(conflict)?;
-        if raw["type"] != "ssh" {
+        // Mosh and ET bootstrap through the same SSH authentication path. Keep the
+        // original protocol in the snapshot so protocol changes still conflict.
+        if !matches!(raw["type"].as_str(), Some("ssh" | "mosh" | "et")) {
             return Err(conflict());
         }
         Ok(RuntimeConnectionSnapshot {
@@ -274,6 +276,12 @@ impl ConnectionStore {
             insert_connection_indexes(&txn, &connection)?;
         }
         txn.commit()?;
+        if matches!(
+            prepared.intent,
+            SshCredentialSaveIntent::AccountPassword { .. }
+        ) {
+            self.invalidate_credential_inputs();
+        }
         if matches!(
             prepared.intent,
             SshCredentialSaveIntent::KeyPassphrase { .. }

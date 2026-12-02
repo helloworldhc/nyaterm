@@ -21,8 +21,14 @@ use crate::models::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ConnectionEditorValidationError {
     HostRequired,
+    EtInvalid(&'static str),
+    MoshInvalid(&'static str),
+    SpiceInvalid(&'static str),
     AndroidSettings(nyaterm_core::models::android::AndroidScreenValidationError),
+    /// A browser start address that is empty or uses a disallowed scheme.
+    BrowserUrl(String),
     AndroidDeviceRequired,
+    AndroidUnsupported,
     AndroidHostInvalid,
     AndroidDirectoryInvalid,
     PortInvalid,
@@ -45,7 +51,14 @@ pub(super) enum ConnectionEditorValidationError {
     PostLoginCommandRequired,
     PostLoginDelayInvalid,
     SftpShellDetectionTimeoutInvalid,
+    FtpAuthModeUnsupported,
+    FtpPassiveModeInvalid,
+    FtpFilenameEncodingInvalid,
+    FtpSecurityModeInvalid,
+    FtpTlsVersionInvalid,
+    FtpConnectTimeoutInvalid,
     SshAgentEndpoint(SshAgentEndpointValidationError),
+    SshAgentAuthPolicy,
     SshAgentForwarding {
         error: SshAgentEndpointValidationError,
         endpoint_index: Option<usize>,
@@ -92,7 +105,10 @@ pub(super) fn validate_editor_account(
     }
     let identity = matches!(
         editor.kind,
-        ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+        ConnectionKindTab::Et
+            | ConnectionKindTab::Mosh
+            | ConnectionKindTab::Ssh
+            | ConnectionKindTab::Telnet
     );
     let password_active = editor.auth_mode == "password"
         && !(editor.kind == ConnectionKindTab::Vnc && editor.vnc_security.mode == "none");
@@ -111,7 +127,7 @@ pub(super) fn validate_editor_account(
             username: &editor.username,
             username_source: editor.username_source,
             uses_account_identity: identity,
-            ssh: editor.kind == ConnectionKindTab::Ssh,
+            ssh: editor.kind.is_ssh_backed(),
         },
         accounts,
     )
@@ -144,7 +160,11 @@ pub(super) fn connection_editor_from_saved(
     };
     let uses_accounts = matches!(
         connection.config,
-        ConnectionType::Ssh { .. } | ConnectionType::Telnet { .. }
+        ConnectionType::Et { .. }
+            | ConnectionType::Mosh { .. }
+            | ConnectionType::Ssh { .. }
+            | ConnectionType::Telnet { .. }
+            | ConnectionType::Ftp { .. }
     );
     let password_source = if uses_accounts && !auth.uses_account_password()
         || !uses_accounts && (auth.password.is_some() || auth.has_password)
@@ -162,9 +182,20 @@ pub(super) fn connection_editor_from_saved(
         ConnectionEditorPasswordSource::Ask
     };
     let icon_auto_detect = connection.icon_auto_detect_enabled();
+    let (browser_url, browser_open_mode) = match &connection.config {
+        ConnectionType::Browser { url, open_mode, .. } => (url.clone(), open_mode.clone()),
+        _ => (
+            String::new(),
+            nyaterm_core::browser::BrowserOpenMode::STORED_AUTO.to_string(),
+        ),
+    };
     let mut editor = ConnectionEditorState {
+        et: Default::default(),
+        mosh: Default::default(),
         defaults_mode: false,
         android_usb: false,
+        android_mtp: false,
+        android_unsupported: false,
         android_screen: Default::default(),
         id: Some(connection.id),
         kind: ConnectionKindTab::from_connection_type(&connection.config),
@@ -180,13 +211,27 @@ pub(super) fn connection_editor_from_saved(
         pending_group_parent_id: None,
         host: String::new(),
         port: String::new(),
+        browser_url,
+        browser_open_mode,
+        // Restored from the connection below, when there is one.
+        browser_allow_invalid_certificates: false,
         username: "root".to_string(),
         domain: String::new(),
         auth_mode: auth.mode.clone(),
+        ftp_initial_directory: String::new(),
+        ftp_local_initial_directory: String::new(),
+        ftp_passive_mode: "auto".to_string(),
+        ftp_filename_encoding_mode: "auto".to_string(),
+        ftp_filename_encoding: "UTF-8".to_string(),
+        ftp_ascii_mode: false,
+        ftp_security_mode: "none".to_string(),
+        ftp_tls_version: "auto".to_string(),
+        ftp_connect_timeout_ms: "15000".to_string(),
         rdp_backend: "builtin".to_string(),
         rdp_security: RdpSecuritySettings::default(),
         rdp_display: RdpDisplaySettings::default(),
         rdp_clipboard: RdpClipboardSettings::default(),
+        rdp_redirection: nyaterm_core::RdpRedirectionSettings::default(),
         rdp_reconnect: RdpReconnectSettings::default(),
 
         vnc_security: VncSecuritySettings::default(),
@@ -195,6 +240,7 @@ pub(super) fn connection_editor_from_saved(
         vnc_reconnect: VncReconnectSettings::default(),
         vnc_shared: true,
         vnc_view_only: false,
+        spice: Default::default(),
         password_source,
         username_source: if uses_accounts {
             match auth.username_source {
@@ -222,8 +268,7 @@ pub(super) fn connection_editor_from_saved(
             auth.account_id.clone()
         },
         password_id: auth.password_id,
-        password: if (auth.mode == "password"
-            || matches!(connection.config, ConnectionType::Ssh { .. }))
+        password: if (auth.mode == "password" || connection.config.is_ssh_backed())
             && password_source == ConnectionEditorPasswordSource::Direct
             && !auth.has_password
         {
@@ -245,10 +290,13 @@ pub(super) fn connection_editor_from_saved(
         agent_forwarding_config: SshAgentForwardingConfig::default(),
         agent_allow_all_confirmed: false,
         agent_forwarding_endpoint_index: 0,
+        agent_auth_policy: Default::default(),
+        agent_picker_purpose: Default::default(),
         agent_preview: None,
         agent_preview_loading: false,
         backspace_mode: "del".to_string(),
         encoding: String::new(),
+        allow_short_rsa_host_keys: connection.allow_short_rsa_host_keys,
         ssh_compatibility_mode: connection.ssh_compatibility_mode,
         ssh_profile: connection.ssh_profile,
         terminal_type: connection.terminal_type,
@@ -315,16 +363,39 @@ pub(super) fn connection_editor_from_saved(
     };
 
     match connection.config {
+        // Browser fields are read before the literal above: a URL has no
+        // counterpart among the generic host/port fields. The identity is the
+        // page's login rather than a transport user, and it is stored, so it
+        // must be restored here — the generic default is `root`, which is what
+        // made a saved console reopen with the wrong account.
+        ConnectionType::Browser {
+            username,
+            allow_invalid_certificates,
+            ..
+        } => {
+            editor.username = username;
+            editor.browser_allow_invalid_certificates = allow_invalid_certificates;
+        }
         ConnectionType::Adb {
             device,
             directory,
             screen,
         } => {
+            editor.android_mtp = device.is_mtp();
             editor.android_usb = matches!(
                 device,
                 nyaterm_core::models::android::AdbDeviceSelector::Usb { .. }
             );
             match device {
+                nyaterm_core::models::android::AdbDeviceSelector::Unsupported(_) => {
+                    editor.android_unsupported = true;
+                    editor.host.clear();
+                    editor.error = Some("Unsupported Android connection settings".into());
+                }
+                nyaterm_core::models::android::AdbDeviceSelector::Mtp { id } => {
+                    editor.host = id;
+                    editor.port.clear();
+                }
                 nyaterm_core::models::android::AdbDeviceSelector::Usb { serial } => {
                     editor.host = serial;
                     editor.port.clear();
@@ -337,6 +408,49 @@ pub(super) fn connection_editor_from_saved(
             editor.working_dir = directory;
             editor.android_screen = screen;
         }
+        ConnectionType::Et {
+            host,
+            port,
+            username,
+            backspace_mode,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            et,
+            encoding,
+            ..
+        } => {
+            editor.host = host;
+            editor.port = port.to_string();
+            editor.username = username;
+            editor.backspace_mode = backspace_mode;
+            editor.agent_endpoint = auth_agent_endpoint.unwrap_or_default();
+            editor.agent_auth_policy = auth_agent_policy;
+            editor.dynamic_tab_title = dynamic_tab_title;
+            editor.et = et.into();
+            editor.encoding = encoding;
+        }
+        ConnectionType::Mosh {
+            host,
+            port,
+            username,
+            backspace_mode,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            mosh,
+            ..
+        } => {
+            editor.host = host;
+            editor.port = port.to_string();
+            editor.username = username;
+            editor.backspace_mode = backspace_mode;
+            editor.agent_endpoint = auth_agent_endpoint.unwrap_or_default();
+            editor.agent_auth_policy = auth_agent_policy;
+            editor.dynamic_tab_title = dynamic_tab_title;
+            editor.mosh = mosh.into();
+            editor.encoding = "UTF-8".into();
+        }
         ConnectionType::Ssh {
             host,
             port,
@@ -345,6 +459,7 @@ pub(super) fn connection_editor_from_saved(
             x11_forwarding,
             dynamic_tab_title,
             auth_agent_endpoint,
+            auth_agent_policy,
             agent_forwarding_config,
             encoding,
             ..
@@ -358,6 +473,7 @@ pub(super) fn connection_editor_from_saved(
             // Preserve foreign-platform endpoints so editing unrelated fields
             // on another device does not erase the original Agent settings.
             editor.agent_endpoint = auth_agent_endpoint.unwrap_or_default();
+            editor.agent_auth_policy = auth_agent_policy;
             editor.agent_forwarding_config = agent_forwarding_config.unwrap_or_default();
             editor.agent_allow_all_confirmed = editor.agent_forwarding_config.enabled
                 && matches!(
@@ -441,6 +557,7 @@ pub(super) fn connection_editor_from_saved(
             security,
             display,
             clipboard,
+            redirection,
             reconnect,
         } => {
             editor.host = host;
@@ -451,7 +568,19 @@ pub(super) fn connection_editor_from_saved(
             editor.rdp_security = security;
             editor.rdp_display = display;
             editor.rdp_clipboard = clipboard;
+            editor.rdp_redirection = redirection;
             editor.rdp_reconnect = reconnect;
+        }
+        ConnectionType::Spice {
+            endpoint,
+            username,
+            settings,
+        } => {
+            editor.host = endpoint.host.expose_secret().to_owned();
+            editor.username = username;
+            editor.spice = crate::models::connections::spice::SpiceEditorDraft::from_saved(
+                &endpoint, settings,
+            );
         }
         ConnectionType::Vnc {
             username,
@@ -473,6 +602,33 @@ pub(super) fn connection_editor_from_saved(
             editor.vnc_reconnect = reconnect;
             editor.vnc_shared = shared;
             editor.vnc_view_only = view_only;
+        }
+        ConnectionType::Ftp {
+            host,
+            port,
+            username,
+            initial_directory,
+            local_initial_directory,
+            passive_mode,
+            ftp_filename_encoding_mode,
+            ftp_filename_encoding,
+            ftp_ascii_mode,
+            ftp_security_mode,
+            ftp_tls_version,
+            connect_timeout_ms,
+        } => {
+            editor.host = host;
+            editor.port = port.to_string();
+            editor.username = username;
+            editor.ftp_initial_directory = initial_directory;
+            editor.ftp_local_initial_directory = local_initial_directory;
+            editor.ftp_passive_mode = passive_mode;
+            editor.ftp_filename_encoding_mode = ftp_filename_encoding_mode;
+            editor.ftp_filename_encoding = ftp_filename_encoding;
+            editor.ftp_ascii_mode = ftp_ascii_mode;
+            editor.ftp_security_mode = ftp_security_mode;
+            editor.ftp_tls_version = ftp_tls_version;
+            editor.ftp_connect_timeout_ms = connect_timeout_ms.to_string();
         }
     }
     editor.normalize_rdp_backend_settings();
@@ -525,7 +681,104 @@ fn parse_ssh_algorithm_mode(value: &str) -> SshAlgorithmMode {
 pub(super) fn build_saved_connection_from_editor(
     editor: &ConnectionEditorState,
 ) -> Result<SavedConnection, ConnectionEditorValidationError> {
+    if editor.android_unsupported {
+        return Err(ConnectionEditorValidationError::AndroidUnsupported);
+    }
+    if editor.kind == ConnectionKindTab::Et {
+        let settings = editor
+            .et
+            .settings()
+            .map_err(ConnectionEditorValidationError::EtInvalid)?;
+        let mut ssh = editor.clone();
+        ssh.kind = ConnectionKindTab::Ssh;
+        ssh.ssh_profile = nyaterm_core::SshProfile::Standard;
+        ssh.x11_forwarding = false;
+        ssh.agent_forwarding_config = Default::default();
+        ssh.sftp_cwd_follow_mode = "off".into();
+        let mut connection = build_saved_connection_from_editor(&ssh)?;
+        let ConnectionType::Ssh {
+            host,
+            port,
+            username,
+            backspace_mode,
+            ai_execution_profile,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            ..
+        } = connection.config
+        else {
+            unreachable!()
+        };
+        connection.config = ConnectionType::Et {
+            host,
+            port,
+            username,
+            backspace_mode,
+            ai_execution_profile,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            et: settings,
+            encoding: editor.encoding.clone(),
+        };
+        return Ok(connection);
+    }
+    if editor.kind == ConnectionKindTab::Mosh {
+        let settings = editor
+            .mosh
+            .settings()
+            .map_err(ConnectionEditorValidationError::MoshInvalid)?;
+        let mut ssh = editor.clone();
+        ssh.kind = ConnectionKindTab::Ssh;
+        ssh.encoding = "UTF-8".into();
+        ssh.ssh_profile = nyaterm_core::SshProfile::Standard;
+        ssh.x11_forwarding = false;
+        ssh.agent_forwarding_config = Default::default();
+        ssh.sftp_cwd_follow_mode = "off".into();
+        let mut connection = build_saved_connection_from_editor(&ssh)?;
+        let ConnectionType::Ssh {
+            host,
+            port,
+            username,
+            backspace_mode,
+            ai_execution_profile,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            ..
+        } = connection.config
+        else {
+            unreachable!()
+        };
+        connection.config = ConnectionType::Mosh {
+            host,
+            port,
+            username,
+            backspace_mode,
+            ai_execution_profile,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            dynamic_tab_title,
+            mosh: settings,
+        };
+        return Ok(connection);
+    }
     let config = match editor.kind {
+        ConnectionKindTab::Et | ConnectionKindTab::Mosh => unreachable!("handled above"),
+        ConnectionKindTab::Browser => {
+            // Validation happens here rather than in the UI so an imported or
+            // pasted address can never reach storage unnormalized.
+            let url = nyaterm_core::browser::normalize_browser_url(&editor.browser_url)
+                .map_err(|error| ConnectionEditorValidationError::BrowserUrl(error.to_string()))?;
+            ConnectionType::Browser {
+                url,
+                open_mode: editor.browser_open_mode.clone(),
+                username: editor.username.trim().to_string(),
+                auto_type: Default::default(),
+                allow_invalid_certificates: editor.browser_allow_invalid_certificates,
+            }
+        }
         ConnectionKindTab::Ssh => {
             let host = editor.host.trim().to_string();
             if host.is_empty() {
@@ -550,6 +803,7 @@ pub(super) fn build_saved_connection_from_editor(
                 .to_string(),
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: editor.x11_forwarding,
+                auth_agent_policy: editor.agent_auth_policy.clone(),
                 auth_agent_endpoint: (editor.auth_mode == "agent"
                     || editor.agent_endpoint != nyaterm_core::SshAgentEndpoint::default())
                 .then(|| editor.agent_endpoint.clone()),
@@ -707,19 +961,22 @@ pub(super) fn build_saved_connection_from_editor(
                 security: editor.rdp_security.clone(),
                 display: editor.rdp_display.clone(),
                 clipboard: editor.rdp_clipboard.clone(),
+                redirection: editor.rdp_redirection.clone(),
                 reconnect: editor.rdp_reconnect.clone(),
             }
         }
         ConnectionKindTab::Adb => {
             let host = editor.host.trim().to_string();
             if host.is_empty() {
-                return Err(if editor.android_usb {
+                return Err(if editor.android_usb || editor.android_mtp {
                     ConnectionEditorValidationError::AndroidDeviceRequired
                 } else {
                     ConnectionEditorValidationError::AndroidHostInvalid
                 });
             }
-            let device = if editor.android_usb {
+            let device = if editor.android_mtp {
+                nyaterm_core::models::android::AdbDeviceSelector::Mtp { id: host }
+            } else if editor.android_usb {
                 nyaterm_core::models::android::AdbDeviceSelector::Usb { serial: host }
             } else {
                 nyaterm_core::models::android::AdbDeviceSelector::Tcp {
@@ -728,14 +985,18 @@ pub(super) fn build_saved_connection_from_editor(
                 }
             };
             device.validate().map_err(|_| {
-                if editor.android_usb {
+                if editor.android_usb || editor.android_mtp {
                     ConnectionEditorValidationError::AndroidDeviceRequired
                 } else {
                     ConnectionEditorValidationError::AndroidHostInvalid
                 }
             })?;
             let directory = if editor.working_dir.is_empty() {
-                "/sdcard/".into()
+                if editor.android_mtp {
+                    "/".into()
+                } else {
+                    "/sdcard/".into()
+                }
             } else {
                 editor.working_dir.clone()
             };
@@ -750,6 +1011,17 @@ pub(super) fn build_saved_connection_from_editor(
                 device,
                 directory,
                 screen: editor.android_screen,
+            }
+        }
+        ConnectionKindTab::Spice => {
+            let (endpoint, settings) = editor
+                .spice
+                .build(&editor.host)
+                .map_err(ConnectionEditorValidationError::SpiceInvalid)?;
+            ConnectionType::Spice {
+                endpoint,
+                username: editor.username.trim().to_owned(),
+                settings,
             }
         }
         ConnectionKindTab::Vnc => {
@@ -782,11 +1054,101 @@ pub(super) fn build_saved_connection_from_editor(
                 view_only: editor.vnc_view_only,
             }
         }
+        ConnectionKindTab::Ftp => {
+            let host = editor.host.trim().to_string();
+            if host.is_empty() {
+                return Err(ConnectionEditorValidationError::HostRequired);
+            }
+            let port = parse_port(&editor.port)?;
+            if !matches!(editor.auth_mode.as_str(), "password" | "none") {
+                return Err(ConnectionEditorValidationError::FtpAuthModeUnsupported);
+            }
+            let username = editor.username.trim().to_string();
+            if editor.auth_mode == "password"
+                && username.is_empty()
+                && !(editor.account_id.is_some()
+                    && editor.username_source == nyaterm_core::ConnectionUsernameSource::Account)
+            {
+                return Err(ConnectionEditorValidationError::UsernameRequired);
+            }
+            let passive_mode = match editor.ftp_passive_mode.trim().to_ascii_lowercase().as_str() {
+                "pasv" => "pasv",
+                "epsv" => "epsv",
+                "auto" => "auto",
+                _ => return Err(ConnectionEditorValidationError::FtpPassiveModeInvalid),
+            };
+            let encoding_mode = match editor
+                .ftp_filename_encoding_mode
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "auto" => "auto",
+                "utf8" | "utf-8" => "utf8",
+                "custom" => "custom",
+                _ => return Err(ConnectionEditorValidationError::FtpFilenameEncodingInvalid),
+            };
+            let security_mode = match editor
+                .ftp_security_mode
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "none" => "none",
+                "explicit" => "explicit",
+                "implicit" => "implicit",
+                _ => return Err(ConnectionEditorValidationError::FtpSecurityModeInvalid),
+            };
+            let tls_version = match editor.ftp_tls_version.trim().to_ascii_lowercase().as_str() {
+                "auto" => "auto",
+                "ssl3" => "ssl3",
+                "tls10" => "tls10",
+                "tls11" => "tls11",
+                "tls12" => "tls12",
+                "tls13" => "tls13",
+                _ => return Err(ConnectionEditorValidationError::FtpTlsVersionInvalid),
+            };
+            let custom_encoding = editor.ftp_filename_encoding.trim().to_string();
+            let ftp_filename_encoding = if encoding_mode == "custom" {
+                nyaterm_core::character_encoding::CharacterEncoding::parse(&custom_encoding)
+                    .map_err(|_| ConnectionEditorValidationError::FtpFilenameEncodingInvalid)?
+                    .label()
+                    .to_string()
+            } else {
+                custom_encoding
+            };
+            let connect_timeout_ms = editor
+                .ftp_connect_timeout_ms
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| ConnectionEditorValidationError::FtpConnectTimeoutInvalid)?;
+            if !(1_000..=120_000).contains(&connect_timeout_ms) {
+                return Err(ConnectionEditorValidationError::FtpConnectTimeoutInvalid);
+            }
+            ConnectionType::Ftp {
+                host,
+                port,
+                username,
+                initial_directory: editor.ftp_initial_directory.trim().to_string(),
+                local_initial_directory: editor.ftp_local_initial_directory.trim().to_string(),
+                passive_mode: passive_mode.to_string(),
+                ftp_filename_encoding_mode: encoding_mode.to_string(),
+                ftp_filename_encoding,
+                ftp_ascii_mode: editor.ftp_ascii_mode,
+                ftp_security_mode: security_mode.to_string(),
+                ftp_tls_version: tls_version.to_string(),
+                connect_timeout_ms,
+            }
+        }
     };
 
     if editor.kind == ConnectionKindTab::Ssh {
         // Endpoint drafts are used only by Agent authentication or forwarding.
         // Hidden values left after changing auth mode must not block saving.
+        editor
+            .agent_auth_policy
+            .validate()
+            .map_err(|_| ConnectionEditorValidationError::SshAgentAuthPolicy)?;
         if editor.auth_mode == "agent" {
             validate_ssh_agent_endpoint(&editor.agent_endpoint)
                 .map_err(ConnectionEditorValidationError::SshAgentEndpoint)?;
@@ -833,13 +1195,21 @@ pub(super) fn build_saved_connection_from_editor(
 
     let name = if editor.name.trim().is_empty() {
         match &config {
-            ConnectionType::Ssh { host, port, .. }
+            ConnectionType::Et { host, port, .. }
+            | ConnectionType::Mosh { host, port, .. }
+            | ConnectionType::Ssh { host, port, .. }
             | ConnectionType::Telnet { host, port, .. }
             | ConnectionType::Rdp { host, port, .. }
-            | ConnectionType::Vnc { host, port, .. } => {
+            | ConnectionType::Vnc { host, port, .. }
+            | ConnectionType::Ftp { host, port, .. } => {
                 format!("{host}:{port}")
             }
             ConnectionType::LocalTerminal { .. } => "Local Terminal".to_string(),
+            // A browser connection is titled by the host it opens, never by the
+            // full address: the path and query routinely carry session tokens.
+            ConnectionType::Browser { url, .. } => nyaterm_core::browser::browser_url_host(url)
+                .map(str::to_string)
+                .unwrap_or_else(|| "Web console".to_string()),
             // The device and rate name the connection, the same way a quick
             // serial link is titled. A connection that asks for the device when
             // connecting has none yet, and an empty title would leave the list
@@ -851,16 +1221,24 @@ pub(super) fn build_saved_connection_from_editor(
             } => crate::models::serial_connection_name(port_name, &baud_rate.to_string())
                 .unwrap_or_else(|| crate::models::SERIAL_FALLBACK_NAME.to_string()),
             ConnectionType::Adb { device, .. } => device.serial(),
+            ConnectionType::Spice { endpoint, .. } => endpoint.host.expose_secret().to_owned(),
         }
     } else {
         editor.name.trim().to_string()
     };
 
     let auth = match editor.kind {
+        // A browser connection carries the same two answers every other kind
+        // does — which method signs in, and where the secret lives — so it
+        // shares this arm instead of dropping both on save. Its only modes are
+        // `password` and `none`; the arms below filter the rest out by kind.
         ConnectionKindTab::Ssh
         | ConnectionKindTab::Telnet
         | ConnectionKindTab::Rdp
-        | ConnectionKindTab::Vnc => {
+        | ConnectionKindTab::Vnc
+        | ConnectionKindTab::Spice
+        | ConnectionKindTab::Ftp
+        | ConnectionKindTab::Browser => {
             // Whitespace is part of the secret, including at either end.
             let entered_password = editor.password.clone();
             let existing = editor.existing_password.clone();
@@ -906,13 +1284,21 @@ pub(super) fn build_saved_connection_from_editor(
             Some(ConnectionAuth {
                 account_id: matches!(
                     editor.kind,
-                    ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                    ConnectionKindTab::Et
+                        | ConnectionKindTab::Mosh
+                        | ConnectionKindTab::Ssh
+                        | ConnectionKindTab::Telnet
+                        | ConnectionKindTab::Ftp
                 )
                 .then(|| editor.account_id.clone())
                 .flatten(),
                 password_source: matches!(
                     editor.kind,
-                    ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                    ConnectionKindTab::Et
+                        | ConnectionKindTab::Mosh
+                        | ConnectionKindTab::Ssh
+                        | ConnectionKindTab::Telnet
+                        | ConnectionKindTab::Ftp
                 )
                 .then_some(
                     if (mode == "password" || retain_ssh_credentials)
@@ -928,7 +1314,11 @@ pub(super) fn build_saved_connection_from_editor(
                     .flatten(),
                 username_source: (matches!(
                     editor.kind,
-                    ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                    ConnectionKindTab::Et
+                        | ConnectionKindTab::Mosh
+                        | ConnectionKindTab::Ssh
+                        | ConnectionKindTab::Telnet
+                        | ConnectionKindTab::Ftp
                 ) && editor
                     .account_id
                     .as_ref()
@@ -965,7 +1355,9 @@ pub(super) fn build_saved_connection_from_editor(
         ConnectionKindTab::Ssh
         | ConnectionKindTab::Telnet
         | ConnectionKindTab::Rdp
-        | ConnectionKindTab::Vnc => {
+        | ConnectionKindTab::Vnc
+        | ConnectionKindTab::Spice
+        | ConnectionKindTab::Ftp => {
             let proxy_id = editor
                 .proxy_id
                 .clone()
@@ -1085,6 +1477,8 @@ pub(super) fn build_saved_connection_from_editor(
         // remains part of the compatibility-sensitive saved connection.
         recording: editor.recording.clone(),
         ssh_algorithms,
+        allow_short_rsa_host_keys: editor.kind == ConnectionKindTab::Ssh
+            && editor.allow_short_rsa_host_keys,
         ssh_compatibility_mode: editor.kind == ConnectionKindTab::Ssh
             && editor.ssh_compatibility_mode,
         ssh_profile: if editor.kind == ConnectionKindTab::Ssh {
@@ -1108,15 +1502,7 @@ pub(super) fn build_saved_connection_from_editor(
 
 /// Stable storage key for a connection kind's default session settings.
 pub(super) fn default_session_settings_kind_id(kind: ConnectionKindTab) -> &'static str {
-    match kind {
-        ConnectionKindTab::Ssh => "ssh",
-        ConnectionKindTab::Local => "local",
-        ConnectionKindTab::Telnet => "telnet",
-        ConnectionKindTab::Serial => "serial",
-        ConnectionKindTab::Rdp => "rdp",
-        ConnectionKindTab::Vnc => "vnc",
-        ConnectionKindTab::Adb => "adb",
-    }
+    kind.persistence_id()
 }
 
 /// Build the persisted payload of a "default session settings" draft.
@@ -1140,6 +1526,7 @@ pub(super) fn build_default_session_settings(
     let mut built = build_saved_connection_from_editor(&draft)?;
     built.id = editor.id.clone().unwrap_or_else(uuid);
     built.name = String::new();
+    built.allow_short_rsa_host_keys = false;
     built.group_id = None;
     built.description = None;
     built.tags = Vec::new();
@@ -1162,6 +1549,8 @@ pub(super) fn apply_session_defaults(
     if defaults.kind != editor.kind {
         return;
     }
+    editor.mosh = defaults.mosh.clone();
+    editor.et = defaults.et.clone();
     editor.proxy_id = defaults.proxy_id.clone();
     editor.proxy_jump_id = defaults.proxy_jump_id.clone();
     editor.agent_endpoint = defaults.agent_endpoint.clone();
@@ -1176,6 +1565,8 @@ pub(super) fn apply_session_defaults(
     editor.terminal_type = defaults.terminal_type;
     editor.ssh_compatibility_mode = defaults.ssh_compatibility_mode;
     editor.ssh_profile = defaults.ssh_profile;
+    // A template must not opt every new connection into weak host keys.
+    editor.allow_short_rsa_host_keys = false;
     editor.sftp_enabled = defaults.sftp_enabled;
     editor.sftp_compatibility_mode = defaults.sftp_compatibility_mode;
     editor.sftp_cwd_follow_mode = defaults.sftp_cwd_follow_mode.clone();
@@ -1222,6 +1613,7 @@ pub(super) fn apply_session_defaults(
     editor.rdp_security = defaults.rdp_security.clone();
     editor.rdp_display = defaults.rdp_display.clone();
     editor.rdp_clipboard = defaults.rdp_clipboard.clone();
+    editor.rdp_redirection = defaults.rdp_redirection.clone();
     editor.rdp_reconnect = defaults.rdp_reconnect.clone();
     editor.vnc_security = defaults.vnc_security.clone();
     editor.vnc_display = defaults.vnc_display.clone();
@@ -1262,6 +1654,18 @@ mod tests {
         ConnectionEditorValidationError, apply_session_defaults, build_default_session_settings,
         build_saved_connection_from_editor, connection_editor_from_saved, validate_editor_account,
     };
+
+    #[test]
+    fn unsupported_android_settings_cannot_be_replaced_by_editing_a_draft() {
+        let saved: SavedConnection = serde_json::from_value(serde_json::json!({"id":"android", "name":"Android", "type":"adb", "device":{"kind":"mtp","id":"fixture","future":true}})).unwrap();
+        let mut editor = connection_editor_from_saved(saved, false);
+        editor.host = "replacement".into();
+        editor.error = None;
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::AndroidUnsupported
+        );
+    }
 
     #[test]
     fn default_session_settings_builder_strips_identity_and_survives_a_round_trip() {
@@ -1367,6 +1771,148 @@ mod tests {
     }
 
     #[test]
+    fn ftp_editor_round_trips_protocol_and_charset_settings() {
+        let original: SavedConnection = serde_json::from_value(serde_json::json!({
+            "id":"ftp", "name":"FTP", "type":"ftp",
+            "host":"ftp.example.test", "port":2121, "username":"deploy",
+            "initial_directory":"/pub", "local_initial_directory":"D:/downloads",
+            "passive_mode":"epsv",
+            "ftp_filename_encoding_mode":"custom",
+            "ftp_filename_encoding":"Windows-1252",
+            "ftp_ascii_mode":true,
+            "ftp_security_mode":"explicit",
+            "ftp_tls_version":"tls12",
+            "connect_timeout_ms":30000,
+            "auth":{"mode":"none"}
+        }))
+        .unwrap();
+        let editor = connection_editor_from_saved(original.clone(), false);
+        assert_eq!(editor.host, "ftp.example.test");
+        assert_eq!(editor.port, "2121");
+        assert_eq!(editor.ftp_passive_mode, "epsv");
+        assert_eq!(editor.ftp_filename_encoding_mode, "custom");
+        assert_eq!(editor.ftp_filename_encoding, "Windows-1252");
+        assert!(editor.ftp_ascii_mode);
+        assert_eq!(editor.ftp_security_mode, "explicit");
+        assert_eq!(editor.ftp_tls_version, "tls12");
+        assert_eq!(editor.ftp_connect_timeout_ms, "30000");
+        assert_eq!(editor.auth_mode, "none");
+
+        let saved = build_saved_connection_from_editor(&editor).unwrap();
+        assert_eq!(saved.config, original.config);
+        assert_eq!(
+            saved.auth.as_ref().map(|auth| auth.mode.as_str()),
+            Some("none")
+        );
+
+        let reopened = connection_editor_from_saved(saved, false);
+        assert_eq!(reopened.ftp_initial_directory, editor.ftp_initial_directory);
+        assert_eq!(
+            reopened.ftp_local_initial_directory,
+            editor.ftp_local_initial_directory
+        );
+        assert_eq!(reopened.ftp_passive_mode, editor.ftp_passive_mode);
+        assert_eq!(
+            reopened.ftp_filename_encoding_mode,
+            editor.ftp_filename_encoding_mode
+        );
+        assert_eq!(reopened.ftp_filename_encoding, editor.ftp_filename_encoding);
+        assert_eq!(reopened.ftp_ascii_mode, editor.ftp_ascii_mode);
+        assert_eq!(reopened.ftp_security_mode, editor.ftp_security_mode);
+        assert_eq!(reopened.ftp_tls_version, editor.ftp_tls_version);
+        assert_eq!(
+            reopened.ftp_connect_timeout_ms,
+            editor.ftp_connect_timeout_ms
+        );
+    }
+
+    #[test]
+    fn ftp_editor_canonicalizes_custom_charset_aliases() {
+        let mut editor = connection_editor_from_saved(
+            serde_json::from_value::<SavedConnection>(serde_json::json!({
+                "id":"ftp", "name":"FTP", "type":"ftp",
+                "host":"ftp.example.test", "port":21, "username":"",
+                "auth":{"mode":"none"}
+            }))
+            .unwrap(),
+            false,
+        );
+        editor.ftp_filename_encoding_mode = "custom".to_string();
+        editor.ftp_filename_encoding = "cp1252".to_string();
+        let saved = build_saved_connection_from_editor(&editor).unwrap();
+        match saved.config {
+            ConnectionType::Ftp {
+                ftp_filename_encoding,
+                ..
+            } => assert_eq!(ftp_filename_encoding, "Windows-1252"),
+            other => panic!("expected FTP config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ftp_editor_rejects_unsupported_auth_and_invalid_advanced_values() {
+        let mut editor = connection_editor_from_saved(
+            serde_json::from_value::<SavedConnection>(serde_json::json!({
+                "id":"ftp", "name":"FTP", "type":"ftp",
+                "host":"ftp.example.test", "port":21, "username":"",
+                "auth":{"mode":"none"}
+            }))
+            .unwrap(),
+            false,
+        );
+        assert!(build_saved_connection_from_editor(&editor).is_ok());
+
+        editor.auth_mode = "key".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpAuthModeUnsupported
+        );
+        editor.auth_mode = "none".to_string();
+
+        editor.ftp_passive_mode = "active".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpPassiveModeInvalid
+        );
+        editor.ftp_passive_mode = "auto".to_string();
+
+        editor.ftp_filename_encoding_mode = "custom".to_string();
+        editor.ftp_filename_encoding = "not-an-encoding".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpFilenameEncodingInvalid
+        );
+        editor.ftp_filename_encoding_mode = "auto".to_string();
+
+        editor.ftp_security_mode = "implicit".to_string();
+        assert!(build_saved_connection_from_editor(&editor).is_ok());
+        editor.ftp_security_mode = "starttls".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpSecurityModeInvalid
+        );
+        editor.ftp_security_mode = "none".to_string();
+
+        editor.ftp_tls_version = "ssl2".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpTlsVersionInvalid
+        );
+        editor.ftp_tls_version = "auto".to_string();
+
+        editor.ftp_connect_timeout_ms = "999".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpConnectTimeoutInvalid
+        );
+        editor.ftp_connect_timeout_ms = "abc".to_string();
+        assert_eq!(
+            build_saved_connection_from_editor(&editor).unwrap_err(),
+            ConnectionEditorValidationError::FtpConnectTimeoutInvalid
+        );
+    }
+
+    #[test]
     fn connection_editor_round_trip_preserves_icon() {
         let connection = SavedConnection {
             extensions: Default::default(),
@@ -1390,6 +1936,7 @@ mod tests {
             auth: None,
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -1423,6 +1970,7 @@ mod tests {
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: false,
                 auth_agent_endpoint: None,
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: String::new(),
@@ -1441,6 +1989,7 @@ mod tests {
             }),
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -1622,6 +2171,7 @@ mod tests {
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: false,
                 auth_agent_endpoint: Some(expected_endpoint.clone()),
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: Some(nyaterm_core::SshAgentForwardingConfig {
                     enabled: true,
                     sources: nyaterm_core::SshAgentForwardingSources {
@@ -1647,6 +2197,7 @@ mod tests {
             }),
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -1689,6 +2240,7 @@ mod tests {
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: false,
                 auth_agent_endpoint: Some(SshAgentEndpoint::Auto),
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: String::new(),
@@ -1706,6 +2258,7 @@ mod tests {
             }),
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -1746,6 +2299,7 @@ mod tests {
                 ai_execution_profile: AiExecutionProfile::Auto,
                 x11_forwarding: false,
                 auth_agent_endpoint: None,
+                auth_agent_policy: Default::default(),
                 agent_forwarding_config: None,
                 legacy_agent_forwarding: None,
                 encoding: "GBK".to_string(),
@@ -1766,6 +2320,7 @@ mod tests {
                 macs: vec!["hmac-sha2-256".to_string()],
                 host_keys: vec!["ssh-ed25519".to_string()],
             }),
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: SshProfile::NetworkDevice,
             terminal_type: Some(SshTerminalType::Vt220),
@@ -1837,6 +2392,33 @@ mod tests {
     }
 
     #[test]
+    fn short_rsa_opt_in_survives_editor_save_and_can_be_disabled() {
+        let saved: SavedConnection = serde_json::from_value(serde_json::json!({
+            "name":"legacy", "type":"ssh", "host":"example.invalid", "ssh_profile":"network_device",
+            "allow_short_rsa_host_keys":true, "future_field":{"v":7}
+        }))
+        .unwrap();
+        let mut editor = connection_editor_from_saved(saved, false);
+        assert!(editor.allow_short_rsa_host_keys);
+        let saved = build_saved_connection_from_editor(&editor).unwrap();
+        assert!(saved.allow_short_rsa_host_keys);
+        assert!(
+            !build_default_session_settings(&editor)
+                .unwrap()
+                .allow_short_rsa_host_keys
+        );
+        editor.allow_short_rsa_host_keys = false;
+        let saved = build_saved_connection_from_editor(&editor).unwrap();
+        assert!(!saved.allow_short_rsa_host_keys);
+        assert!(
+            serde_json::to_value(saved)
+                .unwrap()
+                .get("allow_short_rsa_host_keys")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn connection_editor_round_trip_preserves_telnet_behavior() {
         let connection = SavedConnection {
             extensions: Default::default(),
@@ -1869,6 +2451,7 @@ mod tests {
             auth: None,
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -1994,6 +2577,18 @@ mod tests {
             enabled: false,
             max_attempts: 17,
         };
+        let expected_redirection = nyaterm_core::RdpRedirectionSettings {
+            drives: true,
+            drive_letters: "*".to_string(),
+            custom_drive_path: String::new(),
+            printers: true,
+            ports: true,
+            smartcards: true,
+            microphone: true,
+            webauthn: false,
+            clipboard: false,
+            audio: "remote".to_string(),
+        };
         let expected_recording = ConnectionRecordingSettings {
             auto_start: Some(true),
             mode: Some(RecordingMode::Raw),
@@ -2016,6 +2611,7 @@ mod tests {
                 display: expected_display.clone(),
                 clipboard: expected_clipboard.clone(),
                 reconnect: expected_reconnect.clone(),
+                redirection: expected_redirection.clone(),
             },
             group_id: None,
             description: None,
@@ -2029,6 +2625,7 @@ mod tests {
             }),
             recording: Some(expected_recording.clone()),
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -2082,6 +2679,7 @@ mod tests {
             security,
             display,
             clipboard,
+            redirection,
             reconnect,
         } = saved.config
         else {
@@ -2097,8 +2695,67 @@ mod tests {
         assert_eq!(display, expected_display);
         assert_eq!(clipboard, expected_clipboard);
         assert_eq!(reconnect, expected_reconnect);
+        assert_eq!(redirection, expected_redirection);
         assert_eq!(saved.auth.expect("auth settings").mode, "none");
         assert_eq!(saved.recording, Some(expected_recording));
+    }
+
+    #[test]
+    fn a_browser_connection_keeps_its_login_certificate_policy_and_auth_mode() {
+        // A saved console: an identity, a chosen saved password, and a
+        // self-signed certificate the page needs accepted.
+        let connection = serde_json::from_value::<SavedConnection>(serde_json::json!({
+            "id": "browser-login",
+            "name": "switch",
+            "type": "browser",
+            "url": "https://192.168.1.1/",
+            "username": "admin",
+            "allow_invalid_certificates": true,
+            "auth": { "mode": "password", "password_id": "ops" }
+        }))
+        .expect("decode");
+
+        let mut editor = connection_editor_from_saved(connection, false);
+        assert_eq!(editor.kind, ConnectionKindTab::Browser);
+        // The generic default is `root`, which is what a saved console used to
+        // reopen with no matter what was stored.
+        assert_eq!(editor.username, "admin");
+        assert_eq!(editor.auth_mode, "password");
+        assert_eq!(editor.password_id.as_deref(), Some("ops"));
+        assert!(editor.browser_allow_invalid_certificates);
+
+        // An edit to the identity has to reach storage, and has to come back.
+        editor.username = "operator".to_string();
+        let saved = build_saved_connection_from_editor(&editor).expect("save");
+        let ConnectionType::Browser {
+            username,
+            allow_invalid_certificates,
+            ..
+        } = &saved.config
+        else {
+            panic!("expected a browser connection");
+        };
+        assert_eq!(username, "operator");
+        assert!(allow_invalid_certificates);
+        let auth = saved.auth.clone().expect("auth settings");
+        assert_eq!(auth.mode, "password");
+        assert_eq!(auth.password_id.as_deref(), Some("ops"));
+
+        let reopened = connection_editor_from_saved(saved, false);
+        assert_eq!(reopened.username, "operator");
+        assert_eq!(reopened.password_id.as_deref(), Some("ops"));
+
+        // Turning authentication off keeps the identity but drops the password
+        // reference: the record must not point at a secret the page no longer
+        // uses.
+        editor.auth_mode = "none".to_string();
+        let saved = build_saved_connection_from_editor(&editor).expect("save");
+        let auth = saved.auth.clone().expect("auth settings");
+        assert_eq!(auth.mode, "none");
+        assert!(auth.password_id.is_none());
+        let reopened = connection_editor_from_saved(saved, false);
+        assert_eq!(reopened.auth_mode, "none");
+        assert_eq!(reopened.username, "operator");
     }
 
     #[test]
@@ -2143,6 +2800,7 @@ mod tests {
             }),
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -2262,6 +2920,7 @@ mod tests {
             }),
             recording: None,
             ssh_algorithms: None,
+            allow_short_rsa_host_keys: false,
             ssh_compatibility_mode: false,
             ssh_profile: Default::default(),
             terminal_type: None,
@@ -2323,7 +2982,6 @@ impl NyaTermApp {
     }
 
     pub(in crate::features) fn refresh_connection_auth_catalog(&mut self, cx: &mut Context<Self>) {
-        self.refresh_connection_serial_ports();
         self.submit_store_request(
             0,
             store_request(StoreDomain::Security, |store| {
@@ -2349,15 +3007,6 @@ impl NyaTermApp {
             },
             cx,
         );
-    }
-
-    pub(in crate::features) fn refresh_connection_serial_ports(&mut self) {
-        let ports = self
-            .session
-            .manager()
-            .list_serial_ports()
-            .unwrap_or_default();
-        self.connection_state.replace_serial_ports(ports);
     }
 
     pub(in crate::features) fn serial_ports_in_use(&self) -> std::collections::HashSet<String> {
@@ -2421,8 +3070,12 @@ pub(in crate::features) enum ConnectionEditorToggle {
     AgentStoredKeys,
     SftpEnabled,
     SftpCompatibilityMode,
+    FtpAsciiMode,
     SshCompatibilityMode,
+    AllowShortRsaHostKeys,
     RawTcp,
+    /// Accept the page's certificate even when the platform does not trust it.
+    BrowserAllowInvalidCertificates,
     LocalEcho,
     LocalLineEdit,
     ForceCharacterAtATime,
@@ -2433,7 +3086,16 @@ pub(in crate::features) enum ConnectionEditorToggle {
     PostLogin,
     RdpUseNla,
     RdpAdministrativeSession,
+    RdpRedirectDrives,
+    RdpRedirectDriveLetter(char),
+    RdpCustomDriveToggled,
+    RdpRedirectPrinters,
+    RdpRedirectPorts,
+    RdpRedirectSmartcards,
+    RdpRedirectMicrophone,
+    RdpRedirectClipboard,
     RdpReconnect,
+    RdpGraphicsPipeline,
     RdpDisplayWallpaper,
     RdpDisplayThemes,
     RdpFontSmoothing,
@@ -2446,6 +3108,14 @@ pub(in crate::features) enum ConnectionEditorToggle {
     VncReconnect,
     VncShared,
     VncViewOnly,
+    SpiceRequireTls,
+    SpiceDynamicResolution,
+    SpiceFitWindow,
+    SpiceViewOnly,
+    SpiceAudio,
+    SpiceFileTransfer,
+    SpiceClipboardToGuest,
+    SpiceClipboardFromGuest,
     RecordingUseGlobal,
     RecordingAutoStart,
 }
@@ -2839,5 +3509,46 @@ mod account_edit_tests {
             build_saved_connection_from_editor(&deferred).unwrap().name,
             "Serial"
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_login_policy_tests {
+    use super::{
+        ConnectionEditorValidationError, build_saved_connection_from_editor,
+        connection_editor_from_saved,
+    };
+    use nyaterm_core::{ConnectionType, SavedConnection};
+
+    #[test]
+    fn ssh_and_mosh_editor_preserve_login_policy_across_auth_mode_changes() {
+        for kind in ["ssh", "mosh", "et"] {
+            let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+                "id":"agent-login", "name":"Agent login", "type":kind, "host":"example.test", "username":"test",
+                "auth":{"mode":"agent"},
+                "auth_agent_policy":{"mode":"allowlist","fingerprints":[format!("SHA256:{}", "A".repeat(43))]}
+            })).unwrap();
+            let mut editor = connection_editor_from_saved(connection, false);
+            let expected = editor.agent_auth_policy.clone();
+            for auth_mode in ["agent", "password", "agent"] {
+                editor.auth_mode = auth_mode.into();
+                let saved = build_saved_connection_from_editor(&editor).unwrap();
+                let ConnectionType::Ssh {
+                    auth_agent_policy, ..
+                } = saved.config.ssh_bootstrap_config()
+                else {
+                    panic!("SSH expected")
+                };
+                assert_eq!(auth_agent_policy, expected);
+            }
+            editor.agent_auth_policy =
+                nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy::Allowlist {
+                    fingerprints: Vec::new(),
+                };
+            assert!(matches!(
+                build_saved_connection_from_editor(&editor),
+                Err(ConnectionEditorValidationError::SshAgentAuthPolicy)
+            ));
+        }
     }
 }

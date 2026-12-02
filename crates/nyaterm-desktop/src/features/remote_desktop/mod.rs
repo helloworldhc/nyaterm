@@ -1,8 +1,10 @@
+mod fullscreen;
 mod input;
 mod keyboard_capture;
 #[cfg(windows)]
 mod native;
 mod runtime;
+mod spice_view;
 mod state;
 mod surface;
 mod view;
@@ -32,4 +34,5 @@ impl NyaTermApp {
     }
 }
 
+pub(in crate::features) use runtime::spice_error_message;
 pub(in crate::features) use state::RemoteDesktopFeatureState;

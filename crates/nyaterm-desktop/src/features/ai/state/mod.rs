@@ -5,6 +5,8 @@
 //! agent loop. They were seventy `ai_*` fields on `NyaTermApp`, which made it
 //! impossible to see which ones move together.
 
+mod acp;
+pub(in crate::features) mod attachments;
 pub(in crate::features) mod harness;
 mod presentation;
 mod providers;
@@ -69,6 +71,7 @@ pub(in crate::features) struct AiFeatureInit {
 
 /// Provider settings, model catalog editing and credential drafts.
 struct AiSettingsState {
+    agent_editor: super::agent_settings::AgentSettingsEditor,
     providers: ProviderSettingsView,
     config: AiSettings,
     model_draft: String,
@@ -105,6 +108,8 @@ pub(in crate::features) struct AiSettingsPersistenceCompletion {
 
 /// Composer, in-flight request and the visible transcript.
 struct AiChatState {
+    attachments: attachments::AttachmentState,
+    acp_approvals: Vec<nyaterm_agent_client::acp::permissions::AgentPermissionRequest>,
     native_task: Option<crate::ai_runtime::AiTask>,
     response_metadata: HashMap<String, nyaterm_core::ai::completion::AiResponseMetadata>,
     provider_session: Option<Arc<crate::http::ai::AiProviderSession>>,
@@ -155,6 +160,7 @@ impl AiChatState {
         Self {
             tx,
             rx: None,
+            acp_approvals: Vec::new(),
             native_task: None,
             response_metadata: HashMap::new(),
             provider_session: None,
@@ -164,6 +170,7 @@ impl AiChatState {
             session_id: format!("ai-session-{}", uuid()),
             run_mode,
             agent_kind,
+            attachments: Default::default(),
             prompt_draft: String::new(),
             target_session_ids: Vec::new(),
             mention_open: false,
@@ -273,6 +280,7 @@ pub(in crate::features) enum AiSettingsMutation {
 /// Panel chrome: status line, focus routing and the detected-error banner.
 struct AiPanelState {
     execution_menu_open: bool,
+    reasoning_menu_open: bool,
     /// Agent runtime restored when the composer switches from Ask back to
     /// Agent. Ask persists `Nyaterm` as the default kind, so this choice is
     /// remembered for the process lifetime only.
@@ -370,6 +378,7 @@ impl AiFeatureState {
         let last_agent_kind_seed = default_agent_kind.clone();
         Self {
             settings: AiSettingsState {
+                agent_editor: Default::default(),
                 providers: ProviderSettingsView::default(),
                 config: settings,
                 model_draft,
@@ -388,6 +397,7 @@ impl AiFeatureState {
                 pending_full_access: None,
             },
             chat: AiChatState {
+                acp_approvals: Vec::new(),
                 native_task: None,
                 response_metadata: HashMap::new(),
                 provider_session: None,
@@ -399,6 +409,7 @@ impl AiFeatureState {
                 session_id: chat_session_id,
                 run_mode: default_mode,
                 agent_kind: default_agent_kind,
+                attachments: Default::default(),
                 prompt_draft: String::new(),
                 target_session_ids: Vec::new(),
                 mention_open: false,
@@ -450,6 +461,7 @@ impl AiFeatureState {
             agent_management: AgentManagementState::new(),
             panel: AiPanelState {
                 execution_menu_open: false,
+                reasoning_menu_open: false,
                 last_agent_kind: last_agent_kind_seed,
                 status: "AI settings ready".to_string(),
                 focused_field: AiInputField::Model,
@@ -576,6 +588,9 @@ impl AiFeatureState {
         let chat = std::mem::replace(&mut self.chat, fresh);
         let agent = std::mem::replace(&mut self.agent, AiAgentState::fresh());
         let status = std::mem::replace(&mut self.panel.status, "AI assistant ready".to_string());
+        if !self.settings.config.record_history {
+            return;
+        }
         self.archived_sessions.insert(
             chat.session_id.clone(),
             (
@@ -687,11 +702,10 @@ impl AiFeatureState {
 
     pub(in crate::features) fn chat_run_mode(&self) -> AiMode {
         if self.chat.run_mode == AiMode::Agent
-            && match self.chat.agent_kind {
-                AiAgentKind::Codex => !self.settings.config.codex.enabled,
-                AiAgentKind::ClaudeCode => !self.settings.config.claude_code.enabled,
-                AiAgentKind::Nyaterm => false,
-            }
+            && !nyaterm_core::ai::external_agents::is_enabled(
+                &self.settings.config,
+                &self.chat.agent_kind,
+            )
         {
             return AiMode::Ask;
         }
@@ -709,12 +723,13 @@ impl AiFeatureState {
     /// The agent runtime to restore when switching from Ask to Agent, falling
     /// back to NyaTerm when the remembered external runtime was disabled.
     pub(in crate::features) fn last_agent_kind(&self) -> AiAgentKind {
-        match self.panel.last_agent_kind {
-            AiAgentKind::Codex if !self.settings.config.codex.enabled => AiAgentKind::Nyaterm,
-            AiAgentKind::ClaudeCode if !self.settings.config.claude_code.enabled => {
-                AiAgentKind::Nyaterm
-            }
-            ref kind => kind.clone(),
+        if nyaterm_core::ai::external_agents::is_enabled(
+            &self.settings.config,
+            &self.panel.last_agent_kind,
+        ) {
+            self.panel.last_agent_kind.clone()
+        } else {
+            AiAgentKind::Nyaterm
         }
     }
 
@@ -724,11 +739,7 @@ impl AiFeatureState {
         kind: AiAgentKind,
     ) -> bool {
         if mode == AiMode::Agent
-            && match kind {
-                AiAgentKind::Codex => !self.settings.config.codex.enabled,
-                AiAgentKind::ClaudeCode => !self.settings.config.claude_code.enabled,
-                AiAgentKind::Nyaterm => false,
-            }
+            && !nyaterm_core::ai::external_agents::is_enabled(&self.settings.config, &kind)
         {
             return false;
         }
@@ -751,7 +762,7 @@ impl AiFeatureState {
 
     pub(in crate::features) fn chat_request_prompt(&self) -> Option<String> {
         let prompt = self.chat.prompt_draft.trim();
-        if prompt.is_empty() {
+        if prompt.is_empty() && self.chat.attachments.items.is_empty() {
             return None;
         }
         Some(
@@ -889,6 +900,7 @@ impl AiFeatureState {
     }
 
     pub(in crate::features) fn begin_chat_job(&mut self) -> AiChatLaunch {
+        self.clear_acp_approvals();
         self.visible_scope_epoch.fetch_add(1, Ordering::AcqRel);
         self.chat.job_id = self.chat.job_id.wrapping_add(1).max(1);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -928,6 +940,7 @@ impl AiFeatureState {
         if mode == AiMode::Agent {
             self.agent.task_prompt = Some(request_prompt.clone());
             self.agent.conversation = vec![AiMessage {
+                attachments: Vec::new(),
                 id: format!("agent-user-{}", uuid()),
                 session_id: self.chat.session_id.clone(),
                 role: AiMessageRole::User,
@@ -966,9 +979,24 @@ impl AiFeatureState {
         };
         self.chat.command_cards.clear();
         let now = nyaterm_core::now_rfc3339();
-        let assistant_id = format!("assistant-{}", uuid());
+        let user_id = self
+            .chat
+            .attachments
+            .submitted
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| format!("user-{}", uuid()));
+        let assistant_id = if self.chat.attachments.submitted.is_some() {
+            format!("assistant-{user_id}")
+        } else {
+            format!("assistant-{}", uuid())
+        };
+        self.chat
+            .messages
+            .retain(|message| message.id != user_id && message.id != assistant_id);
         self.chat.messages.push(Arc::new(AiMessage {
-            id: format!("user-{}", uuid()),
+            attachments: self.chat.attachments.ready(),
+            id: user_id,
             session_id: self.chat.session_id.clone(),
             role: AiMessageRole::User,
             content: request_prompt,
@@ -977,6 +1005,7 @@ impl AiFeatureState {
             command_cards: Vec::new(),
         }));
         self.chat.messages.push(Arc::new(AiMessage {
+            attachments: Vec::new(),
             id: assistant_id.clone(),
             session_id: self.chat.session_id.clone(),
             role: AiMessageRole::Assistant,
@@ -998,6 +1027,25 @@ impl AiFeatureState {
         };
         self.chat.prepared_request = None;
         launch
+    }
+
+    pub(in crate::features) fn cancel_external_profile_runs(&mut self, id: &str) {
+        let visible = self.active_scope_key.clone();
+        let scopes = self.inactive_scopes.keys().cloned().collect::<Vec<_>>();
+        if nyaterm_core::ai::external_agents::profile_id(&self.chat.agent_kind) == Some(id)
+            && self.chat_or_agent_is_running()
+        {
+            self.cancel_chat_and_agent();
+        }
+        for scope in scopes {
+            self.switch_scope(&scope);
+            if nyaterm_core::ai::external_agents::profile_id(&self.chat.agent_kind) == Some(id)
+                && self.chat_or_agent_is_running()
+            {
+                self.cancel_chat_and_agent();
+            }
+        }
+        self.switch_scope(&visible);
     }
 
     pub(in crate::features) fn cancel_all_chats_and_agents(&mut self) {
@@ -1024,6 +1072,7 @@ impl AiFeatureState {
             cancel.store(true, Ordering::Relaxed);
         }
         self.chat.job_id = self.chat.job_id.wrapping_add(1).max(1);
+        self.clear_acp_approvals();
         self.chat.pending = false;
         self.chat.response_phase = AiResponsePhase::Ended;
         self.chat.cancel = None;
@@ -1197,11 +1246,15 @@ impl AiFeatureState {
         if job_id != self.chat.job_id || session_id != self.chat.session_id || !self.chat.pending {
             return None;
         }
+        self.clear_acp_approvals();
         self.chat.pending = false;
         self.chat.response_phase = AiResponsePhase::Ended;
         self.chat.cancel = None;
         match result {
             Ok(output) => {
+                if output.native_decision.is_none() {
+                    self.chat.attachments.complete();
+                }
                 if let Some(metadata) = &output.metadata {
                     let id = self
                         .chat
@@ -1213,6 +1266,7 @@ impl AiFeatureState {
                 let has_native_call = output.native_decision.is_some();
                 if output.mode == AiMode::Agent && !has_native_call {
                     self.agent.conversation.push(AiMessage {
+                        attachments: Vec::new(),
                         id: format!("agent-assistant-{}", uuid()),
                         session_id: self.chat.session_id.clone(),
                         role: AiMessageRole::Assistant,
@@ -1329,6 +1383,11 @@ impl AiFeatureState {
                 })
             }
             Err(error) => {
+                if self.chat.prompt_draft.is_empty()
+                    && let Some(submission) = &self.chat.attachments.submitted
+                {
+                    self.chat.prompt_draft = submission.draft.clone();
+                }
                 if let Some(native) = &mut self.agent.native {
                     native.run.status = nyaterm_core::ai::harness::AgentRunStatus::Failed;
                     native.cancellation.cancel();
@@ -1555,6 +1614,7 @@ impl AiFeatureState {
         }
         self.discovery.menu_open = false;
         self.panel.execution_menu_open = false;
+        self.panel.reasoning_menu_open = false;
         true
     }
 
@@ -1574,6 +1634,7 @@ impl AiFeatureState {
 
     pub(in crate::features) fn toggle_history(&mut self) -> bool {
         self.panel.execution_menu_open = false;
+        self.panel.reasoning_menu_open = false;
         self.history.open = !self.history.open;
         if self.history.open {
             self.discovery.menu_open = false;
@@ -1648,6 +1709,7 @@ impl AiFeatureState {
             Ok(messages) => {
                 if !self.restore_archived_session(&target_session_id) {
                     self.archive_current_session();
+                    self.chat.attachments = Default::default();
                 }
                 self.chat.session_id = target_session_id;
                 self.chat.messages = messages.into_iter().map(Arc::new).collect();
@@ -1694,6 +1756,7 @@ impl AiFeatureState {
                 self.release_ai_session(session_id);
                 if self.chat.session_id == session_id {
                     self.chat.messages.clear();
+                    self.chat.attachments = Default::default();
                     self.chat.command_cards.clear();
                     self.chat.streaming_assistant_id = None;
                     self.chat.response_phase = AiResponsePhase::Ended;
@@ -1732,12 +1795,14 @@ impl AiFeatureState {
                 self.archived_sessions.clear();
                 for state in self.inactive_scopes.values_mut() {
                     state.chat.messages.clear();
+                    state.chat.attachments = Default::default();
                     state.chat.command_cards.clear();
                     state.chat.session_id = format!("ai-session-{}", uuid());
                     state.agent = AiAgentState::fresh();
                 }
                 if self.chat.session_id == source_session_id {
                     self.chat.messages.clear();
+                    self.chat.attachments = Default::default();
                     self.chat.command_cards.clear();
                     self.chat.streaming_assistant_id = None;
                     self.chat.response_phase = AiResponsePhase::Ended;
@@ -1749,6 +1814,7 @@ impl AiFeatureState {
                     } else {
                         "Ask mode ready".to_string()
                     };
+                    self.agent = AiAgentState::fresh();
                 }
                 self.panel.status = "AI history cleared".to_string();
                 Some(true)
@@ -1822,6 +1888,7 @@ impl AiFeatureState {
             self.discovery.index = selected_index;
             self.history.open = false;
             self.panel.execution_menu_open = false;
+            self.panel.reasoning_menu_open = false;
         } else {
             self.discovery.query.clear();
             self.discovery.index = 0;
@@ -1973,6 +2040,7 @@ impl AiFeatureState {
         }
         let mut launch = self.begin_chat_job();
         self.agent.conversation.push(AiMessage {
+            attachments: Vec::new(),
             id: format!("agent-observation-{}", uuid()),
             session_id: state.ai_session_id.clone(),
             role: AiMessageRole::User,
@@ -1984,6 +2052,7 @@ impl AiFeatureState {
         launch.session_id = state.ai_session_id.clone();
         let assistant_id = format!("assistant-{}", uuid());
         self.chat.messages.push(Arc::new(AiMessage {
+            attachments: Vec::new(),
             id: assistant_id.clone(),
             session_id: state.ai_session_id.clone(),
             role: AiMessageRole::Assistant,
@@ -2149,6 +2218,17 @@ impl AiFeatureState {
         self.panel.status = "AI settings edited".to_string();
     }
 
+    pub(in crate::features) fn reasoning_menu_is_open(&self) -> bool {
+        self.panel.reasoning_menu_open
+    }
+
+    pub(in crate::features) fn toggle_reasoning_menu(&mut self) -> bool {
+        let open = !self.panel.reasoning_menu_open;
+        self.close_transient_menus();
+        self.panel.reasoning_menu_open = open;
+        open
+    }
+
     pub(in crate::features) fn panel_execution_menu_is_open(&self) -> bool {
         self.panel.execution_menu_open
     }
@@ -2186,6 +2266,7 @@ impl AiFeatureState {
     pub(in crate::features) fn toggle_execution_menu(&mut self) -> bool {
         self.history.open = false;
         self.history.query.clear();
+        self.panel.reasoning_menu_open = false;
         self.panel.execution_menu_open = !self.panel.execution_menu_open;
         if self.panel.execution_menu_open {
             self.discovery.menu_open = false;
@@ -2233,10 +2314,14 @@ impl AiFeatureState {
         self.history.open = false;
         self.discovery.menu_open = false;
         self.panel.execution_menu_open = false;
+        self.panel.reasoning_menu_open = false;
     }
 
     pub(in crate::features) fn transient_menus_are_open(&self) -> bool {
-        self.history.open || self.discovery.menu_open || self.panel.execution_menu_open
+        self.history.open
+            || self.discovery.menu_open
+            || self.panel.execution_menu_open
+            || self.panel.reasoning_menu_open
     }
 }
 
@@ -2329,8 +2414,13 @@ impl AiFeatureState {
         self.agent_management.set_error(error);
     }
 
-    pub(in crate::features) fn submit_agent_command(&mut self, command: AgentCommand) -> bool {
-        self.agent_management.submit(command)
+    pub(in crate::features) fn submit_agent_command(
+        &mut self,
+        command: AgentCommand,
+        store: nyaterm_store::StoreBlockingClient,
+        executor: gpui::BackgroundExecutor,
+    ) -> bool {
+        self.agent_management.submit(command, store, executor)
     }
 
     pub(in crate::features) fn take_agent_events(
@@ -2359,6 +2449,7 @@ impl AiFeatureState {
         self.visible_scope_epoch.fetch_add(1, Ordering::AcqRel);
         self.archive_current_session();
         self.chat.prompt_draft.clear();
+        self.chat.attachments = Default::default();
         self.chat.target_session_ids.clear();
 
         self.chat.quoted_text = None;
@@ -2398,6 +2489,7 @@ impl AiFeatureState {
 
         self.panel.detected_error = None;
         self.panel.execution_menu_open = false;
+        self.panel.reasoning_menu_open = false;
         self.panel.status = "new AI chat".to_string();
     }
 }

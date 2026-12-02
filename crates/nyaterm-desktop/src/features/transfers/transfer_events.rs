@@ -263,12 +263,51 @@ impl NyaTermApp {
                             // One transaction, one notify, however many events it took.
                             #[cfg(test)]
                             this.transfer.note_ui_batch(batch.len());
+                            let progress_only = batch
+                                .iter()
+                                .all(|event| matches!(event.event, TransferJobEvent::Progress(_)));
+                            let progress_ids = if progress_only {
+                                batch
+                                    .iter()
+                                    .map(|event| event.id.clone())
+                                    .collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
+                            };
                             let mut dirty = false;
                             for event in batch {
                                 dirty |= this.apply_transfer_event(event, window, cx);
                             }
-                            this.reconcile_bulk_transfer_jobs();
-                            if dirty {
+                            if !progress_only {
+                                this.reconcile_bulk_transfer_jobs();
+                            }
+                            let workspaces = this.file_manager.all_workspaces().collect::<Vec<_>>();
+                            if progress_only {
+                                let rows = progress_ids
+                                    .iter()
+                                    .filter_map(|id| {
+                                        this.transfer.transfer_job(id).map(|job| {
+                                            (
+                                                job.row_snapshot(),
+                                                this.transfer.file_operation(id).cloned(),
+                                            )
+                                        })
+                                    })
+                                    .collect::<Vec<_>>();
+                                if dirty {
+                                    this.transfer_panel.update(cx, |panel, cx| {
+                                        panel.update_queue_progress(
+                                            rows.iter().map(|(row, _)| row.clone()).collect(),
+                                            cx,
+                                        )
+                                    });
+                                }
+                                for workspace in workspaces {
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace.update_queue_progress(&rows, cx)
+                                    });
+                                }
+                            } else if dirty {
                                 // Only the transfers panel. An app-wide notify here would
                                 // repaint the whole shell twenty times a second for a
                                 // progress bar, which is the pump this batching exists to
@@ -276,6 +315,10 @@ impl NyaTermApp {
                                 // else. Events that change something outside the panel
                                 // still notify the app from their own handlers.
                                 this.flush_transfer_panel_snapshot(cx);
+                                for workspace in workspaces {
+                                    workspace
+                                        .update(cx, |workspace, cx| workspace.invalidate_queue(cx));
+                                }
                             }
                         })
                     })
@@ -296,6 +339,32 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Progress never changes queue membership or admission. Apply it in place
+        // so a byte-count update cannot shift the entire historical job vector.
+        if let TransferJobEvent::Progress(progress) = &event.event
+            && (self.transfer.file_operation(&event.id).is_some()
+                || self
+                    .transfer
+                    .transfer_job(&event.id)
+                    .is_some_and(|job| job.is_user_transfer()))
+        {
+            let file_operation = self.transfer.file_operation(&event.id).is_some();
+            let active_session = self.session.active_id_owned();
+            let Some(job) = self.transfer.transfer_job_mut(&event.id) else {
+                return false;
+            };
+            if job.status == TransferJobStatus::Running {
+                job.detail = format_transfer_progress(progress);
+            }
+            if file_operation {
+                job.speed
+                    .record(progress.bytes_transferred, std::time::Instant::now());
+                job.progress = Some(progress.clone());
+            } else {
+                job.update_progress(progress.clone());
+            }
+            return file_operation || job.session_id.as_deref() == active_session.as_deref();
+        }
         if let TransferJobEvent::FileRefreshFailed(error) = &event.event {
             if crate::features::android::labels::file_error_code(error) != "Cancelled" {
                 let message = t!(
@@ -388,11 +457,15 @@ impl NyaTermApp {
         };
         let uploaded_directory = if let Some(parent_path) = upload_parent {
             let endpoint = match self.transfer.promised_download_source(&event.id) {
+                Some(nyaterm_files::file_browser::WeakFileBrowserService::Mtp(_)) => None,
                 Some(nyaterm_files::file_browser::WeakFileBrowserService::Adb(service)) => self
                     .android
                     .key_for_file_service(&service)
                     .map(crate::features::file_manager::PaneEndpoint::Adb),
-                Some(nyaterm_files::file_browser::WeakFileBrowserService::Remote(_)) => self
+                Some(
+                    nyaterm_files::file_browser::WeakFileBrowserService::Remote(_)
+                    | nyaterm_files::file_browser::WeakFileBrowserService::Ftp(_),
+                ) => self
                     .transfer
                     .transfer_job(&event.id)
                     .and_then(|job| job.session_id.clone())
@@ -492,7 +565,10 @@ impl NyaTermApp {
                                 job.summary = Some(summary.clone());
                             }
                             if let TransferJobOutput::Sent {
-                                bytes, target_path, ..
+                                bytes,
+                                target_path,
+                                retained_backups,
+                                ..
                             } = output
                             {
                                 let local_target = self.transfer.file_operation(&event.id).is_some_and(|operation| {
@@ -507,6 +583,7 @@ impl NyaTermApp {
                                 }
                                 job.summary =
                                     Some(nyaterm_files::sftp_transfer_types::SftpTransferSummary {
+                                        retained_backups,
                                         local_path: if local_target {
                                             std::path::PathBuf::from(&target_path)
                                         } else {
@@ -543,6 +620,9 @@ impl NyaTermApp {
                 _ => {}
             }
             if finished {
+                if append_retained_backup_warning(&mut job) {
+                    self.shell.set_status(job.detail.clone());
+                }
                 self.transfer.settle_cut_job(
                     &event.id,
                     job.status == TransferJobStatus::Completed
@@ -648,6 +728,7 @@ impl NyaTermApp {
                             !self.transfer.tree_paths_equal(
                                 backend,
                                 &RemoteFilePath {
+                                    mtp_object: None,
                                     display_path: snapshot.browser_path.clone(),
                                     raw_path_token: snapshot.browser_raw_path_token.clone(),
                                 },
@@ -690,6 +771,7 @@ impl NyaTermApp {
                 snapshot
             });
         let mut external_sync_to_start: Option<ExternalEditorSyncStart> = None;
+        let mut external_target_to_store = None;
         let mut external_watch_to_start: Option<ExternalEditorWatchStart> = None;
         let mut external_sync_prompt_to_open: Option<String> = None;
         let mut zmodem_upload_after_probe: Option<(String, Vec<PathBuf>, bool)> = None;
@@ -750,7 +832,8 @@ impl NyaTermApp {
         }
         let cleanup_internal_job = event_finished
             && !job.is_user_transfer()
-            && (!matches!(&job.kind, TransferJobKind::OpenExternal { .. }) || event_failed);
+            && (!matches!(&job.kind, TransferJobKind::OpenExternal { .. })
+                || (event_failed && self.transfer.external_edit_target(&event_id).is_none()));
         match event.event {
             TransferJobEvent::DragExportOpened { .. } => {
                 unreachable!()
@@ -777,7 +860,8 @@ impl NyaTermApp {
             } => {
                 job.detail = format!("External edit changed {}", local_path.display());
                 let watch_key = format!("{remote_path}\n{}", local_path.display());
-                if self.transfer.external_sync_always_uploads(&watch_key)
+                if (self.settings.summary().transfer_external_editor_auto_upload
+                    || self.transfer.external_sync_always_uploads(&watch_key))
                     && !job_session_id
                         .as_deref()
                         .is_some_and(|id| self.file_sudo_status(id).is_busy())
@@ -1054,6 +1138,7 @@ impl NyaTermApp {
             }
             TransferJobEvent::Finished(Ok(TransferJobOutput::Deleted)) => {}
             TransferJobEvent::Finished(Ok(TransferJobOutput::Sent {
+                retained_backups,
                 source_path,
                 source_parent_path,
                 source_entries,
@@ -1076,6 +1161,7 @@ impl NyaTermApp {
                 };
                 job.entries.clear();
                 job.summary = Some(nyaterm_files::sftp_transfer_types::SftpTransferSummary {
+                    retained_backups,
                     remote_path: target_path.clone(),
                     local_path: job
                         .progress
@@ -1195,6 +1281,7 @@ impl NyaTermApp {
                             .find(|entry| entry.path == remote_path)
                             .cloned()
                             .unwrap_or_else(|| SftpFileEntry {
+                                mtp_object: None,
                                 name: remote_path
                                     .rsplit('/')
                                     .next()
@@ -1326,7 +1413,7 @@ impl NyaTermApp {
                 job.progress = None;
                 job.control = None;
                 self.transfer
-                    .complete_editor_load_tab(&tab_id, generation, file);
+                    .complete_encoded_editor_load_tab(&tab_id, generation, file);
                 self.transfer.browser.status = format!("opened text file {remote_path}");
                 self.shell
                     .set_status(format!("remote text file opened: {remote_path}"));
@@ -1336,6 +1423,7 @@ impl NyaTermApp {
                 remote_path,
                 generation,
                 content,
+                format,
             })) => {
                 job.status = TransferJobStatus::Completed;
                 job.detail = format!("Previewed {remote_path}");
@@ -1345,7 +1433,7 @@ impl NyaTermApp {
                 // Generation guard inside: a result for a superseded generation
                 // (the user refreshed or closed the tab) is dropped.
                 self.transfer
-                    .complete_preview_tab(&tab_id, generation, content);
+                    .complete_encoded_preview_tab(&tab_id, generation, content, format);
                 self.transfer.browser.status = format!("previewed {remote_path}");
                 self.shell
                     .set_status(format!("remote file preview ready: {remote_path}"));
@@ -1446,6 +1534,7 @@ impl NyaTermApp {
                     format!("text editor save finished for {remote_path}");
             }
             TransferJobEvent::Finished(Ok(TransferJobOutput::ExternalOpened {
+                target,
                 remote_path,
                 raw_path_token,
                 local_path,
@@ -1467,6 +1556,9 @@ impl NyaTermApp {
                     "remote file opened externally: {}",
                     local_path.display()
                 ));
+                if let Some(target) = target {
+                    external_target_to_store = Some((job.id.clone(), target));
+                }
                 external_watch_to_start = Some((
                     job_session_id.clone(),
                     job.id.clone(),
@@ -1475,6 +1567,27 @@ impl NyaTermApp {
                     local_path,
                     baseline,
                 ));
+            }
+            TransferJobEvent::Finished(Ok(TransferJobOutput::ExternalConflict {
+                remote_path,
+                raw_path_token,
+                local_path,
+            })) => {
+                job.status = TransferJobStatus::Failed;
+                job.detail = rust_i18n::t!("fileTransfer.externalConflict").into_owned();
+                job.control = None;
+                let prompt_id = job.id.clone();
+                self.transfer.insert_external_sync_prompt(
+                    prompt_id.clone(),
+                    TransferExternalSyncPromptState {
+                        session_id: job_session_id.clone(),
+                        job_id: prompt_id.clone(),
+                        remote_path,
+                        raw_path_token,
+                        local_path,
+                    },
+                );
+                external_sync_prompt_to_open = Some(prompt_id);
             }
             TransferJobEvent::Finished(Ok(TransferJobOutput::Summary(summary))) => {
                 job.status = if summary.skipped {
@@ -1698,7 +1811,39 @@ impl NyaTermApp {
             }
         }
         if event_finished {
+            let pending = self.transfer.finish_external_upload(&event_id);
+            if let TransferJobKind::OpenExternal {
+                remote_path,
+                local_path: Some(local_path),
+            } = &job.kind
+                && self.transfer.external_edit_target(&event_id).is_some()
+            {
+                if pending && job.status == TransferJobStatus::Completed {
+                    external_sync_to_start = Some((
+                        job_session_id.clone(),
+                        event_id.clone(),
+                        remote_path.clone(),
+                        None,
+                        local_path.clone(),
+                    ));
+                } else if event_failed && job.status == TransferJobStatus::Failed {
+                    self.transfer.insert_external_sync_prompt(
+                        event_id.clone(),
+                        TransferExternalSyncPromptState {
+                            session_id: job_session_id.clone(),
+                            job_id: event_id.clone(),
+                            remote_path: remote_path.clone(),
+                            raw_path_token: None,
+                            local_path: local_path.clone(),
+                        },
+                    );
+                    external_sync_prompt_to_open = Some(event_id.clone());
+                }
+            }
             job.speed.reset();
+            if append_retained_backup_warning(&mut job) {
+                self.shell.set_status(job.detail.clone());
+            }
         }
         if !cleanup_internal_job {
             self.transfer
@@ -1731,6 +1876,9 @@ impl NyaTermApp {
                 local_path,
             );
         }
+        if let Some((id, target)) = external_target_to_store {
+            self.transfer.register_external_edit_target(id, target);
+        }
         if let Some((session_id, job_id, remote_path, raw_path_token, local_path, baseline)) =
             external_watch_to_start
             && session_id
@@ -1755,6 +1903,13 @@ impl NyaTermApp {
             && self.session.active_id() == job_session_id.as_deref()
         {
             self.open_transfer_default(entry, window, cx);
+        }
+        if self.transfer.browser_view().path_editing
+            && !self.transfer.browser_view().home_dir_pending
+            && self.transfer.browser_view().completion.presentation.status
+                == nyaterm_file_browser_gpui::completion::CompletionStatus::WaitingHome
+        {
+            self.refresh_transfer_path_completion(cx);
         }
         if browser_listing_completed
             && let Some(session_id) = job_session_id.as_deref()
@@ -1803,6 +1958,14 @@ impl NyaTermApp {
             self.open_transfer_external_sync_window(prompt_id, cx);
         }
         if event_finished {
+            if let Some(session_id) = job_session_id.as_deref()
+                && self
+                    .ftp
+                    .service(session_id)
+                    .is_some_and(|service| !service.is_available())
+            {
+                self.mark_session_disconnected(session_id, cx);
+            }
             if editor_event {
                 cx.notify();
             }
@@ -1811,6 +1974,21 @@ impl NyaTermApp {
         }
         dirty
     }
+}
+
+fn append_retained_backup_warning(job: &mut crate::models::TransferJobState) -> bool {
+    let Some(summary) = &job.summary else {
+        return false;
+    };
+    if summary.retained_backups.is_empty() {
+        return false;
+    }
+    let warning = t!(
+        "ftpErrors.backupRetained",
+        backup = summary.retained_backups.join(" · ")
+    );
+    job.detail = format!("{} — {warning}", job.detail);
+    true
 }
 
 fn transfer_event_paths_match(left: &str, right: &str) -> bool {
@@ -1895,6 +2073,56 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn external_conflict_keeps_the_job_and_requires_a_new_upload_decision() {
+        let test_dir = TestConfigDir::new("nyaterm-external-conflict");
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let (app, vcx) = hosted(&mut cx, test_dir.path());
+        let local = test_dir.path().join("document.bin");
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut job = running_job("external-conflict");
+                job.session_id = Some("closed-source".into());
+                job.kind = TransferJobKind::OpenExternal {
+                    remote_path: "/document.bin".into(),
+                    local_path: Some(local.clone()),
+                };
+                app.transfer.enqueue_transfer_job(job);
+                assert!(app.transfer.begin_external_upload("external-conflict"));
+                assert!(!app.transfer.begin_external_upload("external-conflict"));
+                app.apply_transfer_event(
+                    TransferJobResult {
+                        id: "external-conflict".into(),
+                        event: TransferJobEvent::Finished(Ok(
+                            TransferJobOutput::ExternalConflict {
+                                remote_path: "/document.bin".into(),
+                                raw_path_token: Some("frozen-path".into()),
+                                local_path: local.clone(),
+                            },
+                        )),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    app.transfer
+                        .transfer_job("external-conflict")
+                        .unwrap()
+                        .status,
+                    TransferJobStatus::Failed
+                );
+                let prompt = app
+                    .transfer
+                    .external_sync_prompt("external-conflict")
+                    .unwrap();
+                assert_eq!(prompt.local_path, local);
+                assert_eq!(prompt.raw_path_token.as_deref(), Some("frozen-path"));
+                assert!(!app.transfer.finish_external_upload("external-conflict"));
+            });
+        });
+    }
+
+    #[test]
     fn external_workspace_path_is_unknown_until_prepared_and_finished_path_is_authoritative() {
         let test_dir = TestConfigDir::new("nyaterm-external-prepared-path");
         let mut cx = TestAppContext::single();
@@ -1940,6 +2168,7 @@ mod tests {
                 app.apply_transfer_event(TransferJobResult {
                     id: "external".into(),
                     event: TransferJobEvent::Finished(Ok(TransferJobOutput::ExternalOpened {
+                        target: None,
                         remote_path: "/remote/example.txt".into(),
                         raw_path_token: None,
                         local_path: opened.clone(),
@@ -2005,6 +2234,7 @@ mod tests {
                     TransferJobResult {
                         id: "external-watch".into(),
                         event: TransferJobEvent::Finished(Ok(TransferJobOutput::ExternalOpened {
+                            target: None,
                             remote_path: "/remote/example.txt".into(),
                             raw_path_token: Some("opaque-remote-path".into()),
                             local_path: path.clone(),
@@ -2065,6 +2295,7 @@ mod tests {
                 id: "upload".into(),
                 event: TransferJobEvent::Finished(Ok(TransferJobOutput::Summary(
                     SftpTransferSummary {
+                        retained_backups: Vec::new(),
                         remote_path: "/remote/upload".into(),
                         local_path: PathBuf::from("/local/upload"),
                         bytes: 3,
@@ -2100,6 +2331,43 @@ mod tests {
     }
 
     #[test]
+    fn saved_transfer_with_retained_backup_stays_completed_and_shows_the_backup() {
+        let test_dir = TestConfigDir::new("nyaterm-transfer-backup-warning");
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let (app, vcx) = hosted(&mut cx, test_dir.path());
+        let sender = vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.transfer.enqueue_transfer_job(running_job("saved"));
+                app.start_transfer_event_drain(cx);
+                app.transfer.transfer_event_sender()
+            })
+        });
+        vcx.run_until_parked();
+        sender
+            .unbounded_send(TransferJobResult {
+                id: "saved".into(),
+                event: TransferJobEvent::Finished(Ok(TransferJobOutput::Summary(
+                    SftpTransferSummary {
+                        retained_backups: vec!["/remote/old-backup".into()],
+                        remote_path: "/remote/file".into(),
+                        local_path: PathBuf::new(),
+                        bytes: 3,
+                        skipped: false,
+                    },
+                ))),
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app = app.read(cx);
+            let job = app.transfer.transfer_job("saved").unwrap();
+            assert_eq!(job.status, TransferJobStatus::Completed);
+            assert!(job.detail.contains("/remote/old-backup"));
+        });
+    }
+
+    #[test]
     fn skipped_job_does_not_cancel_other_batch_jobs() {
         let test_dir = TestConfigDir::new("nyaterm-transfer-batch-skip");
         let mut cx = TestAppContext::single();
@@ -2121,6 +2389,7 @@ mod tests {
                     id: id.to_string(),
                     event: TransferJobEvent::Finished(Ok(TransferJobOutput::Summary(
                         SftpTransferSummary {
+                            retained_backups: Vec::new(),
                             remote_path: format!("/remote/{id}"),
                             local_path: PathBuf::from(id),
                             bytes: 0,
@@ -2200,6 +2469,7 @@ mod tests {
 
     fn browser_entry(name: &str) -> nyaterm_files::sftp::SftpFileEntry {
         nyaterm_files::sftp::SftpFileEntry {
+            mtp_object: None,
             name: name.to_string(),
             path: format!("/remote/{name}"),
             file_type: nyaterm_files::sftp::SftpFileType::File,
@@ -2278,6 +2548,7 @@ mod tests {
                         id: "adb-upload".into(),
                         event: TransferJobEvent::FileFinished(Ok(TransferJobOutput::Uploaded {
                             summary: nyaterm_files::sftp_transfer_types::SftpTransferSummary {
+                                retained_backups: Vec::new(),
                                 remote_path: "/device/new-file".into(),
                                 local_path: root.path().join("input"),
                                 bytes: 3,
@@ -2829,6 +3100,7 @@ mod tests {
                 id: "completed".to_string(),
                 event: TransferJobEvent::Finished(Ok(TransferJobOutput::Summary(
                     SftpTransferSummary {
+                        retained_backups: Vec::new(),
                         remote_path: "/remote/completed".to_string(),
                         local_path: PathBuf::from("/local/completed"),
                         bytes: 1,
@@ -2912,6 +3184,7 @@ mod tests {
             },
             &TransferJobEvent::Finished(Ok(TransferJobOutput::Uploaded {
                 summary: nyaterm_files::sftp_transfer_types::SftpTransferSummary {
+                    retained_backups: Vec::new(),
                     remote_path: "/tmp/file".to_string(),
                     local_path: PathBuf::from("/tmp/file"),
                     bytes: 2,

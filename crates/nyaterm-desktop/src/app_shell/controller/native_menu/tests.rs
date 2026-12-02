@@ -124,6 +124,7 @@ fn native_menu_contains_every_window_menu_command_and_existing_extra_commands() 
         TitleMenuCommand::TerminalPaste,
         TitleMenuCommand::TerminalFind,
         TitleMenuCommand::TerminalSelectAll,
+        TitleMenuCommand::TerminalLocalMode,
     ] {
         native_item(&menus, &command);
     }
@@ -189,6 +190,8 @@ fn secondary_windows_disable_workspace_commands_and_keep_application_commands_av
         TitleMenuCommand::TerminalPaste,
         TitleMenuCommand::RefitTerminals,
         TitleMenuCommand::TogglePadding,
+        TitleMenuCommand::ToggleWrapMarkers,
+        TitleMenuCommand::ToggleCommandBlocks,
     ] {
         assert!(native_item(&menus, &command).is_disabled());
     }
@@ -215,6 +218,8 @@ fn locked_and_unready_menu_projections_reject_business_commands() {
         TitleMenuCommand::NewWindow,
         TitleMenuCommand::ImportConfig,
         TitleMenuCommand::ToggleBroadcast,
+        TitleMenuCommand::ToggleWrapMarkers,
+        TitleMenuCommand::ToggleCommandBlocks,
     ] {
         assert!(!snapshot.command_enabled(&command));
     }
@@ -235,6 +240,7 @@ fn locked_and_unready_menu_projections_reject_business_commands() {
         "locked Edit entries must not reach Cocoa's responder selectors"
     );
     assert!(native_item(&menus, &TitleMenuCommand::NewSession).is_disabled());
+    assert!(native_item(&menus, &TitleMenuCommand::ToggleWrapMarkers).is_disabled());
     assert!(!native_item(&menus, &TitleMenuCommand::About).is_disabled());
     snapshot.ready = false;
     assert!(!snapshot.command_enabled(&TitleMenuCommand::About));
@@ -338,7 +344,7 @@ fn checks_follow_current_state_and_disabled_commands_are_revalidated() {
 
 #[test]
 fn all_supported_locales_translate_native_system_menu_labels() {
-    for locale in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr"] {
+    for locale in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"] {
         for key in [
             "menu.services",
             "menu.hide",

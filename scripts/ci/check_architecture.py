@@ -72,6 +72,16 @@ def check_budget(
     return errors
 
 
+PRESENTATION_DEPENDENCIES = {
+    "nyaterm-remote-monitor-gpui": {"nyaterm-remote-ops"},
+    "nyaterm-file-browser-gpui": {"nyaterm-files", "nyaterm-preview"},
+    "nyaterm-ai-gpui": {"nyaterm-mcp-protocol"},
+    "nyaterm-notes-gpui": set(),
+    "nyaterm-connections-gpui": set(),
+}
+PRESENTATION_BASE = {"nyaterm-core", "nyaterm-ui", "nyaterm-i18n"}
+
+
 def dependency_errors() -> list[str]:
     errors: list[str] = []
     dependency = re.compile(r"(?m)^\s*(gpui|gpui_platform|gpui-kit)\s*=")
@@ -87,6 +97,8 @@ def dependency_errors() -> list[str]:
         "nyaterm-i18n",
         "nyaterm-completion-runtime",
         "nyaterm-android",
+        "nyaterm-x11",
+        "nyaterm-mosh", "nyaterm-et",
         "nyaterm-transport",
         "nyaterm-files",
         "nyaterm-recording",
@@ -111,9 +123,14 @@ def dependency_errors() -> list[str]:
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     workspace_dependencies = workspace["workspace"]["dependencies"]
     for crate, forbidden in (
+        ("nyaterm-mosh", set()),
+        ("nyaterm-et", set()),
+        ("nyaterm-executor", set()),
         ("nyaterm-i18n", set()),
         ("nyaterm-completion-runtime", set()),
         ("nyaterm-android", set()),
+        ("nyaterm-x11", set()),
+        ("nyaterm-browser", set()),
         ("nyaterm-ai-client", set()),
         ("nyaterm-agent-client", set()),
         ("nyaterm-mcp-host", set()),
@@ -148,9 +165,12 @@ def dependency_errors() -> list[str]:
                 and package != "nyaterm-core"
             )
             wrong_adapter_direction = (
-                crate in {"nyaterm-completion-runtime", "nyaterm-android", "nyaterm-agent-client", "nyaterm-ai-client", "nyaterm-cloud-storage", "nyaterm-updater", "nyaterm-preview", "nyaterm-translation-client"}
+                crate in {"nyaterm-completion-runtime", "nyaterm-android", "nyaterm-x11", "nyaterm-browser", "nyaterm-agent-client", "nyaterm-ai-client", "nyaterm-cloud-storage", "nyaterm-updater", "nyaterm-preview", "nyaterm-translation-client"}
                 and package.startswith("nyaterm-")
                 and package != "nyaterm-core"
+                # Shared Android/X11/Browser wire contracts live in the independent
+                # helper repository, not in this application's workspace.
+                and not (crate in {"nyaterm-android", "nyaterm-x11", "nyaterm-browser"} and package == "nyaterm-native-protocol")
             )
             wrong_mcp_direction = (
                 crate == "nyaterm-mcp-host"
@@ -162,9 +182,17 @@ def dependency_errors() -> list[str]:
                 and package.startswith("nyaterm-")
                 and package not in {"nyaterm-core", "nyaterm-terminal", "nyaterm-transport", "nyaterm-recording"}
             )
-            wrong_i18n_direction = crate == "nyaterm-i18n" and package.startswith("nyaterm-")
-            if wrong_i18n_direction or wrong_terminal_runtime_direction or wrong_mcp_direction or wrong_sync_direction or wrong_adapter_direction or package in forbidden or package == "gpui" or package.startswith("gpui-"):
+            wrong_leaf_direction = crate in {"nyaterm-i18n", "nyaterm-executor", "nyaterm-mosh", "nyaterm-et"} and package.startswith("nyaterm-")
+            if wrong_leaf_direction or wrong_terminal_runtime_direction or wrong_mcp_direction or wrong_sync_direction or wrong_adapter_direction or package in forbidden or package == "gpui" or package.startswith("gpui-"):
                 errors.append(f"crate_boundary: {crate} must not depend on {package}")
+    host_tools = tomllib.loads(
+        (ROOT / "crates/nyaterm-host-tools-gpui/Cargo.toml").read_text(encoding="utf-8")
+    )
+    for package in dependency_packages(host_tools, workspace_dependencies):
+        if (package.startswith("nyaterm-") and package not in {
+            "nyaterm-core", "nyaterm-executor", "nyaterm-i18n", "nyaterm-remote-ops", "nyaterm-ui"
+        }) or (package.startswith("gpui-") and package != "gpui-platform"):
+            errors.append(f"crate_boundary: nyaterm-host-tools-gpui must not depend on {package}")
     terminal_presentation = tomllib.loads(
         (ROOT / "crates/nyaterm-terminal-gpui/Cargo.toml").read_text(encoding="utf-8")
     )
@@ -173,6 +201,16 @@ def dependency_errors() -> list[str]:
             "nyaterm-core", "nyaterm-terminal", "nyaterm-ui"
         }:
             errors.append(f"crate_boundary: nyaterm-terminal-gpui must not depend on {package}")
+    for crate, extra in PRESENTATION_DEPENDENCIES.items():
+        manifest = ROOT / "crates" / crate / "Cargo.toml"
+        if not manifest.exists():
+            continue
+        document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        for package in dependency_packages(document, workspace_dependencies):
+            if (package.startswith("nyaterm-") and package not in PRESENTATION_BASE | extra) or (
+                package.startswith("gpui-") and package != "gpui-platform"
+            ):
+                errors.append(f"crate_boundary: {crate} must not depend on {package}")
     for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
         crate = manifest.parent.name
         if crate.endswith("-helper"):

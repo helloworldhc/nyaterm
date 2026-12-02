@@ -5,7 +5,7 @@ use rust_i18n::t;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, SharedString, Window, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, rgb,
 };
 use nyaterm_ui::{NYA_FORM_CONTROL_HEIGHT_PX, NyaSelectOption};
 
@@ -44,26 +44,21 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_6()
             .child(appearance_form_section_with_action(
                 palette,
                 t!("themeDesigner.sectionTitle"),
-                t!("themeDesigner.sectionDesc"),
+                None,
                 manage_themes,
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .child(appearance_settings_field(
-                        palette,
-                        t!("settings.theme"),
-                        None,
-                        self.appearance_theme_select(false, cx),
-                    ))
+                    .gap_0()
+                    .child(self.appearance_theme_settings(cx))
                     .child(appearance_settings_field(
                         palette,
                         t!("settings.terminalTheme"),
-                        Some(SharedString::from(t!("settings.terminalThemeDesc"))),
+                        None,
                         self.appearance_theme_select(true, cx),
                     ))
                     .child(appearance_settings_field(
@@ -189,12 +184,12 @@ impl SettingsPanel {
             .child(self.appearance_font_stack_settings_section(true, cx))
             .child(settings_form_section(
                 palette,
-                None,
+                Some(t!("settings.cursorSettings")),
                 None,
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_0()
                     .child(appearance_settings_field(
                         palette,
                         t!("settings.cursorStyle"),
@@ -319,7 +314,7 @@ impl SettingsPanel {
             ));
         }
 
-        appearance_form_section_with_action(palette, title, desc, add_action, content)
+        appearance_form_section_with_action(palette, title, Some(desc.into()), add_action, content)
     }
 
     fn appearance_font_stack_rows(
@@ -526,7 +521,7 @@ impl SettingsPanel {
             .resolve_font_stack(&families, terminal, platform_default)
     }
 
-    fn appearance_theme_select(
+    pub(super) fn appearance_theme_select(
         &mut self,
         terminal: bool,
         cx: &mut Context<Self>,
@@ -679,50 +674,17 @@ type AppearanceClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + '
 fn appearance_form_section_with_action(
     palette: ThemePalette,
     title: impl Into<SharedString>,
-    desc: impl Into<SharedString>,
+    desc: Option<SharedString>,
     action: impl IntoElement,
     content: impl IntoElement,
 ) -> impl IntoElement {
-    let title: SharedString = title.into();
-    let desc: SharedString = desc.into();
-    div()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgba((palette.border << 8) | 0xb3))
-        .bg(rgba((palette.surface << 8) | 0x99))
-        .overflow_hidden()
-        .child(
-            div()
-                .px_4()
-                .py_4()
-                .border_b_1()
-                .border_color(rgba((palette.surface_elevated << 8) | 0x99))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(rgb(palette.text))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .mt_1()
-                                .text_size(px(12.))
-                                .text_color(rgb(palette.text_dimmed))
-                                .child(desc),
-                        ),
-                )
-                .child(action),
-        )
-        .child(div().px_4().py_4().child(content))
+    nyaterm_ui::presentation::forms::appearance_form_section_with_action_body(
+        palette,
+        title.into(),
+        desc,
+        action.into_any_element(),
+        content.into_any_element(),
+    )
 }
 
 fn appearance_settings_field(
@@ -731,26 +693,12 @@ fn appearance_settings_field(
     desc: Option<SharedString>,
     control: impl IntoElement,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight(500.))
-                .text_color(rgb(palette.text))
-                .child(label.into()),
-        )
-        .when_some(desc, |this, desc| {
-            this.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.text_dimmed))
-                    .child(desc),
-            )
-        })
-        .child(div().w_full().max_w(px(576.)).child(control))
+    nyaterm_ui::presentation::forms::appearance_settings_field_body(
+        palette,
+        label.into(),
+        desc,
+        control.into_any_element(),
+    )
 }
 
 fn appearance_icon_text_button(

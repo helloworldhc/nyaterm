@@ -23,32 +23,30 @@ impl SettingsPanel {
             .existing_text_input_box("settings.transfer.default-permissions", false)
             .into_any_element();
 
-        div().flex().flex_col().gap_3().child(settings_form_section(
+        div().flex().flex_col().gap_6().child(settings_form_section(
             palette,
-            None,
+            Some(t!("settings.transferPerformance")),
             None,
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_0()
                 .child(settings_form_row(
                     palette,
                     t!("settings.downloadConcurrentTasks"),
-                    Some(SharedString::from(t!(
-                        "settings.downloadConcurrentTasksDesc"
-                    ))),
+                    None,
                     self.existing_number_input_box("settings.number.transfer-download-threads"),
                 ))
                 .child(settings_form_row(
                     palette,
                     t!("settings.uploadConcurrentTasks"),
-                    Some(SharedString::from(t!("settings.uploadConcurrentTasksDesc"))),
+                    None,
                     self.existing_number_input_box("settings.number.transfer-upload-threads"),
                 ))
                 .child(settings_form_row(
                     palette,
                     t!("settings.maxTransferRetries"),
-                    Some(SharedString::from(t!("settings.maxTransferRetriesDesc"))),
+                    None,
                     self.existing_number_input_box("settings.number.transfer-max-retries"),
                 ))
                 .child(settings_form_row(
@@ -60,7 +58,7 @@ impl SettingsPanel {
                 .child(settings_form_row(
                     palette,
                     t!("settings.preserveTimestamps"),
-                    Some(SharedString::from(t!("settings.preserveTimestampsDesc"))),
+                    None,
                     settings_switch(
                         palette,
                         "settings-transfer-preserve-timestamps",
@@ -73,7 +71,7 @@ impl SettingsPanel {
                 .child(settings_form_row(
                     palette,
                     t!("settings.resumeBrokenTransfer"),
-                    Some(SharedString::from(t!("settings.resumeBrokenTransferDesc"))),
+                    None,
                     settings_switch(
                         palette,
                         "settings-transfer-resume-broken",

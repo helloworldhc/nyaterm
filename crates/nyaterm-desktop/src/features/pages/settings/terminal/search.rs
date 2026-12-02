@@ -3,7 +3,7 @@ use rust_i18n::t;
 
 use gpui::{
     App, ClickEvent, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
-    rgb, rgba, svg,
+    rgb,
 };
 use nyaterm_core::truncate_preview;
 
@@ -80,7 +80,7 @@ impl SettingsPanel {
                             .items_center()
                             .justify_center()
                             .text_size(px(12.))
-                            .text_color(rgb(palette.text_dimmed))
+                            .text_color(rgb(palette.text_muted))
                             .child(t!("settings.noCustomEngines")),
                     )
                 })
@@ -494,48 +494,18 @@ fn search_engine_settings_section(
 ) -> impl IntoElement {
     let title: SharedString = title.into();
     let desc: SharedString = desc.into();
-    div()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgba((palette.border << 8) | 0xb3))
-        .bg(rgba((palette.surface << 8) | 0x99))
-        .overflow_hidden()
-        .child(
-            div()
-                .px_4()
-                .py_4()
-                .border_b_1()
-                .border_color(rgba((palette.surface_elevated << 8) | 0x99))
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(rgb(palette.text))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .mt_1()
-                                .text_size(px(12.))
-                                .text_color(rgb(palette.text_dimmed))
-                                .child(desc),
-                        ),
-                )
-                .child(action),
-        )
-        .child(div().px_4().py_4().child(content))
+    nyaterm_ui::presentation::forms::settings_section_body(
+        palette,
+        Some(div().child(title).into_any_element()),
+        Some(desc),
+        Some(action.into_any_element()),
+        content.into_any_element(),
+        nyaterm_ui::presentation::forms::SettingsSectionStyle::Plain,
+    )
 }
 
 fn search_engine_text_button(
-    palette: ThemePalette,
+    _palette: ThemePalette,
     id: impl Into<String>,
     icon_path: &'static str,
     label: impl Into<SharedString>,
@@ -543,41 +513,14 @@ fn search_engine_text_button(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label: SharedString = label.into();
-    let hover = if destructive {
-        rgba((palette.danger << 8) | 0x18)
-    } else {
-        rgb(palette.hover)
-    };
-    div()
-        .id(SharedString::from(id.into()))
-        .h(px(28.))
-        .px_2()
-        .rounded_sm()
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_size(px(11.))
-        .text_color(rgb(if destructive {
-            palette.danger
+    nyaterm_ui::NyaButton::new(id.into(), label)
+        .form_control()
+        .icon(icon_path)
+        .variant(if destructive {
+            nyaterm_ui::NyaButtonVariant::Danger
         } else {
-            palette.primary
-        }))
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .child(
-            svg()
-                .size(px(14.))
-                .path(icon_path)
-                .text_color(rgb(if destructive {
-                    palette.danger
-                } else {
-                    palette.primary
-                })),
-        )
-        .child(label)
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .on_click(on_click)
+            nyaterm_ui::NyaButtonVariant::Secondary
         })
+        .disabled(!enabled)
+        .on_click(on_click)
 }

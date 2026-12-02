@@ -34,6 +34,15 @@ impl NyaTermApp {
         if self.shell.has_settings_draft() {
             live_ids.push(crate::models::WorkspaceTabId::settings_key());
         }
+        live_ids.extend(
+            self.plugins
+                .details
+                .keys()
+                .cloned()
+                .map(|key| crate::models::WorkspaceTabId::Plugin(key).layout_key()),
+        );
+        live_ids.extend(self.notes.workspace_keys());
+        live_ids.extend(self.browser.tab_keys());
         let preferred = self.current_terminal_group();
         let active = self.active_workspace_tab();
         self.shell
@@ -66,6 +75,15 @@ impl NyaTermApp {
         if self.shell.has_settings_draft() {
             tab_ids.push(crate::models::WorkspaceTabId::settings_key());
         }
+        tab_ids.extend(
+            self.plugins
+                .details
+                .keys()
+                .cloned()
+                .map(|key| crate::models::WorkspaceTabId::Plugin(key).layout_key()),
+        );
+        tab_ids.extend(self.notes.workspace_keys());
+        tab_ids.extend(self.browser.tab_keys());
         let active = self.active_workspace_tab();
         self.shell.ensure_terminal_windows_root(tab_ids, active);
     }
@@ -217,6 +235,7 @@ impl NyaTermApp {
             .editor_documents()
             .iter()
             .any(|doc| doc.display == nyaterm_core::InternalEditorDisplay::Workspace)
+            || !self.notes.workspace_keys().is_empty()
         {
             self.shell.restore_terminal_window_tree(tree);
             return None;

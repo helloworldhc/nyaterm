@@ -115,6 +115,54 @@ impl AiFeatureState {
         }
     }
 
+    pub(in crate::features) fn edit_external_profile(
+        &mut self,
+        id: &str,
+        action: &str,
+        value: String,
+    ) -> Result<bool, &'static str> {
+        let changed = self
+            .settings
+            .agent_editor
+            .edit(&self.settings.config, id, action, value)?;
+        if changed {
+            self.agent_management.invalidate_profile(id);
+        }
+        Ok(changed)
+    }
+
+    pub(in crate::features) fn agent_editor_generation(&self) -> u64 {
+        self.settings.agent_editor.generation()
+    }
+
+    pub(in crate::features) fn expand_agent_validation_errors(&mut self) {
+        self.settings.agent_editor.expand_errors();
+    }
+
+    pub(in crate::features) fn agent_editor_view(
+        &self,
+    ) -> &crate::features::ai::agent_settings::AgentEditorView {
+        self.settings.agent_editor.view()
+    }
+
+    pub(in crate::features) fn agent_editor_action(&mut self, id: &str, action: &str) {
+        self.settings.agent_editor.present(id, action);
+    }
+
+    pub(in crate::features) fn agent_settings_validation_error(&self) -> Option<String> {
+        self.settings
+            .agent_editor
+            .view()
+            .errors
+            .values()
+            .next()
+            .map(|key| rust_i18n::t!(*key).to_string())
+    }
+
+    pub(in crate::features) fn cancel_agent_management(&mut self) {
+        self.agent_management.cancel_pending();
+    }
+
     pub(in crate::features) fn settings_config(&self) -> &AiSettings {
         &self.settings.config
     }
@@ -176,22 +224,6 @@ impl AiFeatureState {
         }
     }
 
-    pub(in crate::features) fn toggle_settings_codex_enabled(&mut self) {
-        self.settings.config.codex.enabled = !self.settings.config.codex.enabled;
-    }
-
-    pub(in crate::features) fn toggle_settings_codex_mcp_integration(&mut self) {
-        toggle_mcp_integration(&mut self.settings.config.codex.tool_integration_mode);
-    }
-
-    pub(in crate::features) fn toggle_settings_claude_enabled(&mut self) {
-        self.settings.config.claude_code.enabled = !self.settings.config.claude_code.enabled;
-    }
-
-    pub(in crate::features) fn toggle_settings_claude_mcp_integration(&mut self) {
-        toggle_mcp_integration(&mut self.settings.config.claude_code.tool_integration_mode);
-    }
-
     pub(in crate::features) fn toggle_settings_mcp_enabled(&mut self) {
         self.settings.config.external_mcp.enabled = !self.settings.config.external_mcp.enabled;
     }
@@ -200,6 +232,28 @@ impl AiFeatureState {
         self.settings.config.codex.thread_mode = mode;
     }
 
+    pub(in crate::features) fn set_settings_mcp_transport(
+        &mut self,
+        transport: nyaterm_core::ai::mcp_http::McpTransport,
+    ) {
+        self.settings.config.external_mcp.transport = transport;
+    }
+    pub(in crate::features) fn set_settings_mcp_client(
+        &mut self,
+        client: nyaterm_core::ai::mcp_client::McpClient,
+    ) {
+        let settings = &mut self.settings.config.external_mcp;
+        if settings.transport == nyaterm_core::ai::mcp_http::McpTransport::StreamableHttp {
+            settings.http_client = client;
+        } else {
+            settings.stdio_client = client;
+        }
+    }
+
+    pub(in crate::features) fn set_settings_mcp_http(&mut self, port: u16, origins: Vec<String>) {
+        self.settings.config.external_mcp.http_port = port;
+        self.settings.config.external_mcp.http_allowed_origins = origins;
+    }
     pub(in crate::features) fn set_settings_mcp_scope(&mut self, scope: ExternalMcpSessionScope) {
         self.settings.config.external_mcp.session_scope = scope;
     }
@@ -242,6 +296,7 @@ impl AiFeatureState {
 
     pub(in crate::features) fn pending_settings(&self) -> AiSettings {
         let mut next = self.settings.config.clone();
+        self.settings.agent_editor.project(&mut next);
         for credential in &mut next.provider_credentials {
             if let Some(secret) = self
                 .settings
@@ -397,7 +452,8 @@ impl AiFeatureState {
         base_url: &str,
         secret: &nyaterm_core::SecretString,
     ) -> bool {
-        &self.pending_settings() == config
+        self.settings.agent_editor.view().errors.is_empty()
+            && &self.pending_settings() == config
             && self.settings.model_draft == model
             && self.settings.base_url_draft == base_url
             && self.settings.secret_draft == *secret
@@ -411,6 +467,28 @@ impl AiFeatureState {
         self.invalidate_provider_jobs();
         self.agent_management.invalidate();
         self.cancel_removed_provider_runs(&config);
+        // Legacy settings can still identify active agents before their profile list is materialized.
+        let mut previous = self.settings.config.clone();
+        nyaterm_core::ai::external_agents::migrate_profiles(&mut previous);
+        // Applied profile changes invalidate live sessions only after a successful save.
+        let changed_profiles = nyaterm_core::ai::external_agents::profiles(&previous)
+            .iter()
+            .filter(|old| {
+                let next = nyaterm_core::ai::external_agents::profiles(&config)
+                    .iter()
+                    .find(|next| next.id == old.id);
+                next.is_none_or(|next| {
+                    let mut old = (**old).clone();
+                    old.name.clone_from(&next.name);
+                    old != *next
+                })
+            })
+            .map(|profile| profile.id.clone())
+            .collect::<Vec<_>>();
+        for id in changed_profiles {
+            self.cancel_external_profile_runs(&id);
+        }
+        self.settings.agent_editor.clear();
         self.settings.config = config;
         if clear_secret_draft {
             self.settings.credential_secret_drafts.clear();
@@ -431,6 +509,7 @@ impl AiFeatureState {
         self.settings.credential_secret_drafts.clear();
         self.settings.credential_header_secret_drafts.clear();
         self.cancel_removed_provider_runs(&config);
+        self.settings.agent_editor.clear();
         self.settings.config = config;
         self.settings.model_draft = model;
         self.settings.base_url_draft = base_url;
@@ -438,6 +517,7 @@ impl AiFeatureState {
     }
 
     pub(in crate::features) fn close_settings_editors(&mut self) {
+        self.settings.agent_editor.clear();
         self.invalidate_provider_jobs();
         self.agent_management.invalidate();
         self.provider_view_mut().revealed_id = None;
@@ -1298,14 +1378,6 @@ impl AiFeatureState {
             }
         }
         discoveries.len()
-    }
-}
-
-fn toggle_mcp_integration(mode: &mut Option<String>) {
-    if mode.as_deref() == Some("nyaterm_mcp") {
-        *mode = None;
-    } else {
-        *mode = Some("nyaterm_mcp".to_string());
     }
 }
 

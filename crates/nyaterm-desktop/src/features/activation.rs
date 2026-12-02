@@ -1,3 +1,5 @@
+mod spice;
+mod spice_file;
 mod state;
 mod view;
 
@@ -95,12 +97,14 @@ impl NyaTermApp {
             || !self.shell.terminal_windows_restore_is_complete()
             || self.session.external_start_is_busy()
             || window.has_active_nya_dialog(cx)
+            || self.activation.spice_loading.is_some()
         {
             return true;
         }
         self.activation.waiting_for_start = false;
         if let Some(dialog) = self.activation.dialog.clone() {
             match dialog {
+                ExternalDialog::Spice { .. } => self.open_spice_import_dialog(window, cx),
                 ExternalDialog::Choose { .. } => self.open_external_match_dialog(window, cx),
                 ExternalDialog::Confirm { connection, mode } => {
                     self.open_confirm_dialog_with_cancel(
@@ -212,6 +216,43 @@ impl NyaTermApp {
     ) {
         self.activation.waiting_for_start = true;
         match request {
+            ExternalConnectionRequest::Et {
+                host,
+                port,
+                username,
+            } => {
+                let username = username.unwrap_or_else(|| "root".into());
+                self.start_external_et_link(
+                    TemporarySshLinkConfig {
+                        name: format!("{username}@{host}:{port}"),
+                        host,
+                        port,
+                        username,
+                    },
+                    cx,
+                );
+            }
+            ExternalConnectionRequest::Mosh {
+                host,
+                port,
+                username,
+            } => {
+                let username = username.unwrap_or_else(|| "root".into());
+                self.start_external_mosh_link(
+                    TemporarySshLinkConfig {
+                        name: format!("{username}@{host}:{port}"),
+                        host,
+                        port,
+                        username,
+                    },
+                    cx,
+                );
+            }
+
+            ExternalConnectionRequest::SpiceFile { path } => {
+                self.load_spice_file(path, cx);
+                return;
+            }
             ExternalConnectionRequest::Local { cwd } => {
                 let mut config = LocalSessionConfig {
                     working_dir: cwd.map(Into::into),
@@ -279,6 +320,30 @@ fn external_request_matches_connection(
             .is_some_and(|(left, right)| left == right)
     };
     match (request, connection) {
+        (
+            ExternalConnectionRequest::Mosh {
+                host,
+                port,
+                username,
+            },
+            ConnectionType::Et {
+                host: saved_host,
+                port: saved_port,
+                username: saved_username,
+                ..
+            }
+            | ConnectionType::Mosh {
+                host: saved_host,
+                port: saved_port,
+                username: saved_username,
+                ..
+            },
+        ) => {
+            same_host(host, saved_host)
+                && port == saved_port
+                && username.as_ref().is_none_or(|user| user == saved_username)
+        }
+
         (
             ExternalConnectionRequest::Ssh {
                 host,

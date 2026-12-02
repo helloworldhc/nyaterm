@@ -9,6 +9,7 @@ pub(in crate::features) mod drag_export;
 mod editor_window;
 pub(in crate::features) mod external_sync_runtime;
 mod external_sync_window;
+pub(in crate::features) mod file_encoding;
 pub(in crate::features) mod file_open;
 pub(in crate::features) mod file_operations;
 pub(in crate::features) mod preview;
@@ -21,7 +22,7 @@ pub(in crate::features) use state::{BrowserFilterCache, BrowserFilterKey};
 mod transfer_events;
 mod transfer_feedback;
 pub(in crate::features) mod transfer_jobs;
-mod transfer_options;
+pub(in crate::features) mod transfer_options;
 mod transfer_paths;
 mod transfer_widgets;
 mod tree_runtime;
@@ -181,7 +182,23 @@ impl NyaTermApp {
         &mut self,
         session_id: &str,
     ) -> anyhow::Result<FileBrowserService> {
+        if self
+            .session
+            .session_info(session_id)
+            .is_some_and(|info| info.kind == nyaterm_transport::SessionKind::Ftp)
+        {
+            return self
+                .ftp
+                .service(session_id)
+                .map(FileBrowserService::Ftp)
+                .ok_or_else(|| anyhow::anyhow!("the FTP connection is not ready"));
+        }
         match self.session.file_browser_backend_for_session(session_id) {
+            Some(nyaterm_files::file_browser::FileBrowserBackendKind::Mtp) => self
+                .android_config_for_session(session_id)
+                .ok_or_else(|| anyhow::anyhow!(nyaterm_android::mtp::Error::Disconnected))
+                .and_then(|config| self.mtp_file_service(&config.device_key))
+                .map(FileBrowserService::Mtp),
             Some(nyaterm_files::file_browser::FileBrowserBackendKind::Adb) => self
                 .android_config_for_session(session_id)
                 .ok_or_else(|| anyhow::Error::new(nyaterm_android::error::AdbError::Offline))
@@ -227,18 +244,6 @@ impl NyaTermApp {
             Some(id) => self.file_browser_service_for_session(id),
             None => Ok(FileBrowserService::local()),
         }
-    }
-
-    pub(in crate::features) fn transfer_remote_file_service(
-        &mut self,
-        session_id: Option<&str>,
-        config: SshSessionConfig,
-    ) -> anyhow::Result<RemoteFileService> {
-        let session_id = session_id
-            .or_else(|| self.session.active_id())
-            .ok_or_else(|| anyhow::anyhow!("source SSH session is unavailable"))?
-            .to_string();
-        self.remote_file_service_for_session(&session_id, config, FileAccessPurpose::Interactive)
     }
 }
 

@@ -338,6 +338,7 @@ impl NyaTermApp {
         self.transfer.close_rename_dialog();
         self.start_sftp_rename_job(
             RemoteFilePath {
+                mtp_object: None,
                 display_path: state.old_path,
                 raw_path_token: state.raw_path_token,
             },
@@ -353,7 +354,6 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.mark_user_activity();
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform || keystroke.modifiers.alt || keystroke.modifiers.control {
             return;

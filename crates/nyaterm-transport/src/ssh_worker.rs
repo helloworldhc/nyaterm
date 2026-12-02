@@ -27,7 +27,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
 #[derive(Debug, thiserror::Error)]
@@ -113,8 +113,8 @@ pub(crate) struct PendingOpenSshShellSession {
     /// no shared-connection feature can open a channel ahead of the terminal.
     pub(crate) primary_claim: Option<PrimarySessionClaim>,
     pub(crate) x11_config: Option<X11ForwardingConfig>,
-    pub(crate) x11_tx: Option<tokio_mpsc::UnboundedSender<X11ChannelOpen>>,
-    pub(crate) x11_rx: Option<tokio_mpsc::UnboundedReceiver<X11ChannelOpen>>,
+    pub(crate) x11_tx: Option<tokio_mpsc::Sender<X11ChannelOpen>>,
+    pub(crate) x11_rx: Option<tokio_mpsc::Receiver<X11ChannelOpen>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +172,9 @@ pub(crate) fn run_ssh_worker(
     tmux_active: Arc<AtomicBool>,
     sessions: Arc<Mutex<HashMap<String, ManagedSession>>>,
 ) {
+    // Each session owns a runtime; keep its I/O workers independent of CPU count.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .thread_name("nyaterm-ssh")
         .build()
@@ -184,6 +186,12 @@ pub(crate) fn run_ssh_worker(
         }
     };
 
+    // A detached close can release the manager's last connection owner while
+    // this future is still running. Keep the multiplex runtime alive until we
+    // leave the async context, where dropping a Tokio runtime is permitted.
+    let multiplex_runtime = multiplex
+        .as_ref()
+        .map(|handle| handle.inner.runtime.clone());
     runtime.block_on(async move {
         if config.runtime_mode == nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp {
             let result = async {
@@ -310,6 +318,7 @@ pub(crate) fn run_ssh_worker(
         )
         .await;
     });
+    drop(multiplex_runtime);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,9 +337,16 @@ pub(crate) async fn run_deferred_ssh_worker(
     tmux_active: Arc<AtomicBool>,
     sessions: Arc<Mutex<HashMap<String, ManagedSession>>>,
 ) {
+    let started = Instant::now();
     let pending_session =
         match open_pending_ssh_shell(&config, multiplex.as_ref(), shell_environment).await {
             Ok(session) => {
+                tracing::debug!(
+                    stage = "pending_shell_ready",
+                    elapsed_ms = started.elapsed().as_millis(),
+                    host = %config.host,
+                    "SSH transport + auth done, notifying readiness"
+                );
                 if !confirm_ssh_registration(&ready_tx, registered_rx, None).await {
                     disconnect_pending_ssh_shell(session).await;
                     return;
@@ -345,6 +361,7 @@ pub(crate) async fn run_deferred_ssh_worker(
     let mut pending_session = Some(pending_session);
     let mut dimensions = SshPtyDimensions::from_config(&config);
     let mut pending_writes = VecDeque::new();
+    let deferred_wait_started = Instant::now();
     let mut fallback = Box::pin(tokio::time::sleep(Duration::from_millis(750)));
 
     loop {
@@ -391,6 +408,11 @@ pub(crate) async fn run_deferred_ssh_worker(
         disconnect_pending_ssh_shell(pending_session).await;
         return;
     }
+    tracing::debug!(
+        stage = "deferred_pty_wait",
+        elapsed_ms = deferred_wait_started.elapsed().as_millis(),
+        "SSH deferred PTY wait finished, opening shell channel"
+    );
     match open_ssh_shell_from_pending(&session_id, &config, pending_session, dimensions).await {
         Ok(open_session) => {
             event_queue
@@ -569,9 +591,8 @@ pub(crate) async fn run_open_ssh_shell_session(
         legacy_ready_marker,
     );
     emit_ssh_startup_events(&event_queue, &session_id, local_notice, early_output).await;
-    if let Some(forwarder) = x11_forwarder {
-        spawn_x11_forwarder(event_queue.clone(), session_id.clone(), forwarder);
-    }
+    let _x11_task = x11_forwarder
+        .map(|forwarder| spawn_x11_forwarder(event_queue.clone(), session_id.clone(), forwarder));
 
     let initial_inject_delay = tokio::time::sleep(Duration::from_millis(500));
     tokio::pin!(initial_inject_delay);
@@ -1031,6 +1052,7 @@ pub(crate) async fn open_pending_ssh_shell(
     multiplex: Option<&SshMultiplexHandle>,
     shell_environment: Arc<ShellEnvironmentCache>,
 ) -> anyhow::Result<PendingOpenSshShellSession> {
+    let started = Instant::now();
     tracing::debug!(
         stage = "connection",
         host = %config.host,
@@ -1040,18 +1062,25 @@ pub(crate) async fn open_pending_ssh_shell(
         "opening SSH transport"
     );
     let x11_config = if config.x11_forwarding {
-        Some(prepare_x11_forwarding(&config.x11_display).await)
+        Some(if let Some(provider) = &config.x11_provider {
+            X11ForwardingConfig::lazy(provider.clone())
+        } else if let Some(connection) = &config.x11_connection {
+            X11ForwardingConfig::prepared(connection)?
+        } else {
+            prepare_x11_forwarding(&config.x11_display).await
+        })
     } else {
         None
     };
     let (x11_tx, x11_rx) = if x11_config.is_some() {
-        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let (tx, rx) = tokio_mpsc::channel(64);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
     let mut pending_multiplex = None;
     let mut primary_claim = None;
+    let after_x11_ms = started.elapsed().as_millis();
     let (handle, jump_handles, disconnect_on_close) = if let Some(multiplex) = multiplex {
         multiplex.ensure_matches_config(config)?;
         pending_multiplex = Some(multiplex.clone());
@@ -1069,6 +1098,14 @@ pub(crate) async fn open_pending_ssh_shell(
             shell_environment,
         )
         .await?;
+        tracing::debug!(
+            stage = "transport_ready",
+            elapsed_ms = started.elapsed().as_millis(),
+            x11_prepare_ms = after_x11_ms,
+            host = %config.host,
+            port = config.port,
+            "SSH transport and authentication ready"
+        );
         (SshShellHandle::Dedicated(handle), jump_handles, true)
     };
 
@@ -1118,6 +1155,7 @@ pub(crate) async fn open_ssh_shell_from_pending(
     pending: PendingOpenSshShellSession,
     dimensions: SshPtyDimensions,
 ) -> anyhow::Result<OpenSshShellSession> {
+    let started = Instant::now();
     let PendingOpenSshShellSession {
         mut handle,
         jump_handles,
@@ -1148,6 +1186,7 @@ pub(crate) async fn open_ssh_shell_from_pending(
     }
     tracing::debug!(
         stage = "interactive-channel",
+        total_elapsed_ms = started.elapsed().as_millis(),
         host = %config.host,
         port = config.port,
         profile = ?config.profile,
@@ -1175,6 +1214,9 @@ pub(crate) async fn open_ssh_shell_from_pending(
             match request {
                 Ok(()) => (Some(X11Forwarder { rx, config }), multiplex.clone(), None),
                 Err(error) => {
+                    if let Some(lifetime) = config.lifetime.as_ref() {
+                        lifetime.shutdown();
+                    }
                     if let Some(multiplex) = multiplex.as_ref() {
                         multiplex.unregister_x11_sender(session_id).await;
                     }
@@ -1210,6 +1252,7 @@ pub(crate) async fn open_ssh_shell_from_pending(
     }
     tracing::debug!(
         stage = "pty",
+        total_elapsed_ms = started.elapsed().as_millis(),
         host = %config.host,
         port = config.port,
         profile = ?config.profile,
@@ -1246,6 +1289,7 @@ pub(crate) async fn open_ssh_shell_from_pending(
     drop(primary_claim);
     tracing::debug!(
         stage = "shell",
+        total_elapsed_ms = started.elapsed().as_millis(),
         host = %config.host,
         port = config.port,
         profile = ?config.profile,
@@ -1279,6 +1323,7 @@ pub(crate) async fn open_ssh_shell_from_pending(
     };
     tracing::debug!(
         stage = "integration",
+        total_elapsed_ms = started.elapsed().as_millis(),
         host = %config.host,
         port = config.port,
         profile = ?config.profile,

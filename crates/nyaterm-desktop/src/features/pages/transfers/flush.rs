@@ -73,6 +73,7 @@ impl NyaTermApp {
     }
 
     fn build_transfer_snapshot(&mut self, cx: &gpui::App) -> TransferSnapshot {
+        self.validate_transfer_path_completion();
         let chrome = self.transfer_chrome();
         let active_session_id = self.session.active_id().map(str::to_string);
         let availability = transfer_browser_availability(
@@ -118,6 +119,8 @@ impl NyaTermApp {
                     || clipboard.source == crate::features::transfers::file_operations::FileOperationEndpoint::Local && self.session.active_file_browser_backend() == Some(nyaterm_files::file_browser::FileBrowserBackendKind::Local))
         }).map(|clipboard| clipboard.entries.iter().map(|entry| entry.identity_key()).collect()).unwrap_or_default();
         let browser = TransferBrowserPresentation {
+            upload_shortcut: self.display_shortcut_for("fileExplorer.upload", "F3"),
+            download_shortcut: self.display_shortcut_for("fileExplorer.downloadSelected", "F4"),
             cut_paths,
             view_mode,
             tree,
@@ -130,6 +133,9 @@ impl NyaTermApp {
                 .and_then(|session| self.transfer_browser_cwd_for_session(session)),
             home_dir: browser.home_dir.clone(),
             path_editing: browser.path_editing,
+            path_completion: browser.completion.presentation.clone(),
+            path_completion_scroll: browser.completion.scroll.clone(),
+            path_completion_edited: browser.completion.edited,
             expanded_children_path: browser
                 .path_menu
                 .as_ref()
@@ -159,6 +165,10 @@ impl NyaTermApp {
             focus: browser.focus.clone(),
             rename,
             auto_sync_cwd_enabled,
+            cwd_tracking: active_session_id
+                .as_deref()
+                .map(|session| self.transfer_cwd_tracking(session))
+                .unwrap_or(crate::models::transfer_ui::TransferCwdTracking::Unavailable),
             connection_id,
             search_field,
             path_field,

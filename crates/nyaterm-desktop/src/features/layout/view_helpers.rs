@@ -162,12 +162,14 @@ pub(super) fn format_otp_code_display(code: &str) -> String {
 
 pub(super) fn session_kind_icon_path(kind: SessionKind) -> &'static str {
     match kind {
-        SessionKind::Ssh => "icons/conn/server.svg",
+        SessionKind::Et | SessionKind::Mosh | SessionKind::Ssh => "icons/conn/server.svg",
         SessionKind::Telnet | SessionKind::RawTcp => "icons/conn/telnet.svg",
         SessionKind::Serial => "icons/conn/serial.svg",
         SessionKind::LocalPty => "icons/conn/terminal.svg",
         SessionKind::Rdp => "icons/conn/rdp.svg",
         SessionKind::Vnc => "icons/conn/vnc.svg",
+        SessionKind::Spice => "icons/conn/spice.svg",
+        SessionKind::Ftp => "icons/conn/ftp.svg",
         SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen => {
             "icons/session/terminal.svg"
         }

@@ -1,15 +1,13 @@
 use rust_i18n::t;
 
-use gpui::{
-    Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, relative, rgb, svg,
-};
+use gpui::{Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, relative, rgb};
+use nyaterm_ui::NyaButton;
 
 use super::super::super::NyaTermApp;
 use crate::features::formatting::short_id;
+use crate::features::view_widgets::connection_failure::FailedConnectionTarget;
 use crate::features::view_widgets::connection_spinner;
 use crate::models::{WorkspacePaneNode, WorkspaceSplitDirection};
-use crate::widgets::small_button;
-use nyaterm_core::truncate_preview;
 
 impl NyaTermApp {
     fn workspace_reconnect_pending_state(&self, session_id: &str) -> impl IntoElement {
@@ -63,54 +61,12 @@ impl NyaTermApp {
         error: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let palette = self.theme_palette();
-        let reconnect_session_id = session_id.clone();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .bg(self.shell_terminal_surface_color(self.theme_palette().ui_terminal_bg))
-            .child(
-                svg()
-                    .size(px(32.))
-                    .path("icons/session/disconnect.svg")
-                    .text_color(rgb(palette.danger)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .px_6()
-                    .text_center()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(rgb(palette.text))
-                            .child(t!("terminal.connectionFailed")),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(320.))
-                            .text_size(px(11.))
-                            .text_color(rgb(palette.text_dimmed))
-                            .child(truncate_preview(&error, 180)),
-                    ),
-            )
-            .child(small_button(
-                palette,
-                format!("workspace-reconnect-{session_id}"),
-                t!("tabCtx.reconnect"),
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.reconnect_session(reconnect_session_id.clone(), window, cx);
-                }),
-            ))
+        self.connection_failure_state(
+            Some(FailedConnectionTarget::Reconnect(session_id)),
+            error,
+            false,
+            cx,
+        )
     }
 
     pub(super) fn workspace_session_content(
@@ -118,34 +74,74 @@ impl NyaTermApp {
         session_id: String,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let reconnect_pending = self.session.start_reconnect_is_pending(&session_id);
-        if reconnect_pending {
-            return self
-                .workspace_reconnect_pending_state(&session_id)
-                .into_any_element();
-        }
-        if let Some(error) = self
-            .session
-            .start_reconnect_failure(&session_id)
-            .map(str::to_string)
+        if self.is_remote_desktop_detached_fullscreen(&session_id)
+            && let Some(host) = self.remote_desktop_fullscreen_window()
         {
-            return self
-                .workspace_reconnect_failed_state(session_id, error, cx)
+            let palette = self.theme_palette();
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_4()
+                .text_center()
+                .text_color(rgb(palette.text_muted))
+                .child(t!("remoteDesktop.showingFullscreen"))
+                .child(
+                    NyaButton::new(
+                        format!("rdp-return-from-fullscreen-{session_id}"),
+                        t!("remoteDesktop.exitFullscreen"),
+                    )
+                    .icon("icons/session/exit-fullscreen.svg")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.exit_remote_desktop_fullscreen_from_window(
+                            &session_id,
+                            host.into(),
+                            cx,
+                        );
+                    })),
+                )
                 .into_any_element();
         }
-        let content = if matches!(
+        let android_view = matches!(
             self.android.kind(&session_id),
             Some(
                 nyaterm_core::models::android::AndroidViewKind::Files
                     | nyaterm_core::models::android::AndroidViewKind::Screen
             )
-        ) {
+        );
+        let terminal_view = !android_view
+            && !self.remote_desktop.is_session(&session_id)
+            && !self.session_is_sftp_only(&session_id);
+        let reconnect_pending = self.session.start_reconnect_is_pending(&session_id);
+        if !terminal_view && reconnect_pending {
+            return self
+                .workspace_reconnect_pending_state(&session_id)
+                .into_any_element();
+        }
+        if !terminal_view
+            && let Some(error) = self
+                .session
+                .start_reconnect_failure(&session_id)
+                .map(str::to_string)
+        {
+            return self
+                .workspace_reconnect_failed_state(session_id, error, cx)
+                .into_any_element();
+        }
+        let content = if android_view {
             self.android_view(session_id.clone(), cx)
         } else if self.remote_desktop.is_session(&session_id) {
+            // Detached fullscreen is handled above, including while reconnecting.
+            // ActiveX remains on this window and still needs its normal viewport.
             self.remote_desktop_view(session_id.clone(), cx)
         } else if self.session_is_sftp_only(&session_id) {
             self.sftp_session_content(&session_id)
         } else {
+            // Keep the input surface mounted so a failed retry still accepts
+            // Enter and the existing scrollback remains available throughout.
             self.terminal_canvas_for(session_id.clone(), cx)
                 .into_any_element()
         };
@@ -168,8 +164,22 @@ impl NyaTermApp {
         };
         let host_is_hidden = !root.session_ids().iter().any(|id| id == &tab_root);
         let tree = self.render_workspace_pane_node(root, cx);
-        let mut area = div().flex_1().min_h_0().min_w_0().flex().flex_col();
-        area = area.child(div().flex_1().min_h_0().min_w_0().child(tree));
+        let mut area = div()
+            .size_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col();
+        area = area.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(tree),
+        );
         if self.tmux.is_control_session(&tab_root) {
             area = area.child(self.tmux_window_strip(&tab_root, cx));
         }
@@ -192,6 +202,7 @@ impl NyaTermApp {
                 let focus_id = session_id.clone();
                 let pane = div()
                     .id(SharedString::from(format!("workspace-leaf-{session_id}")))
+                    .debug_selector(|| format!("workspace-leaf-{session_id}"))
                     .size_full()
                     .min_h_0()
                     .min_w_0()
@@ -217,8 +228,17 @@ impl NyaTermApp {
                         }
                         cx.notify();
                     }));
-                pane.child(div().flex_1().min_h_0().overflow_hidden().child(content))
-                    .into_any_element()
+                pane.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(content),
+                )
+                .into_any_element()
             }
             WorkspacePaneNode::Split {
                 id,

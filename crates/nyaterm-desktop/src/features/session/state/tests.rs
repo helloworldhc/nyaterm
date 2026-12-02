@@ -31,6 +31,8 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
+mod failure_page;
+
 #[test]
 fn host_key_prompt_accept_and_reject_restore_terminal_input_focus() {
     let root = TestConfigDir::new("nyaterm-host-key-focus");
@@ -158,6 +160,7 @@ fn consuming_an_entire_sideband_prefix_keeps_ui_routing_after_the_drain_complete
 fn pending(name: &str) -> PendingSessionStart {
     PendingSessionStart {
         preparing: false,
+        offer_serial_reconnect_selection: false,
         mcp_open_operation_id: None,
         requested_ssh_runtime_mode: None,
         attempt: Default::default(),
@@ -350,6 +353,7 @@ fn failed_retry_replaces_the_moved_tab_on_success_with_a_fresh_attempt() {
                         multiplex_handle: None,
                         launch_config: Some(config),
                         cleanup: None,
+                        ftp_service: None,
                     }),
                 },
                 cx,
@@ -929,6 +933,7 @@ fn session_state_with_runtime(
     let focus = || cx.update(|cx| cx.focus_handle());
     SessionFeatureState::new(
         manager,
+        Default::default(),
         ssh_connections,
         event_bridge,
         test_otp_provider(root),
@@ -975,6 +980,7 @@ fn rdp_session_config(name: &str) -> nyaterm_remote_desktop::RdpSessionConfig {
         display: Default::default(),
         clipboard: Default::default(),
         reconnect: Default::default(),
+        redirection: Default::default(),
     }
 }
 
@@ -1356,6 +1362,7 @@ fn session_state_owns_live_runtime_and_initializes_transient_state() {
     let otp_provider = test_otp_provider(test_dir.path());
     let mut sessions = SessionFeatureState::new(
         Arc::clone(&manager),
+        Default::default(),
         SshConnectionPool::default(),
         event_bridge,
         Arc::clone(&otp_provider),
@@ -1568,7 +1575,7 @@ fn transferring_split_session_catalog_preserves_order_metadata_and_pending_event
         "root",
         crate::features::session::notices::SessionNoticeKind::Error("move fixture".into()),
     );
-    source.notices.dismiss("root", "session-error");
+    source.notices.dismiss_all("root", None);
     source.notices.push(
         "leaf",
         crate::features::session::notices::SessionNoticeKind::OutputDropped(17),
@@ -2994,4 +3001,30 @@ fn serial_occupancy_tracks_live_and_pending_sessions_without_discovery() {
         app.session.metadata_mut("live").unwrap().disconnected = true;
         assert!(app.serial_ports_in_use().is_empty());
     });
+}
+
+#[test]
+fn et_auxiliary_candidates_and_metadata_follow_terminal_lifetime() {
+    let root = TestConfigDir::new("nyaterm-et-auxiliary-state");
+    let cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let mut sessions = session_state(&cx, root.path());
+    let mut metadata = session_metadata("ET", Some("et-ssh"));
+    let mut config = nyaterm_transport::et::EtSessionConfig::default();
+    config.ssh.name = "ET".into();
+    config.ssh.encoding = "GBK".into();
+    metadata.launch_config = SessionLaunchConfig::Et(Box::new(config));
+    let saved: nyaterm_core::SavedConnection =
+        serde_json::from_value(serde_json::json!({"name":"ET","type":"et","host":"host"})).unwrap();
+    assert!(metadata.launch_config.matches_saved_protocol(&saved.config));
+    assert_eq!(metadata.launch_config.encoding(), Some("GBK"));
+    sessions.register_session_metadata("et", metadata);
+    sessions.register_session_metadata("local", session_metadata("local", None));
+    assert_eq!(sessions.session_info("et").unwrap().kind, SessionKind::Et);
+    assert_eq!(sessions.resilient_auxiliary_candidates(), ["et"]);
+    // Losing auxiliary SSH does not end the ET terminal or remove its retry candidate.
+    assert!(sessions.ssh_connection_for_session("et").is_none());
+    assert!(!sessions.metadata("et").unwrap().disconnected);
+    sessions.mark_session_disconnected("et");
+    assert!(sessions.resilient_auxiliary_candidates().is_empty());
 }

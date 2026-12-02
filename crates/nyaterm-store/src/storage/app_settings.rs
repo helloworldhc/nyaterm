@@ -8,6 +8,7 @@
 use nyaterm_core::models::settings::TerminalWrapMode;
 use nyaterm_core::models::window_decoration::WindowDecoration;
 use nyaterm_core::models::window_material::{WindowMaterial, default_window_background_opacity};
+use nyaterm_core::themes::appearance::{ThemeMode, default_dark_theme, default_light_theme};
 use redb::{ReadableTable, ReadableTableMetadata};
 use std::collections::HashMap;
 
@@ -45,6 +46,23 @@ fn startup_mode_from_document(
             serde_json::Value::Bool(json_bool(value, &["general", "startup_restore"], false))
         })
         .into()
+}
+
+pub(super) fn read_theme_preferences(
+    value: &serde_json::Value,
+) -> Result<(ThemeMode, String, String), StorageError> {
+    let read = |key: &str, fallback: String| match json_path(value, &["appearance", key]) {
+        None => Ok(fallback),
+        Some(serde_json::Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(StorageError::InvalidData(format!(
+            "appearance.{key} must be a string"
+        ))),
+    };
+    Ok((
+        ThemeMode::from(read("theme_mode", "manual".into())?),
+        read("light_theme", default_light_theme())?,
+        read("dark_theme", default_dark_theme())?,
+    ))
 }
 
 // Reject malformed known fields before an unrelated save can replace their data.
@@ -103,7 +121,11 @@ impl ConnectionStore {
         .map_err(StorageError::InvalidData)?;
         let (window_material, window_background_opacity, window_decorations) =
             read_window_appearance(&value)?;
+        let (theme_mode, light_theme, dark_theme) = read_theme_preferences(&value)?;
         Ok(AppSettingsSummary {
+            theme_mode,
+            light_theme,
+            dark_theme,
             window_material,
             window_decorations,
             window_background_opacity,
@@ -208,10 +230,16 @@ impl ConnectionStore {
                 &["appearance", "bold_default_foreground"],
                 false,
             ),
-            android_adb_path: json_string(&value, &["android", "adb_path"], ""),
             x11_display: json_string(&value, &["terminal", "x11_display"], ""),
+            x11_mode: nyaterm_core::x11::X11Mode::parse(&json_string(
+                &value,
+                &["terminal", "x11_mode"],
+                "auto",
+            )),
+            x11_clipboard: json_bool(&value, &["terminal", "x11_clipboard"], false),
             terminal_scrollback_lines: json_u32(&value, &["terminal", "scrollback_lines"], 5000)
                 .clamp(100, 100_000),
+            terminal_bell_enabled: json_bool(&value, &["terminal", "bell_enabled"], true),
             terminal_keep_alive_mode: normalize_keep_alive_mode(&json_string(
                 &value,
                 &["terminal", "keep_alive_mode"],
@@ -237,6 +265,11 @@ impl ConnectionStore {
                 &value,
                 &["terminal", "show_workspace_padding"],
                 false,
+            ),
+            terminal_show_command_blocks: json_bool(
+                &value,
+                &["terminal", "show_command_blocks"],
+                true,
             ),
             terminal_show_line_numbers: json_bool(
                 &value,
@@ -269,6 +302,11 @@ impl ConnectionStore {
                 &["terminal", "reconnect_restore_cwd"],
                 false,
             ),
+            terminal_serial_reconnect_send_enter: json_bool(
+                &value,
+                &["terminal", "serial_reconnect_send_enter"],
+                false,
+            ),
             terminal_low_latency_mode: json_bool(&value, &["terminal", "low_latency_mode"], false),
             terminal_zebra_stripes_enabled: json_bool(
                 &value,
@@ -283,6 +321,11 @@ impl ConnectionStore {
             terminal_action_links_enabled: json_bool(
                 &value,
                 &["terminal", "action_links_enabled"],
+                false,
+            ),
+            terminal_action_links_insert_commands: json_bool(
+                &value,
+                &["terminal", "action_links_insert_commands"],
                 false,
             ),
             terminal_action_links_matchers: load_action_links_matchers(&value),
@@ -320,6 +363,11 @@ impl ConnectionStore {
                 &value,
                 &["ui", "quick_cmd_selected_category"],
                 "all",
+            ),
+            ui_quick_cmd_sidebar_expanded_category_ids: json_string_vec(
+                &value,
+                &["ui", "quick_cmd_sidebar_expanded_category_ids"],
+                512,
             ),
             ui_saved_connections_sort_mode: normalize_saved_connections_sort_mode(&json_string(
                 &value,
@@ -444,6 +492,11 @@ impl ConnectionStore {
                 &["interaction", "copy_on_select"],
                 false,
             ),
+            interaction_free_type_enabled: json_bool(
+                &value,
+                &["interaction", "free_type_enabled"],
+                true,
+            ),
             interaction_allow_osc52_clipboard_write: json_bool(
                 &value,
                 &["interaction", "allow_osc52_clipboard_write"],
@@ -475,6 +528,16 @@ impl ConnectionStore {
             interaction_mouse_events_require_alt: json_bool(
                 &value,
                 &["interaction", "mouse_events_require_alt"],
+                false,
+            ),
+            interaction_alternate_scroll: json_bool(
+                &value,
+                &["interaction", "alternate_scroll"],
+                true,
+            ),
+            interaction_disable_alternate_screen: json_bool(
+                &value,
+                &["interaction", "disable_alternate_screen"],
                 false,
             ),
             interaction_terminal_zoom_enabled: json_bool(
@@ -550,6 +613,11 @@ impl ConnectionStore {
             transfer_ask_save_location: json_bool(
                 &value,
                 &["transfer", "ask_save_location"],
+                false,
+            ),
+            transfer_external_editor_auto_upload: json_bool(
+                &value,
+                &["transfer", "external_editor_auto_upload"],
                 false,
             ),
             transfer_duplicate_strategy: normalize_transfer_duplicate_strategy(&json_string(
@@ -666,6 +734,16 @@ impl ConnectionStore {
             ),
             minimize_to_tray: json_bool(&value, &["general", "minimize_to_tray"], false),
             confirm_on_close: json_bool(&value, &["general", "confirm_on_close"], true),
+            connection_type_layout: json_path(&value, &["general", "connection_type_layout"])
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+            open_new_connection_after_save: json_bool(
+                &value,
+                &["general", "open_new_connection_after_save"],
+                false,
+            ),
             enable_screen_lock: json_bool(
                 &value,
                 &["security", "enable_startup_lock"],
@@ -730,7 +808,12 @@ impl ConnectionStore {
             .map(Into::into);
         if current_password.as_deref() != next_password {
             let txn = self.db.begin_write()?;
-            if txn.open_table(super::cloud_sync_v4::REPLICAS)?.len()? > 0 {
+            if txn.open_table(super::cloud_sync_v4::REPLICAS)?.len()? > 0
+                || txn
+                    .open_table(super::cloud_sync_v4::SELECTED_REPLICAS)?
+                    .len()?
+                    > 0
+            {
                 return Err(StorageError::InvalidData(
                     "Cloud Sync V3 requires publishing and verifying a new space before changing the master password".into(),
                 ));
@@ -758,7 +841,11 @@ impl ConnectionStore {
 
         let txn = self.db.begin_write()?;
         if current_password.as_deref() != next_password
-            && txn.open_table(super::cloud_sync_v4::REPLICAS)?.len()? > 0
+            && (txn.open_table(super::cloud_sync_v4::REPLICAS)?.len()? > 0
+                || txn
+                    .open_table(super::cloud_sync_v4::SELECTED_REPLICAS)?
+                    .len()?
+                    > 0)
         {
             return Err(StorageError::CloudSyncLocalChanged);
         }
@@ -863,6 +950,11 @@ impl ConnectionStore {
             &mut value,
             &["transfer", "ask_save_location"],
             serde_json::Value::Bool(settings.transfer_ask_save_location),
+        );
+        set_nested_json_value(
+            &mut value,
+            &["transfer", "external_editor_auto_upload"],
+            serde_json::Value::Bool(settings.transfer_external_editor_auto_upload),
         );
         set_nested_json_string(
             &mut value,
@@ -994,6 +1086,11 @@ impl ConnectionStore {
             &["ui", "quick_cmd_selected_category"],
             settings.ui_quick_cmd_selected_category.clone(),
         );
+        set_nested_json_value(
+            &mut value,
+            &["ui", "quick_cmd_sidebar_expanded_category_ids"],
+            string_vec_json_value(&settings.ui_quick_cmd_sidebar_expanded_category_ids, 512),
+        );
         self.save_settings_value(&value)?;
         self.load_app_settings_summary()
     }
@@ -1001,6 +1098,22 @@ impl ConnectionStore {
     pub fn save_ui_layout_settings(
         &self,
         settings: &AppSettingsSummary,
+    ) -> Result<AppSettingsSummary, StorageError> {
+        self.save_layout_settings(settings, true)
+    }
+
+    /// Workspace debounce writes must not commit a Settings header-status preview.
+    pub fn save_workspace_layout_settings(
+        &self,
+        settings: &AppSettingsSummary,
+    ) -> Result<AppSettingsSummary, StorageError> {
+        self.save_layout_settings(settings, false)
+    }
+
+    fn save_layout_settings(
+        &self,
+        settings: &AppSettingsSummary,
+        include_header_status: bool,
     ) -> Result<AppSettingsSummary, StorageError> {
         let mut value = self.load_settings_value()?;
         set_nested_json_value(
@@ -1168,16 +1281,20 @@ impl ConnectionStore {
                 serde_json::Value::Null,
             ),
         }
-        set_nested_json_string(
-            &mut value,
-            &["ui", "header_status_mode"],
-            normalize_header_status_mode(&settings.ui_header_status_mode),
-        );
-        set_nested_json_bool(
-            &mut value,
-            &["ui", "header_status_visible"],
-            settings.ui_header_status_visible,
-        );
+        if include_header_status {
+            write_header_status_settings(&mut value, settings);
+        }
+        self.save_settings_value(&value)?;
+        self.load_app_settings_summary()
+    }
+
+    /// Header preferences share the legacy UI document, but own no workspace layout.
+    pub fn save_header_status_settings(
+        &self,
+        settings: &AppSettingsSummary,
+    ) -> Result<AppSettingsSummary, StorageError> {
+        let mut value = self.load_settings_value()?;
+        write_header_status_settings(&mut value, settings);
         self.save_settings_value(&value)?;
         self.load_app_settings_summary()
     }
@@ -1188,6 +1305,7 @@ impl ConnectionStore {
     ) -> Result<AppSettingsSummary, StorageError> {
         let mut value = self.load_settings_value()?;
         read_window_appearance(&value)?;
+        read_theme_preferences(&value)?;
         // Preserve a newer representation when the safe default is unchanged.
         let unsupported_line_roles =
             json_path(&value, &["ui", "highlight_line_roles"]).is_some_and(|raw| !raw.is_boolean());
@@ -1204,6 +1322,21 @@ impl ConnectionStore {
             settings.window_decorations.as_str().to_owned(),
         );
         set_nested_json_string(&mut value, &["appearance", "theme"], settings.theme.clone());
+        set_nested_json_string(
+            &mut value,
+            &["appearance", "theme_mode"],
+            settings.theme_mode.as_str().to_owned(),
+        );
+        set_nested_json_string(
+            &mut value,
+            &["appearance", "light_theme"],
+            settings.light_theme.clone(),
+        );
+        set_nested_json_string(
+            &mut value,
+            &["appearance", "dark_theme"],
+            settings.dark_theme.clone(),
+        );
         set_nested_json_string(
             &mut value,
             &["appearance", "window_material"],
@@ -1367,6 +1500,16 @@ impl ConnectionStore {
             &["terminal", "x11_display"],
             settings.x11_display.clone(),
         );
+        set_nested_json_string(
+            &mut value,
+            &["terminal", "x11_mode"],
+            settings.x11_mode.as_str().to_owned(),
+        );
+        set_nested_json_bool(
+            &mut value,
+            &["terminal", "x11_clipboard"],
+            settings.x11_clipboard,
+        );
         self.save_settings_value(&value)?;
         self.load_app_settings_summary()
     }
@@ -1376,10 +1519,30 @@ impl ConnectionStore {
         settings: &AppSettingsSummary,
     ) -> Result<AppSettingsSummary, StorageError> {
         let mut value = self.load_settings_value()?;
+        // An unsupported future value must survive unrelated terminal edits.
+        let unsupported_bell =
+            json_path(&value, &["terminal", "bell_enabled"]).is_some_and(|raw| !raw.is_boolean());
+        if !unsupported_bell || !settings.terminal_bell_enabled {
+            set_nested_json_bool(
+                &mut value,
+                &["terminal", "bell_enabled"],
+                settings.terminal_bell_enabled,
+            );
+        }
         set_nested_json_string(
             &mut value,
             &["terminal", "x11_display"],
             settings.x11_display.clone(),
+        );
+        set_nested_json_string(
+            &mut value,
+            &["terminal", "x11_mode"],
+            settings.x11_mode.as_str().to_owned(),
+        );
+        set_nested_json_bool(
+            &mut value,
+            &["terminal", "x11_clipboard"],
+            settings.x11_clipboard,
         );
         set_nested_json_value(
             &mut value,
@@ -1411,6 +1574,16 @@ impl ConnectionStore {
             &["terminal", "show_workspace_padding"],
             serde_json::Value::Bool(settings.terminal_show_workspace_padding),
         );
+        // Preserve unsupported future values on unrelated settings saves.
+        let unsupported_command_blocks = json_path(&value, &["terminal", "show_command_blocks"])
+            .is_some_and(|raw| !raw.is_boolean());
+        if !unsupported_command_blocks || !settings.terminal_show_command_blocks {
+            set_nested_json_value(
+                &mut value,
+                &["terminal", "show_command_blocks"],
+                settings.terminal_show_command_blocks.into(),
+            );
+        }
         set_nested_json_value(
             &mut value,
             &["terminal", "show_line_numbers"],
@@ -1459,6 +1632,11 @@ impl ConnectionStore {
         );
         set_nested_json_value(
             &mut value,
+            &["terminal", "serial_reconnect_send_enter"],
+            serde_json::Value::Bool(settings.terminal_serial_reconnect_send_enter),
+        );
+        set_nested_json_value(
+            &mut value,
             &["terminal", "low_latency_mode"],
             serde_json::Value::Bool(settings.terminal_low_latency_mode),
         );
@@ -1476,6 +1654,11 @@ impl ConnectionStore {
             &mut value,
             &["terminal", "action_links_enabled"],
             serde_json::Value::Bool(settings.terminal_action_links_enabled),
+        );
+        set_nested_json_value(
+            &mut value,
+            &["terminal", "action_links_insert_commands"],
+            serde_json::Value::Bool(settings.terminal_action_links_insert_commands),
         );
         // Update only known keys so future matcher options survive older readers.
         for (key, enabled) in [
@@ -1550,6 +1733,11 @@ impl ConnectionStore {
         );
         set_nested_json_value(
             &mut value,
+            &["interaction", "free_type_enabled"],
+            serde_json::Value::Bool(settings.interaction_free_type_enabled),
+        );
+        set_nested_json_value(
+            &mut value,
             &["interaction", "allow_osc52_clipboard_write"],
             serde_json::Value::Bool(settings.interaction_allow_osc52_clipboard_write),
         );
@@ -1572,6 +1760,16 @@ impl ConnectionStore {
             &mut value,
             &["interaction", "mouse_events_require_alt"],
             serde_json::Value::Bool(settings.interaction_mouse_events_require_alt),
+        );
+        set_nested_json_value(
+            &mut value,
+            &["interaction", "alternate_scroll"],
+            serde_json::Value::Bool(settings.interaction_alternate_scroll),
+        );
+        set_nested_json_value(
+            &mut value,
+            &["interaction", "disable_alternate_screen"],
+            serde_json::Value::Bool(settings.interaction_disable_alternate_screen),
         );
         set_nested_json_value(
             &mut value,
@@ -1651,11 +1849,6 @@ impl ConnectionStore {
         settings: &AppSettingsSummary,
     ) -> Result<AppSettingsSummary, StorageError> {
         let mut value = self.load_settings_value()?;
-        set_nested_json_string(
-            &mut value,
-            &["android", "adb_path"],
-            settings.android_adb_path.clone(),
-        );
         set_nested_json_value(
             &mut value,
             &["general", "startup_mode"],
@@ -1686,13 +1879,29 @@ impl ConnectionStore {
             &["general", "confirm_on_close"],
             serde_json::Value::Bool(settings.confirm_on_close),
         );
+        set_nested_json_value(
+            &mut value,
+            &["general", "open_new_connection_after_save"],
+            serde_json::Value::Bool(settings.open_new_connection_after_save),
+        );
+        // Validate the existing layout before replacing any user preferences.
+        if let Some(layout) = json_path(&value, &["general", "connection_type_layout"]) {
+            serde_json::from_value::<
+                nyaterm_core::models::settings::connection_type_layout::ConnectionTypeLayout,
+            >(layout.clone())?;
+        }
+        set_nested_json_value(
+            &mut value,
+            &["general", "connection_type_layout"],
+            serde_json::to_value(&settings.connection_type_layout)?,
+        );
         // UI language lives under ui.language (Tauri UiConfig.language).
-        let language = match settings.language.as_str() {
-            "zh-CN" | "zh" => "zh-CN",
-            "zh-TW" => "zh-TW",
-            "ja" => "ja",
-            _ => "en",
-        };
+        // Persist the caller's id verbatim instead of whitelisting a few locales:
+        // that whitelist silently rewrote every newly shipped language to `en`,
+        // so selecting pt-BR looked correct until the next startup reloaded `en`.
+        // Aliases are resolved when the setting is read and applied by the UI.
+        let language = settings.language.trim();
+        let language = if language.is_empty() { "en" } else { language };
         set_nested_json_string(&mut value, &["ui", "language"], language.to_string());
         self.save_settings_value(&value)?;
         self.load_app_settings_summary()
@@ -1847,12 +2056,18 @@ impl ConnectionStore {
                 serial_send_panel_height: settings.ui_serial_send_height,
                 bottom_panel_mode: if settings.ui_serial_send_visible {
                     "command_send"
-                } else if settings.ui_quick_cmd_visible {
+                } else if settings.ui_quick_cmd_visible
+                    && !matches!(
+                        settings.ui_quick_cmd_view_mode.as_str(),
+                        "commandBar" | "sidebar"
+                    )
+                {
                     "quick_commands"
                 } else {
                     "hidden"
                 }
                 .to_string(),
+                quick_commands_visible: Some(settings.ui_quick_cmd_visible),
                 active_left_panel: settings.ui_active_left_panel,
                 active_right_panel: settings.ui_active_right_panel,
                 left_panel_collapsed: settings.ui_left_panel_collapsed,
@@ -1967,7 +2182,12 @@ impl ConnectionStore {
             set_nested_json_value(
                 &mut value,
                 &["ui", "show_quick_cmd_bar"],
-                serde_json::Value::Bool(workspace.ui.bottom_panel_mode == "quick_commands"),
+                serde_json::Value::Bool(
+                    workspace
+                        .ui
+                        .quick_commands_visible
+                        .unwrap_or_else(|| workspace.ui.bottom_panel_mode == "quick_commands"),
+                ),
             );
             set_nested_json_value(
                 &mut value,
@@ -2518,7 +2738,8 @@ fn normalize_quick_cmd_sort_mode(value: &str) -> String {
 
 fn normalize_quick_cmd_view_mode(value: &str) -> String {
     match value.trim() {
-        "list" | "compact" | "tile" => value.trim().to_string(),
+        "list" | "compact" | "tile" | "commandBar" | "sidebar" => value.trim().to_string(),
+        "command_bar" => "commandBar".to_string(),
         _ => "tile".to_string(),
     }
 }
@@ -2625,6 +2846,19 @@ fn remove_nested_json_value(value: &mut serde_json::Value, path: &[&str]) {
     if let Some(object) = current.as_object_mut() {
         object.remove(*last);
     }
+}
+
+fn write_header_status_settings(value: &mut serde_json::Value, settings: &AppSettingsSummary) {
+    set_nested_json_string(
+        value,
+        &["ui", "header_status_mode"],
+        normalize_header_status_mode(&settings.ui_header_status_mode),
+    );
+    set_nested_json_bool(
+        value,
+        &["ui", "header_status_visible"],
+        settings.ui_header_status_visible,
+    );
 }
 
 /// The title bar's centre reading, defaulting to the session it always showed.

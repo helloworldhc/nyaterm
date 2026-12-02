@@ -7,6 +7,7 @@ use gpui::{
 use nyaterm_core::{CloudConflictKind, CloudSyncSettings};
 use nyaterm_ui::NyaSelectOption;
 
+use crate::features::pages::settings::settings_button;
 use crate::features::sync::CloudSyncLiveState;
 use crate::features::{
     formatting::compact_id, formatting::configured_cloud_sync_provider,
@@ -15,7 +16,6 @@ use crate::features::{
 };
 use crate::models::{CloudSyncConflictState, CloudSyncInputField, SettingsTab};
 use crate::theme::ThemePalette;
-use crate::widgets::small_button;
 
 use super::super::{
     settings_form_row, settings_form_section, settings_input_control, settings_switch_with_enabled,
@@ -23,6 +23,7 @@ use super::super::{
 
 mod preview;
 mod providers;
+mod selection;
 impl SettingsPanel {
     fn cloud_sync_provider_select(
         &mut self,
@@ -63,11 +64,18 @@ impl SettingsPanel {
         let label: SharedString = label.into();
         let enabled = self.cloud_sync_form_enabled();
         let _ = (value, cx);
-        let input = self.existing_text_input_field(
-            format!("cloud-sync.input.{}", field.input_key()),
-            label,
-            false,
-        );
+        let input_id = format!("cloud-sync.input.{}", field.input_key());
+        // These fields already receive their labels from the shared settings row.
+        let input = if matches!(
+            field,
+            CloudSyncInputField::DeviceName | CloudSyncInputField::RemoteRoot
+        ) {
+            self.existing_text_input_box(input_id, false)
+                .into_any_element()
+        } else {
+            self.existing_text_input_field(input_id, label, false)
+                .into_any_element()
+        };
         settings_input_control(input)
             .opacity(if enabled { 1.0 } else { 0.45 })
             .into_any_element()
@@ -190,8 +198,7 @@ impl SettingsPanel {
                     .gap_2()
                     .child(
                         if remote_inconsistent && has_recovery_candidate && !can_pull {
-                            small_button(
-                                palette,
+                            settings_button(
                                 "cloud-conflict-recover-current",
                                 t!("settings.useCurrentRemoteSnapshot"),
                                 cx.listener(move |this, _, window, cx| {
@@ -209,8 +216,7 @@ impl SettingsPanel {
                             // overwrite below is the only action offered.
                             div().into_any_element()
                         } else if can_pull {
-                            small_button(
-                                palette,
+                            settings_button(
                                 "cloud-conflict-force-pull",
                                 t!("settings.downloadRemoteVersion"),
                                 cx.listener(move |this, _, window, cx| {
@@ -274,7 +280,9 @@ impl SettingsPanel {
             || self.settings.config_path_prompt_active();
         let actions_busy = prompt_busy || self.cloud_sync.job_running();
         let can_run_actions = action_block_message.is_none() && !actions_busy;
-        let can_run_enabled_actions = can_run_actions && self.cloud_sync.settings().enabled;
+        let can_run_enabled_actions = can_run_actions
+            && self.cloud_sync.settings().enabled
+            && !self.cloud_sync.settings().selection.is_empty();
         let sync_state_key = cloud_sync_state_i18n_key(
             self.cloud_sync.settings().enabled,
             cloud_conflict.is_some(),
@@ -423,7 +431,7 @@ impl SettingsPanel {
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_6()
             .child(settings_form_section(
                 palette,
                 Some(t!("settings.syncProviderConfig")),
@@ -431,11 +439,11 @@ impl SettingsPanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_0()
                     .child(settings_form_row(
                         palette,
                         t!("settings.enableCloudSync"),
-                        Some(SharedString::from(t!("settings.enableCloudSyncDesc"))),
+                        None,
                         div()
                             .debug_selector(|| "cloud-sync-enabled-control".into())
                             .child(settings_switch_with_enabled(
@@ -467,8 +475,7 @@ impl SettingsPanel {
                                         .text_color(rgb(palette.text_muted))
                                         .child(t!("settings.syncMasterPasswordMissingDesc")),
                                 )
-                                .child(small_button(
-                                    palette,
+                                .child(settings_button(
                                     "cloud-open-security",
                                     t!("settings.openSecuritySettings"),
                                     cx.listener(|this, _, _, cx| {
@@ -502,7 +509,7 @@ impl SettingsPanel {
                     .child(settings_form_row(
                         palette,
                         t!("settings.deviceName"),
-                        Some(SharedString::from(t!("settings.deviceNameDesc"))),
+                        None,
                         self.cloud_sync_input(
                             "cloud-sync-device-name",
                             t!("settings.deviceName"),
@@ -525,6 +532,7 @@ impl SettingsPanel {
                     ))
                     .child(provider_fields),
             ))
+            .child(self.cloud_sync_selection_section(auto_sync_enabled, cx))
             .child(settings_form_section(
                 palette,
                 Some(t!("settings.autoSyncStrategy")),
@@ -532,7 +540,7 @@ impl SettingsPanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_0()
                     .child(settings_form_row(
                         palette,
                         t!("settings.autoCheckOnStartup"),
@@ -705,8 +713,7 @@ impl SettingsPanel {
                 palette,
                 Some(t!("settings.syncConflictSection")),
                 None,
-                if crate::features::sync::effective_protocol_version(self.cloud_sync.settings())
-                    == 4
+                if crate::features::sync::uses_causal_sync(self.cloud_sync.settings())
                     && self.cloud_sync.v4_preview.is_some()
                 {
                     self.cloud_sync_preview(can_run_enabled_actions, cx)
@@ -888,33 +895,13 @@ fn cloud_sync_drive_validation_key(
 }
 
 fn cloud_sync_action_button(
-    palette: ThemePalette,
+    _palette: ThemePalette,
     id: &'static str,
     label: impl Into<SharedString>,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label: SharedString = label.into();
-    let hover = palette.hover;
-    div()
-        .id(id)
-        .h(px(28.))
-        .px_3()
-        .flex()
-        .items_center()
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.surface_elevated))
-        .text_color(rgb(palette.text))
-        .text_xs()
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(move |this| this.bg(rgb(hover)))
-                .on_click(on_click)
-        })
-        .child(label)
+    settings_button(id, label, on_click).disabled(!enabled)
 }
 
 fn cloud_sync_status_item(

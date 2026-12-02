@@ -282,10 +282,28 @@ pub(super) fn connection_editor_ssh_section(
             .flex_col()
             .gap_3()
             .child(ssh_basic(section, cx))
-            .child(ssh_authentication(section, labels.otp, options.auth, cx)),
+            .child(ssh_authentication(section, labels.otp, options.auth, cx))
+            .when(
+                section.editor.kind == crate::models::ConnectionKindTab::Et,
+                |panel| panel.child(super::et::settings(section, cx)),
+            )
+            .when(
+                section.editor.kind == crate::models::ConnectionKindTab::Mosh,
+                |panel| panel.child(super::mosh::settings(section, cx)),
+            ),
         ConnectionEditorSection::Network => ssh_network(section, labels.proxy, labels.jump, cx),
         ConnectionEditorSection::Forwarding => ssh_forwarding(section, cx),
         ConnectionEditorSection::PostLogin => ssh_post_login(section, cx),
+        ConnectionEditorSection::Terminal
+            if section.editor.kind == crate::models::ConnectionKindTab::Et =>
+        {
+            super::et::terminal(section, cx)
+        }
+        ConnectionEditorSection::Terminal
+            if section.editor.kind == crate::models::ConnectionKindTab::Mosh =>
+        {
+            super::mosh::terminal(section, cx)
+        }
         ConnectionEditorSection::Terminal => ssh_terminal(section, cx),
         ConnectionEditorSection::Sftp => ssh_sftp(section, cx),
         ConnectionEditorSection::Algorithms => ssh_algorithms(section, cx),
@@ -463,6 +481,28 @@ fn ssh_authentication(
                                     )),
                             ),
                     )
+                    .child(
+                        NyaCheckbox::new("connection-agent-auth-restricted")
+                            .label(t!("dialog.sshAgentAuthRestricted"))
+                            .checked(!editor.agent_auth_policy.is_all())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_connection_editor_agent_auth_restricted(*checked, cx);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(rgb(palette.text_muted))
+                        .child(t!("dialog.sshAgentAuthPolicyDescription")))
+                    .when(!editor.agent_auth_policy.is_all(), |this| {
+                        let count = match &editor.agent_auth_policy {
+                            nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy::Allowlist { fingerprints } => fingerprints.len(),
+                            _ => 0,
+                        };
+                        this.child(nyaterm_ui::NyaButton::new(
+                            "connection-agent-auth-identities",
+                            t!("dialog.sshAgentAuthChoose", count = count.to_string()),
+                        ).on_click(cx.listener(|this, _, _, cx| {
+                            this.open_connection_editor_auth_identity_picker(cx);
+                        })))
+                    })
                     .when(
                         matches!(
                             editor.agent_endpoint,
@@ -979,7 +1019,8 @@ fn ssh_forwarding(
                                                             .min_w_0()
                                                             .text_xs()
                                                             .text_color(rgb(palette.text))
-                                                            .child(t!("dialog.sshAgentStoredKeysSource")),
+                                                            .child(t!("dialog.sshAgentStoredKeysSource"))
+                                                            .child(div().text_xs().text_color(rgb(palette.text_muted)).child(t!("sshAuth.securityKeyForwardingHelp"))),
                                                     )
                                                     .child(crate::features::pages::settings::settings_switch(
                                                         palette,
@@ -1305,16 +1346,24 @@ fn ssh_sftp(
                     );
                 }),
             ))
-            .child(connection_editor_select(
-                ConnectionEditorRenderContext {
-                    palette,
-                    fields,
-                    cx,
+            .when(
+                !matches!(
+                    editor.kind,
+                    crate::models::ConnectionKindTab::Mosh | crate::models::ConnectionKindTab::Et
+                ),
+                |panel| {
+                    panel.child(connection_editor_select(
+                        ConnectionEditorRenderContext {
+                            palette,
+                            fields,
+                            cx,
+                        },
+                        "connection-editor-sftp-cwd",
+                        t!("dialog.sftpCwdFollowMode"),
+                        ConnectionEditorSelect::SftpCwdFollowMode,
+                    ))
                 },
-                "connection-editor-sftp-cwd",
-                t!("dialog.sftpCwdFollowMode"),
-                ConnectionEditorSelect::SftpCwdFollowMode,
-            ))
+            )
             .child(editor_stepper_field(
                 palette,
                 t!("dialog.sftpShellDetectionTimeout"),
@@ -1426,6 +1475,39 @@ fn ssh_algorithms(
                         .text_color(rgb(palette.text_muted))
                         .child(mode_description),
                 )
+                .child(
+                    nyaterm_ui::NyaButton::new(
+                        "connection-editor-ssh-gm-preset",
+                        t!("dialog.algorithmPresetGm"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_connection_editor_select_value(
+                            ConnectionEditorSelect::SshAlgorithmMode,
+                            Some("gm"),
+                            cx,
+                        );
+                    })),
+                )
+                .when(!editor.defaults_mode, |view| {
+                    view.child(editor_switch_row(
+                        palette,
+                        "connection-editor-short-rsa",
+                        t!("dialog.allowShortRsaHostKeys"),
+                        editor.allow_short_rsa_host_keys,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_connection_editor_flag(
+                                ConnectionEditorToggle::AllowShortRsaHostKeys,
+                                cx,
+                            )
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(palette.warning))
+                            .child(t!("dialog.allowShortRsaHostKeysDesc")),
+                    )
+                })
                 .when(editor.ssh_algorithm_mode == "custom", |this| {
                     this.child(algorithm_tabs).child(ssh_algorithm_list(
                         palette,

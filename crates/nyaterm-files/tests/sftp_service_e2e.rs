@@ -26,7 +26,12 @@ impl SftpDuplicateResolver for OverwriteRootDirectory {
 }
 
 impl SshHostKeyVerifier for AcceptEphemeralHostKey {
-    fn verify(&self, _host_key: &SshHostKey) -> Result<SshHostKeyDecision, String> {
+    fn verify(&self, host_key: &SshHostKey) -> Result<SshHostKeyDecision, String> {
+        if let Ok(expected) = env::var("NYATERM_TEST_SFTP_KEY")
+            && host_key.key_base64 != expected
+        {
+            return Ok(SshHostKeyDecision::Reject("unexpected fixture key".into()));
+        }
         Ok(SshHostKeyDecision::Accept)
     }
 }
@@ -47,9 +52,19 @@ fn test_config() -> SshSessionConfig {
             .expect("NYATERM_TEST_SFTP_PORT must be a valid port"),
         host_key_alias: None,
         username: required_env("NYATERM_TEST_SFTP_USERNAME"),
-        password: Some(required_env("NYATERM_TEST_SFTP_PASSWORD").into()),
-        key_auth: None,
+        password: env::var_os("NYATERM_TEST_SFTP_PRIVATE_KEY_FILE")
+            .is_none()
+            .then(|| required_env("NYATERM_TEST_SFTP_PASSWORD").into()),
+        key_auth: env::var_os("NYATERM_TEST_SFTP_PRIVATE_KEY_FILE").map(|path| {
+            nyaterm_transport::SshKeyAuthConfig {
+                key_data: fs::read_to_string(path).unwrap().into(),
+                passphrase: env::var_os("NYATERM_TEST_SFTP_KEY_PASSWORD_FILE")
+                    .map(|path| fs::read_to_string(path).unwrap().into()),
+                cert_data: None,
+            }
+        }),
         agent_auth: false,
+        agent_auth_policy: Default::default(),
         agent_endpoint: Default::default(),
         agent_forwarding: false,
         agent_forwarding_config: None,
@@ -60,13 +75,27 @@ fn test_config() -> SshSessionConfig {
         proxy: None,
         allow_none_auth: false,
         profile: Default::default(),
+        allow_short_rsa_host_keys: false,
         ssh_compatibility_mode: false,
         backspace_mode: "del".to_string(),
         term: "xterm-256color".to_string(),
         x11_forwarding: false,
         x11_display: String::new(),
+        x11_provider: None,
+        x11_connection: None,
         encoding: "UTF-8".to_string(),
-        ssh_algorithms: None,
+        ssh_algorithms: env::var_os("NYATERM_TEST_SFTP_GM").map(|_| {
+            let gm = &nyaterm_transport::supported_ssh_algorithms().gm;
+            nyaterm_transport::SshAlgorithmPreferences {
+                mode: nyaterm_transport::SshAlgorithmMode::Custom,
+                kex: gm.kex.clone(),
+                ciphers: env::var("NYATERM_TEST_SFTP_GM_CIPHER")
+                    .map(|cipher| vec![cipher])
+                    .unwrap_or_else(|_| gm.ciphers.clone()),
+                macs: gm.macs.clone(),
+                host_keys: gm.host_keys.clone(),
+            }
+        }),
         sftp: SftpSettings::default(),
         deferred_pty: true,
         terminal_shell_integration: true,
@@ -79,6 +108,7 @@ fn test_config() -> SshSessionConfig {
         host_key_verifier: Some(Arc::new(AcceptEphemeralHostKey)),
         credential_provider: None::<Arc<dyn SshCredentialProvider>>,
         agent_prompt_provider: None,
+        security_keys: None,
         otp_provider: None::<Arc<dyn SshOtpProvider>>,
     }
 }
@@ -123,13 +153,20 @@ fn sftp_service_round_trips_file_manager_operations() -> anyhow::Result<()> {
         service.download_file(&uploaded_file, &local_download)?;
         anyhow::ensure!(fs::read_to_string(&local_download)? == "uploaded through SFTP\n");
 
+        // Large enough to cross the fixture's 16 KiB rekey limit in both directions.
+        let binary: Vec<u8> = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
+        fs::write(&local_source, &binary)?;
+        service.upload_file(&local_source, &uploaded_file)?;
+        service.download_file(&uploaded_file, &local_download)?;
+        anyhow::ensure!(fs::read(&local_download)? == binary);
+
         let entries = service.list_dir(&remote_dir)?;
         anyhow::ensure!(entries.iter().any(|entry| entry.name == "file10.txt"));
         anyhow::ensure!(entries.iter().any(|entry| entry.name == "uploaded.txt"));
         anyhow::ensure!(!entries.iter().any(|entry| entry.name == "file2.txt"));
 
         // Exercise actual directory enumeration, deferred downloads, and commit together.
-        // Invalid local names on ignored links must not abort the regular-file downloads.
+        // File links are materialized under their link names alongside regular files.
         let collision_dir = format!("{remote_dir}/collisions");
         service.create_dir_path(&collision_dir, None)?;
         for (name, contents) in [("foo", "first"), ("foo(1)", "second")] {
@@ -137,8 +174,7 @@ fn sftp_service_round_trips_file_manager_operations() -> anyhow::Result<()> {
             service.create_file_path(&path, None)?;
             service.write_text_file(&path, contents, None, None, true)?;
         }
-        service.create_symlink_path(format!("{collision_dir}/bad\\link"), "foo")?;
-        service.create_symlink_path(format!("{collision_dir}/CON"), "foo")?;
+        service.create_symlink_path(format!("{collision_dir}/cert.pem"), "foo")?;
         let collision_target = local_dir.join("collisions");
         fs::create_dir(&collision_target)?;
         fs::write(collision_target.join("foo"), b"existing")?;
@@ -159,7 +195,26 @@ fn sftp_service_round_trips_file_manager_operations() -> anyhow::Result<()> {
             .map(|entry| fs::read(entry?.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         contents.sort();
-        anyhow::ensure!(contents == [b"first".to_vec(), b"second".to_vec()]);
+        anyhow::ensure!(contents == [b"first".to_vec(), b"first".to_vec(), b"second".to_vec()]);
+        // Links that now participate in downloads must pass the same local name
+        // validation as regular files, before any queued content is written.
+        service.create_symlink_path(format!("{collision_dir}/bad\\link"), "foo")?;
+        anyhow::ensure!(
+            service
+                .download_path_with_progress_and_path_options(
+                    &collision_dir,
+                    &collision_target,
+                    SftpTransferControl::default(),
+                    SftpPathTransferOptions::new(
+                        SftpDuplicatePolicy::Overwrite,
+                        None,
+                        SftpTransferOptions::default()
+                    ),
+                    |_| {},
+                )
+                .is_err()
+        );
+        anyhow::ensure!(fs::read(collision_target.join("cert.pem"))? == b"first");
         Ok(())
     })();
 

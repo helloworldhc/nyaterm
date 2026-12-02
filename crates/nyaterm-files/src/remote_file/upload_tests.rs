@@ -57,19 +57,19 @@ impl Drop for RemoteDirectory {
     }
 }
 
-struct AcceptKey;
+pub(super) struct AcceptKey;
 impl SshHostKeyVerifier for AcceptKey {
     fn verify(&self, _key: &SshHostKey) -> Result<SshHostKeyDecision, String> {
         Ok(SshHostKeyDecision::Accept)
     }
 }
 
-struct ShellPeer {
-    channels: HashMap<ChannelId, Channel<Msg>>,
-    pending: HashMap<ChannelId, (String, Vec<u8>)>,
-    directory: Arc<Mutex<String>>,
-    prefix: Arc<Mutex<String>>,
-    commands: Arc<Mutex<Vec<String>>>,
+pub(super) struct ShellPeer {
+    pub(super) channels: HashMap<ChannelId, Channel<Msg>>,
+    pub(super) pending: HashMap<ChannelId, (String, Vec<u8>)>,
+    pub(super) directory: Arc<Mutex<String>>,
+    pub(super) prefix: Arc<Mutex<String>>,
+    pub(super) commands: Arc<Mutex<Vec<String>>>,
 }
 
 impl russh::server::Handler for ShellPeer {
@@ -191,6 +191,7 @@ async fn posix_shell_upload_preserves_metadata_through_public_entry_points() {
             *service.selected.lock().unwrap() = Some(backend);
             commands.lock().unwrap().clear();
             service.shell(backend).probe().unwrap();
+            crate::ftp::tests::assert_remote_roundtrip(Arc::new(service.clone()), &format!("{root}/ftp-copy"));
             for mode in ["755", "640", "6755", "7644"] {
                 for with_progress in [false, true] {
                     *prefix.lock().unwrap() = String::new();

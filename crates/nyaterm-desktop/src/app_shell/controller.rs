@@ -30,6 +30,8 @@ use std::collections::VecDeque;
 mod auto_sync;
 mod bootstrap;
 mod configuration_replacement;
+pub(crate) mod idle_lock;
+pub(crate) mod mcp_http;
 pub(crate) mod native_menu;
 mod restart;
 mod shutdown;
@@ -46,6 +48,8 @@ mod tray_tests;
 mod updates;
 mod window_decorations;
 mod workspaces;
+#[cfg(test)]
+mod x11_tests;
 
 use auto_sync::AutoSyncCoordinator;
 #[cfg(test)]
@@ -104,11 +108,12 @@ pub struct DesktopController {
     windows: HashMap<WorkspaceId, WorkspaceWindow>,
     pending_tab_moves: HashMap<WorkspaceId, MoveTabTreeRequest>,
     tab_drag: TabDragCoordinator,
-    /// Workspaces whose settings tab is open, oldest first. The last entry owns
-    /// the process-wide settings preview.
-    settings_owners: Vec<WorkspaceId>,
+    /// The workspace that owns the process-wide settings editor. Settings are
+    /// global, so only one window may hold a draft at a time.
+    settings_owner: Option<WorkspaceId>,
     tray: Option<SystemTray>,
     screen_locked: bool,
+    idle_lock: idle_lock::IdleLockCoordinator,
     most_recent_workspace_id: Option<WorkspaceId>,
     recent_activations: RecentActivationCache,
     recent_connections: nyaterm_core::activation::RecentConnectionRequests,
@@ -119,14 +124,23 @@ pub struct DesktopController {
     bootstrap_in_flight: bool,
     process_state: Option<gpui::Entity<ProcessStateStore>>,
     update_store: gpui::Entity<UpdateStore>,
+    x11_service: std::sync::Arc<crate::features::session::x11_service::X11Service>,
     plugin_process: gpui::Entity<crate::features::plugins::PluginProcess>,
     shared_refresh_generation: u64,
     applied_shared_refresh_generation: u64,
     auto_sync: AutoSyncCoordinator,
+    http_mcp: mcp_http::HttpMcpState,
     native_menu: native_menu::NativeMenuState,
 }
 
 impl DesktopController {
+    pub(in crate::app_shell) fn android_devices(
+        &self,
+        cx: &gpui::App,
+    ) -> nyaterm_android::devices::SharedDeviceService {
+        self.session_hub.read(cx).android_devices()
+    }
+
     pub fn new(runtime: AppRuntime, mut startup: AppShellStartup, cx: &mut Context<Self>) -> Self {
         let device_windows = startup.device_windows.clone();
         let pending_bootstrap = startup.take_pending_bootstrap();
@@ -135,6 +149,7 @@ impl DesktopController {
             .map_or(0, |store| store.sync_mutation_generation());
         Self {
             ai_runtime: crate::ai_runtime::AiRuntime::new(),
+            x11_service: crate::features::session::x11_service::X11Service::new(cx),
             native_menu: Default::default(),
             plugin_process: cx
                 .new(|cx| crate::features::plugins::PluginProcess::new(runtime.clone(), cx)),
@@ -149,9 +164,11 @@ impl DesktopController {
             windows: HashMap::new(),
             pending_tab_moves: HashMap::new(),
             tab_drag: TabDragCoordinator::default(),
-            settings_owners: Vec::new(),
+            settings_owner: None,
+            http_mcp: Default::default(),
             tray: None,
             screen_locked: false,
+            idle_lock: idle_lock::IdleLockCoordinator::new(cx),
             recent_activations: RecentActivationCache::default(),
             recent_connections: Default::default(),
             closing_workspaces: HashSet::new(),
@@ -258,9 +275,39 @@ impl DesktopController {
         self.plugin_process.clone()
     }
 
+    pub(crate) fn x11_service(
+        &self,
+    ) -> std::sync::Arc<crate::features::session::x11_service::X11Service> {
+        self.x11_service.clone()
+    }
+
+    pub(crate) fn x11_prompt_app(
+        &self,
+        preferred: WorkspaceId,
+        cx: &gpui::App,
+    ) -> Option<gpui::WeakEntity<crate::features::NyaTermApp>> {
+        std::iter::once(preferred)
+            .chain(self.most_recent_workspace_id)
+            .chain(self.windows.keys().copied())
+            .filter(|id| !self.closing_workspaces.contains(id))
+            .find_map(|id| {
+                self.windows
+                    .get(&id)?
+                    .shell
+                    .upgrade()?
+                    .read(cx)
+                    .app
+                    .as_ref()
+                    .map(|app| app.downgrade())
+            })
+    }
+
     pub(crate) fn shutdown_plugins(&self, cx: &mut gpui::App) -> Task<()> {
         let service = self.plugin_process.read(cx).service();
+        let x11 = self.x11_service.clone();
+        x11.manager.begin_shutdown();
         cx.background_executor().spawn(async move {
+            x11.manager.shutdown();
             if let Some(service) = service {
                 service.shutdown();
             }

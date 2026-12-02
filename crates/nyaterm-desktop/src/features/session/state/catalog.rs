@@ -49,6 +49,8 @@ pub(super) struct SessionCatalogTransferEntry {
 #[derive(Default)]
 pub(super) struct ActiveSessionState {
     pub(super) id: Option<String>,
+    // Detect switching away and back while a secret-send authorization is pending.
+    selection_generation: u64,
     /// Previously activated sessions, least recent first, never containing `id`.
     /// Closing the active tab hands over to the last live entry so focus returns
     /// to where the user came from instead of the leftmost tab.
@@ -91,6 +93,22 @@ pub(super) fn session_info_from_metadata(
             cols: config.cols,
             rows: config.rows,
         },
+        SessionLaunchConfig::Et(config) => SessionInfo {
+            id: session_id.to_owned(),
+            name: config.ssh.name.clone(),
+            kind: SessionKind::Et,
+            working_dir: None,
+            cols: config.ssh.cols,
+            rows: config.ssh.rows,
+        },
+        SessionLaunchConfig::Mosh(config) => SessionInfo {
+            id: session_id.to_owned(),
+            name: config.ssh.name.clone(),
+            kind: SessionKind::Mosh,
+            working_dir: None,
+            cols: config.ssh.cols,
+            rows: config.ssh.rows,
+        },
         SessionLaunchConfig::Ssh(config) => SessionInfo {
             id: session_id.to_string(),
             name: config.name.clone(),
@@ -127,10 +145,26 @@ pub(super) fn session_info_from_metadata(
             cols: u16::try_from(config.display.width).unwrap_or(u16::MAX),
             rows: u16::try_from(config.display.height).unwrap_or(u16::MAX),
         },
+        SessionLaunchConfig::Spice(config) => SessionInfo {
+            id: session_id.to_string(),
+            name: config.name.clone(),
+            kind: SessionKind::Spice,
+            working_dir: None,
+            cols: 80,
+            rows: 24,
+        },
         SessionLaunchConfig::Vnc(config) => SessionInfo {
             id: session_id.to_string(),
             name: config.name.clone(),
             kind: SessionKind::Vnc,
+            working_dir: None,
+            cols: 80,
+            rows: 24,
+        },
+        SessionLaunchConfig::Ftp(config) => SessionInfo {
+            id: session_id.to_string(),
+            name: config.name.clone(),
+            kind: SessionKind::Ftp,
             working_dir: None,
             cols: 80,
             rows: 24,
@@ -144,6 +178,21 @@ pub(super) fn session_info_from_metadata(
 pub(super) const ACTIVE_HISTORY_LIMIT: usize = 64;
 
 impl SessionFeatureState {
+    fn renew_input_instance(&mut self, id: &str) {
+        self.next_input_instance = self
+            .next_input_instance
+            .checked_add(1)
+            .expect("session generation exhausted");
+        self.input_instances
+            .insert(id.to_string(), self.next_input_instance);
+    }
+
+    pub(in crate::features) fn input_instance(&self, id: &str) -> Option<u64> {
+        (self.has_session(id) && !self.is_disconnected(id) && !self.session_is_busy(id))
+            .then(|| self.input_instances.get(id).copied())
+            .flatten()
+    }
+
     pub(crate) fn can_transfer_sessions(&self, session_ids: &[String]) -> Result<(), &'static str> {
         if self.start.has_pending() {
             return Err("wait for the session connection attempt to finish");
@@ -198,6 +247,7 @@ impl SessionFeatureState {
             .collect::<Vec<_>>();
         let mut entries = Vec::with_capacity(session_ids.len());
         for session_id in session_ids {
+            self.input_instances.remove(session_id);
             let metadata = self.metadata.remove(session_id)?;
             if let Some(files) = self.protocols.remote_files.get_mut(session_id) {
                 files.cancel_pending();
@@ -218,7 +268,10 @@ impl SessionFeatureState {
                 command_history: self.command_history.remove(session_id),
                 busy_action: self.busy_actions.remove(session_id),
                 remote_file: self.protocols.remote_files.remove(session_id),
-                ssh_connection: self.protocols.ssh_connections.remove(session_id),
+                ssh_connection: {
+                    self.protocols.resilient_auxiliary.remove(session_id);
+                    self.protocols.ssh_connections.remove(session_id)
+                },
                 xymodem: self.protocols.xymodem.remove(session_id),
                 zmodem: self.protocols.zmodem.remove(session_id),
                 trzsz: self.protocols.trzsz.remove(session_id),
@@ -232,13 +285,14 @@ impl SessionFeatureState {
             .as_ref()
             .is_some_and(|id| selected.contains(id))
         {
-            self.active.id = None;
+            self.clear_active_session();
         }
         let mut pending_events = VecDeque::new();
         let mut retained_events = VecDeque::new();
         while let Some(event) = self.events.pending.pop_front() {
             let session_id = match &event {
-                SessionEvent::Output { session_id, .. }
+                SessionEvent::MoshFrame { session_id, .. }
+                | SessionEvent::Output { session_id, .. }
                 | SessionEvent::OutputBoundary { session_id, .. }
                 | SessionEvent::OutputDropped { session_id, .. }
                 | SessionEvent::CwdChanged { session_id, .. }
@@ -276,6 +330,7 @@ impl SessionFeatureState {
             .min(self.order.len());
         for entry in bundle.entries {
             let session_id = entry.session_id;
+            self.renew_input_instance(&session_id);
             self.metadata.insert(session_id.clone(), entry.metadata);
             if let Some(notices) = entry.notices {
                 self.notices.insert(session_id.clone(), notices);
@@ -458,11 +513,18 @@ impl SessionFeatureState {
         session_id: &str,
     ) -> Option<FileBrowserBackendKind> {
         match self.session_info(session_id)?.kind {
-            SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen => {
-                Some(FileBrowserBackendKind::Adb)
-            }
+            SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen => Some(
+                if self.metadata(session_id).is_some_and(
+                    |m| matches!(&m.launch_config, SessionLaunchConfig::AdbFiles(c) if c.is_mtp()),
+                ) {
+                    FileBrowserBackendKind::Mtp
+                } else {
+                    FileBrowserBackendKind::Adb
+                },
+            ),
             SessionKind::LocalPty => Some(FileBrowserBackendKind::Local),
-            SessionKind::Ssh => self
+            SessionKind::Ftp => Some(FileBrowserBackendKind::Remote),
+            SessionKind::Et | SessionKind::Mosh | SessionKind::Ssh => self
                 .metadata(session_id)
                 .and_then(|metadata| metadata.ssh_config.as_ref())
                 .filter(|config| config.remote_file_browser_enabled())
@@ -489,6 +551,13 @@ impl SessionFeatureState {
         session_id: impl Into<String>,
     ) -> Option<String> {
         let session_id = session_id.into();
+        if self.active.id.as_deref() != Some(session_id.as_str()) {
+            self.active.selection_generation = self
+                .active
+                .selection_generation
+                .checked_add(1)
+                .expect("session selection generation exhausted");
+        }
         let previous = self.active.id.replace(session_id.clone());
         // Keep the stack free of the session that just became active, then record
         // the one it replaced as the newest fallback.
@@ -515,8 +584,20 @@ impl SessionFeatureState {
         true
     }
     pub(in crate::features) fn clear_active_session(&mut self) -> Option<String> {
+        if self.active.id.is_some() {
+            self.active.selection_generation = self
+                .active
+                .selection_generation
+                .checked_add(1)
+                .expect("session selection generation exhausted");
+        }
         self.active.id.take()
     }
+
+    pub(in crate::features) fn selection_generation(&self) -> u64 {
+        self.active.selection_generation
+    }
+
     pub(in crate::features) fn session_order(&self) -> &[String] {
         &self.order
     }
@@ -621,6 +702,7 @@ impl SessionFeatureState {
         if !self.order.iter().any(|id| id == session_id) {
             self.order.push(session_id.to_string());
         }
+        self.renew_input_instance(session_id);
         self.metadata.insert(session_id.to_string(), metadata);
         if let Some(tab_placement) =
             tab_placement.map(|placement| self.start.resolve_placement(placement))
@@ -652,6 +734,7 @@ impl SessionFeatureState {
         session_id: &str,
         metadata: SessionRuntimeMetadata,
     ) {
+        self.renew_input_instance(session_id);
         self.metadata.insert(session_id.to_string(), metadata);
     }
     pub(in crate::features) fn replace_session_order_id(&mut self, old_id: &str, new_id: &str) {
@@ -833,6 +916,14 @@ impl SessionFeatureState {
                     None => shell.to_string(),
                 })
             }
+            SessionLaunchConfig::Et(config) => Some(format!(
+                "{}@{}:{}",
+                config.ssh.username, config.ssh.host, config.ssh.port
+            )),
+            SessionLaunchConfig::Mosh(config) => Some(format!(
+                "{}@{}:{}",
+                config.ssh.username, config.ssh.host, config.ssh.port
+            )),
             SessionLaunchConfig::Ssh(config) => Some(format!(
                 "{}@{}:{}",
                 config.username, config.host, config.port
@@ -848,6 +939,10 @@ impl SessionFeatureState {
             )),
             SessionLaunchConfig::Rdp(config) => Some(format!("{}:{}", config.host, config.port)),
             SessionLaunchConfig::Vnc(config) => Some(format!("{}:{}", config.host, config.port)),
+            SessionLaunchConfig::Spice(config) => config
+                .public_endpoint()
+                .map(|(host, port)| format!("{host}:{port}")),
+            SessionLaunchConfig::Ftp(config) => Some(format!("{}:{}", config.host, config.port)),
         }
     }
     pub(in crate::features) fn ssh_host(&self, session_id: &str) -> Option<String> {
@@ -894,6 +989,7 @@ impl SessionFeatureState {
                     crate::models::SessionLaunchConfig::Local(_)
                         | crate::models::SessionLaunchConfig::Rdp(_)
                         | crate::models::SessionLaunchConfig::Vnc(_)
+                        | crate::models::SessionLaunchConfig::Spice(_)
                 )
         })
     }
@@ -956,6 +1052,7 @@ impl SessionFeatureState {
         let was_disconnected = metadata.disconnected;
         metadata.disconnected = false;
         if was_disconnected {
+            self.renew_input_instance(session_id);
             self.notices.clear(session_id);
         }
         was_disconnected

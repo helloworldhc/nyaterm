@@ -92,7 +92,25 @@ pub(in crate::features) fn terminal_bounds_tracker_with_exclusion(
                 return;
             };
             let focus = input_entity.read(cx).terminal.input.focus.clone();
-            window.handle_input(&focus, ElementInputHandler::new(bounds, input_entity), cx);
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, input_entity.clone()),
+                cx,
+            );
+            let app = input_entity.read(cx);
+            let caret = focus.is_focused(window).then(|| {
+                ime.as_ref()
+                    .map(|layout| layout.range_bounds(app.terminal.input.ime.selection()))
+                    .unwrap_or_else(|| app.terminal_ime_anchor_bounds(bounds, cx))
+            });
+            if app.terminal.input.ime.observe_anchor(
+                app.session.active_id(),
+                caret,
+                bounds,
+                window.scale_factor(),
+            ) {
+                window.invalidate_character_coordinates();
+            }
             if let Some(ime) = ime {
                 ime.paint(window, cx);
             }
@@ -130,6 +148,13 @@ impl EntityInputHandler for NyaTermApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self
+            .terminal
+            .local_mode
+            .is_active_for(self.session.active_id())
+        {
+            return None;
+        }
         // GPUI's IME contract needs a valid insertion range even when there is
         // no marked text. This is also what lets CJK candidate windows anchor to
         // the terminal cursor instead of treating the surface as non-editable.
@@ -190,6 +215,11 @@ impl EntityInputHandler for NyaTermApp {
         let Some(session_id) = self.session.active_id_owned() else {
             return;
         };
+        if self.terminal.local_mode.is_active_for(Some(&session_id)) {
+            self.clear_terminal_composition(cx);
+            window.notify_text_input_changed(&self.terminal.input.focus);
+            return;
+        }
         self.terminal
             .input
             .ime

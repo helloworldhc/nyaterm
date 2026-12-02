@@ -1,7 +1,6 @@
 use super::DesktopController;
 use crate::features::WorkspaceCloseSnapshot;
 use crate::features::shell::tray::show_window as show_tray_window;
-use gpui::AppContext as _;
 use gpui::Context;
 use gpui::Task;
 use nyaterm_core::DeviceWindowManifest;
@@ -21,6 +20,15 @@ impl DesktopController {
         state: MainWindowState,
         generation: u64,
     ) -> Result<StoreTask<()>, StoreSubmitError> {
+        // Recovery and loading shells have no store runtime; window state is
+        // not persisted until the workspace is ready.
+        let Some(store) = self
+            .startup
+            .shared_store_runtime()
+            .map(|runtime| runtime.ui_client())
+        else {
+            return Err(StoreSubmitError::ShuttingDown);
+        };
         if let Some(existing) = self
             .device_windows
             .windows
@@ -39,11 +47,6 @@ impl DesktopController {
             self.device_windows.window_order.push(workspace_id);
         }
         self.device_windows.most_recent_workspace_id = self.most_recent_workspace_id;
-        let store = self
-            .startup
-            .shared_store_runtime()
-            .expect("desktop controller requires a store runtime")
-            .ui_client();
         let device_windows = self.device_windows.clone();
         let recent = self.most_recent_workspace_id;
         store.try_submit(
@@ -168,11 +171,13 @@ impl DesktopController {
             |id| self.windows.contains_key(&id),
         );
         device_windows.most_recent_workspace_id = next_recent;
-        let store = self
+        let Some(store) = self
             .startup
             .shared_store_runtime()
-            .expect("desktop controller requires a store runtime")
-            .ui_client();
+            .map(|runtime| runtime.ui_client())
+        else {
+            return Err(StoreSubmitError::ShuttingDown);
+        };
         let persisted_device_windows = device_windows.clone();
         let task = store.try_submit(
             0,
@@ -202,6 +207,7 @@ impl DesktopController {
         next_recent: Option<WorkspaceId>,
         cx: &mut Context<Self>,
     ) {
+        self.http_mcp_owner_closed(workspace_id, cx);
         self.tab_drag.close(workspace_id);
         let Some(entry) = self.windows.remove(&workspace_id) else {
             self.closing_workspaces.remove(&workspace_id);
@@ -304,6 +310,9 @@ impl DesktopController {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.update_store.read(cx).system_install_busy() {
+            return;
+        }
         self.request_native_menu_refresh(cx);
         self.tab_drag.cancel();
         if self.process_quitting {
@@ -325,14 +334,10 @@ impl DesktopController {
             })
             .collect::<Vec<_>>();
         // Route process quit through the settings owner so its theme draft is
-        // handled first; the dirty-draft gate then visits any other window that
-        // holds its own settings tab draft.
+        // handled first; the dirty-draft gate then checks every other window.
         let workspace_id = self
-            .settings_owners
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| ready.contains(id))
+            .settings_owner
+            .filter(|id| ready.contains(id))
             .or_else(|| {
                 ready.iter().copied().find(|id| {
                     self.windows.get(id).is_some_and(|entry| {
@@ -395,7 +400,10 @@ impl DesktopController {
     }
 
     pub fn request_quit_without_ready(&mut self, cx: &mut Context<Self>) {
-        if !self.begin_process_quit() {
+        if self.update_store.read(cx).system_install_busy() {
+            return;
+        }
+        if !self.begin_process_quit(cx) {
             return;
         }
         let operations = self.sync_operations();
@@ -451,7 +459,7 @@ impl DesktopController {
                         }
                         Err(error) => {
                             store_runtime.resume_after_failed_shutdown();
-                            controller.cancel_process_quit();
+                            controller.cancel_process_quit(cx);
                             if let Some(id) = workspace_id {
                                 controller.report_workspace_close_failure(
                                     id,
@@ -466,7 +474,7 @@ impl DesktopController {
             }
             Err(error) => {
                 store_runtime.resume_after_failed_shutdown();
-                self.cancel_process_quit();
+                self.cancel_process_quit(cx);
                 if let Some(id) = workspace_id {
                     self.report_workspace_close_failure(id, error.to_string(), cx);
                 }
@@ -475,7 +483,7 @@ impl DesktopController {
     }
 
     /// Run each workspace's unsaved-draft gate before releasing any process
-    /// resources. Covers editor documents and all per-window settings drafts.
+    /// resources. Covers editor documents and the process-wide settings draft.
     pub fn defer_quit_for_dirty_editors(
         &mut self,
         current: WorkspaceId,
@@ -490,7 +498,7 @@ impl DesktopController {
                 .update(cx, |shell, cx| {
                     shell.app.as_ref().is_some_and(|app| {
                         let app = app.read(cx);
-                        app.has_unconfirmed_editor_changes()
+                        app.has_unconfirmed_editor_changes(cx)
                             || app.has_unconfirmed_settings_changes()
                     })
                 })
@@ -528,7 +536,7 @@ impl DesktopController {
                 let _ = shell.update(cx, |shell, cx| {
                     shell.quit_requested = false;
                     if let Some(app) = &shell.app {
-                        app.update(cx, |app, _| app.cancel_editor_exit_approval());
+                        app.update(cx, |app, cx| app.cancel_editor_exit_approval(cx));
                     }
                 });
             }
@@ -663,6 +671,8 @@ impl DesktopController {
         else {
             return;
         };
+        self.stop_http_mcp(cx);
+        let http_shutdown = self.http_mcp.previous.take();
         let started_at = std::time::Instant::now();
         tracing::info!(
             pid = std::process::id(),
@@ -670,7 +680,11 @@ impl DesktopController {
             "shutdown stage started"
         );
         let store_runtime = self.startup.shared_store_runtime();
-        let cleanup = cx.background_spawn(async move {
+        let android_cleanup = crate::app_shell::android_shutdown::AndroidShutdown::begin(
+            self.session_hub.read(cx).android_devices(),
+        );
+        let cleanup = crate::app_shell::android_shutdown::spawn_cleanup(cx, move || {
+            android_cleanup.finish();
             cleanup();
             if let Some(store) = store_runtime {
                 let _ = store.close_blocking();
@@ -678,6 +692,9 @@ impl DesktopController {
         });
         cx.spawn(async move |this, cx| {
             cleanup.await;
+            if let Some(shutdown) = http_shutdown {
+                let _ = shutdown.await;
+            }
             let _ = this.update(cx, |_, cx| {
                 tracing::info!(
                     pid = std::process::id(),

@@ -17,7 +17,6 @@ use crate::features::shell::event_pump::helpers::{
 };
 use crate::features::{
     NyaTermApp, session::credential_prompt_target, session::keyboard_interactive_prompt_target,
-    text_inputs::TextInputSetup,
 };
 use crate::models::HeaderStatusMode;
 
@@ -318,10 +317,6 @@ impl NyaTermApp {
         }
     }
 
-    pub(in crate::features) fn mark_user_activity(&mut self) {
-        self.security.record_screen_lock_user_activity();
-    }
-
     pub(in crate::features) fn arm_terminal_input_wake(&mut self, cx: &mut Context<Self>) {
         self.mark_terminal_input_latency_activity(cx);
         self.shell.runtime.terminal_input_wake_generation = self
@@ -467,30 +462,23 @@ impl NyaTermApp {
             .should_log(key, now, SLOW_DIAGNOSTIC_THROTTLE)
     }
 
+    #[cfg(test)]
     pub(in crate::features) fn lock_screen_for_idle(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.cancel_file_sudo_prompt(cx);
-        self.hide_secret_inputs(cx);
-        self.security.remember_screen_lock_focus(window.focused(cx));
-        self.security.activate_idle_screen_lock();
-        self.forget_text_inputs("security.unlock.password");
-        self.forget_text_inputs("security.editor.");
-        self.connection_state.clear_editor_secrets(cx);
-        nyaterm_ui::NyaDialogWindowExt::close_all_nya_dialogs(window, cx);
-        self.forget_text_inputs("lock-screen.password");
+        self.apply_shared_screen_lock_for_reason(
+            true,
+            crate::app_shell::idle_lock::ScreenLockReason::Idle,
+            window,
+            cx,
+        );
+        self.broadcast_screen_lock(true, cx);
         self.shell.set_status(format!(
             "screen locked after {} minute(s) idle",
             self.settings.summary().idle_lock_minutes
         ));
-        if self.settings.summary().has_master_password {
-            let field = self.text_input("lock-screen.password", "", TextInputSetup::masked(), cx);
-            window.focus(&field.read(cx).focus_handle(), cx);
-        } else {
-            window.focus(self.security.screen_lock_focus(), cx);
-        }
         true
     }
 
@@ -562,23 +550,18 @@ impl NyaTermApp {
     }
 
     pub(in crate::features) fn header_status_needs_stats(&self) -> bool {
-        self.settings.summary().ui_header_status_visible
-            && matches!(
-                HeaderStatusMode::from_setting(&self.settings.summary().ui_header_status_mode),
-                HeaderStatusMode::Resources | HeaderStatusMode::Host
-            )
+        let context = self.session_toolbar_context();
+        context.displays(HeaderStatusMode::Resources) || context.displays(HeaderStatusMode::Host)
     }
 
     pub(in crate::features) fn header_status_needs_gpu(&self) -> bool {
-        self.settings.summary().ui_header_status_visible
-            && HeaderStatusMode::from_setting(&self.settings.summary().ui_header_status_mode)
-                == HeaderStatusMode::Gpu
+        self.session_toolbar_context()
+            .displays(HeaderStatusMode::Gpu)
     }
 
     pub(in crate::features) fn header_status_needs_npu(&self) -> bool {
-        self.settings.summary().ui_header_status_visible
-            && HeaderStatusMode::from_setting(&self.settings.summary().ui_header_status_mode)
-                == HeaderStatusMode::Npu
+        self.session_toolbar_context()
+            .displays(HeaderStatusMode::Npu)
     }
 
     fn pending_session_auth_wait(&self) -> Option<PendingSessionAuthWait> {
@@ -620,8 +603,7 @@ mod tests {
     use crate::entities::{OverlayStore, StartupRestoreStore, UiStoreHandles};
     use crate::features::NyaTermApp;
     use crate::models::{
-        GithubGistAuthEvent, GithubGistAuthJobEvent, RecordingHistorySearchEvent,
-        RecordingWriteEvent, SessionLaunchConfig, SessionRuntimeMetadata, TerminalSearchMode,
+        GithubGistAuthEvent, GithubGistAuthJobEvent, SessionLaunchConfig, SessionRuntimeMetadata,
     };
 
     use super::helpers::{
@@ -972,48 +954,6 @@ mod tests {
                 Some(rust_i18n::t!("settings.githubGistSlowDown").as_ref()),
                 "the polling event should already be applied"
             );
-        });
-    }
-
-    /// The recording-history reply path, which used to lean on a quiet-gate term.
-    /// Delivery wiring is covered by the gist test above; what is specific here is
-    /// which replies get applied.
-    #[test]
-    fn recording_history_replies_apply_only_for_the_outstanding_query() {
-        let mut cx = TestAppContext::single();
-        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-        let app = quiet_app_with_visible_session(&mut cx);
-        cx.update_entity(&app, |app, cx| {
-            app.terminal.open_search_for_test();
-            app.terminal.set_search_mode(TerminalSearchMode::History);
-            app.apply_terminal_search_query("needle".to_string(), cx);
-            let key = app
-                .terminal_history_search_key()
-                .expect("the fixture should arm a history search");
-
-            let mut stale_key = key.clone();
-            stale_key.query = "haystack".to_string();
-            assert!(
-                !app.apply_recording_write_event(RecordingWriteEvent::HistorySearch(
-                    RecordingHistorySearchEvent {
-                        key: stale_key,
-                        result: Err("stale".to_string()),
-                    }
-                )),
-                "a reply for a query the user has moved on from must be dropped"
-            );
-            assert!(app.terminal_history_search_pending_for_current_query());
-
-            assert!(
-                app.apply_recording_write_event(RecordingWriteEvent::HistorySearch(
-                    RecordingHistorySearchEvent {
-                        key,
-                        result: Err("no recordings".to_string()),
-                    }
-                )),
-                "the outstanding query's reply must settle it"
-            );
-            assert!(!app.terminal_history_search_pending_for_current_query());
         });
     }
 }

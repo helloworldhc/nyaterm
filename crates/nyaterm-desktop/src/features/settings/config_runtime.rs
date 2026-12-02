@@ -198,7 +198,6 @@ impl NyaTermApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.mark_user_activity();
         if !self.settings.snapshot_password_prompt_active() {
             return false;
         }
@@ -230,7 +229,7 @@ impl NyaTermApp {
         if !self.settings.apply_snapshot_password_input(text) {
             return;
         }
-        self.mark_user_activity();
+
         cx.notify();
     }
 
@@ -649,6 +648,7 @@ impl NyaTermApp {
         self.recording
             .set_memory_limit(self.settings.summary().recording_memory_limit_bytes as usize);
         self.ai.replace_settings_config(snapshot.ai_settings, true);
+        self.schedule_http_mcp(false, cx);
         self.sync_ai_drafts_from_active_profile();
         self.settings.rebase_master_password();
         self.cloud_sync
@@ -753,14 +753,12 @@ impl NyaTermApp {
             )
         {
             let mut settings = snapshot.settings.clone();
-            let local = self.settings.summary();
-            settings.ui_left_panel_width = local.ui_left_panel_width;
-            settings.ui_right_panel_width = local.ui_right_panel_width;
-            settings.ui_quick_cmd_height = local.ui_quick_cmd_height;
-            settings.ui_active_left_panel = local.ui_active_left_panel.clone();
-            settings.ui_active_right_panel = local.ui_active_right_panel.clone();
-            settings.ui_left_panel_collapsed = local.ui_left_panel_collapsed;
-            settings.ui_right_panel_collapsed = local.ui_right_panel_collapsed;
+            // Apply publishes a shared refresh too; it must not replace layout
+            // that is still local or waiting for the workspace debounce.
+            super::settings_runtime::draft::copy_workspace_state(
+                &mut settings,
+                self.settings.summary(),
+            );
             self.settings
                 .replace_keyword_config(snapshot.keyword_highlights.clone());
             self.apply_gpui_settings(settings, cx);
@@ -780,7 +778,9 @@ impl NyaTermApp {
         if !settings_blocked
             && matches!(event.domain, SharedStateDomain::Ai | SharedStateDomain::All)
         {
+            let previous_mcp = self.http_mcp_settings();
             self.ai.replace_settings_config(snapshot.ai_settings, true);
+            self.reconcile_mcp_after_shared_settings(&previous_mcp, cx);
             self.sync_ai_drafts_from_active_profile();
         }
         if !settings_blocked

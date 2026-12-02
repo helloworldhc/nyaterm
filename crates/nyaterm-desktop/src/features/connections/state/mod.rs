@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Pixels, SharedString, Subscription,
 };
+pub(in crate::features) use nyaterm_core::connection_list::ConnectionListRowsKey;
+use nyaterm_core::connection_list::ConnectionListSectionKey;
 use nyaterm_core::connection_search::normalize_connection_search_query;
 use nyaterm_core::{AppSettingsSummary, ConnectionType, Group, SavedConnection};
 use nyaterm_ui::{ChildWindowSlot, NyaWindowHandle};
@@ -51,15 +53,16 @@ use self::password::EditorPasswordState;
 
 use self::editor_logic::{
     ConnectionEditorPlaceholder, add_connection_editor_agent_endpoint,
-    apply_connection_editor_shell_path, apply_connection_editor_working_dir,
-    clear_connection_editor_runtime_state, commit_connection_editor_new_group,
-    connection_editor_inline_panel_draft, editor_field_seeds, forwarding_endpoint_field_seeds,
-    insert_connection_editor_description_newline, move_connection_editor_agent_endpoint,
-    move_connection_editor_ssh_algorithm, remove_connection_editor_agent_endpoint,
-    select_connection_editor_agent_endpoint, select_saved_connection_after_editor_save,
-    set_connection_editor_agent_endpoint_type, set_connection_editor_error,
-    set_connection_editor_field_text, set_connection_editor_forwarding_endpoint_field,
-    set_connection_editor_icon, set_connection_editor_icon_auto_detect, set_connection_editor_kind,
+    apply_connection_editor_custom_drive_path, apply_connection_editor_shell_path,
+    apply_connection_editor_working_dir, clear_connection_editor_runtime_state,
+    commit_connection_editor_new_group, connection_editor_inline_panel_draft, editor_field_seeds,
+    forwarding_endpoint_field_seeds, insert_connection_editor_description_newline,
+    move_connection_editor_agent_endpoint, move_connection_editor_ssh_algorithm,
+    remove_connection_editor_agent_endpoint, select_connection_editor_agent_endpoint,
+    select_saved_connection_after_editor_save, set_connection_editor_agent_endpoint_type,
+    set_connection_editor_error, set_connection_editor_field_text,
+    set_connection_editor_forwarding_endpoint_field, set_connection_editor_icon,
+    set_connection_editor_icon_auto_detect, set_connection_editor_kind,
     set_connection_editor_password_source, set_connection_editor_select_value,
     set_connection_editor_serial_prompt_baud_rate, set_connection_editor_ssh_algorithm_enabled,
     set_connection_editor_ssh_algorithm_tab, set_connection_group_editor_error,
@@ -113,28 +116,6 @@ pub(in crate::features) struct ConnectionListModelSnapshot {
     pub rows: Arc<[ConnectionListRow]>,
     pub widest_row: Option<usize>,
     pub stats: ConnectionListModelStats,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ConnectionListSectionKey {
-    connections_revision: u64,
-    groups_revision: u64,
-    search_revision: u64,
-    sort_revision: u64,
-    query: String,
-    sort_mode: ConnectionSortMode,
-}
-
-/// The flat-row cache key, also the backbone of the panel snapshot key.
-///
-/// Complete by construction for what it covers: the catalog keeps its vectors
-/// private behind two mutators that both bump, and the four list revisions are
-/// bumped by the only methods that can change what they stand for.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::features) struct ConnectionListRowsKey {
-    section_key: ConnectionListSectionKey,
-    expanded_groups_revision: u64,
-    group_editor_revision: u64,
 }
 
 #[derive(Default)]
@@ -226,6 +207,11 @@ struct ConnectionEditorFeatureState {
     /// Generation of the in-flight save; cleared when the draft is replaced or
     /// closed, so a late store reply cannot finish or fail a different draft.
     save_in_flight: Option<u64>,
+    test_generation: u64,
+    /// Generation of the in-flight connection test, if any.
+    test_in_flight: Option<u64>,
+    /// Cancellation handle for the worker running the current test.
+    test_attempt: Option<nyaterm_transport::connection_attempt::ConnectionAttempt>,
 }
 
 struct ConnectionGroupEditorFeatureState {
@@ -324,6 +310,9 @@ impl ConnectionFeatureState {
                 group_select_trigger_bounds: None,
                 save_generation: 0,
                 save_in_flight: None,
+                test_generation: 0,
+                test_in_flight: None,
+                test_attempt: None,
             },
             group_editor: ConnectionGroupEditorFeatureState {
                 draft: None,
@@ -805,6 +794,7 @@ impl ConnectionFeatureState {
                     .placeholder(placeholder);
                 match field {
                     ConnectionEditorField::Description => input.multi_line(Some(2)),
+                    ConnectionEditorField::SpiceCaPem => input.multi_line(Some(6)),
                     ConnectionEditorField::PostLoginCommand => input.code(Some(4)).language("bash"),
                     _ => input,
                 }
@@ -848,7 +838,14 @@ impl ConnectionFeatureState {
         for (index, field, value, placeholder) in seeds {
             let key = (index, field);
             if let Some(entity) = self.editor.forwarding_endpoint_fields.get(&key) {
-                if entity.read(cx).value(cx) != value {
+                // The field owns its text while focused, including an IME
+                // preedit the draft has not seen yet. Value changes that come
+                // from the editor rebuild these entities instead.
+                let needs_sync = {
+                    let current = entity.read(cx);
+                    !current.has_focus() && current.value(cx) != value
+                };
+                if needs_sync {
                     entity.update(cx, |entity, cx| entity.set_content(&value, cx));
                 }
                 continue;
@@ -897,12 +894,13 @@ impl ConnectionFeatureState {
         }
     }
 
-    /// Push every draft value back into its field.
+    /// Push changed draft values back into their fields.
     ///
     /// For the changes the runtime makes on the draft's behalf — switching the
     /// connection kind rewrites the port — where the boxes would otherwise keep
-    /// showing what the draft no longer says. `set_content` is a no-op when the
-    /// text already matches, so this cannot disturb what is being typed.
+    /// showing what the draft no longer says. A focused text field owns its
+    /// edit and any IME preedit, so its new value is deferred until blur; a
+    /// committed edit supersedes the deferred value.
     pub fn sync_editor_fields_from_draft(&mut self, cx: &mut App) {
         let Some(draft) = self.editor.draft.as_ref() else {
             return;
@@ -912,9 +910,13 @@ impl ConnectionFeatureState {
                 continue;
             }
             if let Some(entity) = self.editor.fields.get(&field) {
-                entity.update(cx, |entity, cx| entity.set_content(&value, cx));
+                // Always call the helper: when the field already shows `value`
+                // it also clears a stale deferred value from an earlier draft.
+                entity.update(cx, |entity, cx| entity.sync_external_content(&value, cx));
             }
-            if let Some(entity) = self.editor.number_fields.get(&field) {
+            if let Some(entity) = self.editor.number_fields.get(&field)
+                && entity.read(cx).value(cx) != value
+            {
                 entity.update(cx, |entity, cx| entity.set_content(&value, cx));
             }
         }
@@ -944,12 +946,28 @@ impl ConnectionFeatureState {
         set_connection_editor_serial_prompt_baud_rate(&mut self.editor.draft, ask)
     }
 
+    pub fn set_mosh_prediction(&mut self, prediction: nyaterm_core::mosh::MoshPrediction) {
+        if self.editor_save_in_flight() {
+            return;
+        }
+        if let Some(draft) = self.editor.draft.as_mut() {
+            draft.mosh.prediction = prediction;
+        }
+    }
+
     pub fn set_editor_field_text(&mut self, field: ConnectionEditorField, text: String) {
         if self.editor_save_in_flight() {
             return;
         }
         if field == ConnectionEditorField::Password {
             self.invalidate_editor_password_request();
+        }
+        if matches!(
+            field,
+            ConnectionEditorField::AgentEnvironmentVariable
+                | ConnectionEditorField::AgentUnixSocket
+        ) {
+            self.invalidate_editor_agent_preview();
         }
         if let Some(draft) = self.editor.draft.as_mut() {
             set_connection_editor_field_text(draft, field, text);
@@ -988,6 +1006,16 @@ impl ConnectionFeatureState {
         }
         if let Some(draft) = self.editor.draft.as_mut() {
             draft.android_screen = settings;
+        }
+    }
+    pub(in crate::features) fn set_android_editor_mtp(&mut self, value: bool) {
+        if self.editor_save_in_flight() {
+            return;
+        }
+        if let Some(draft) = self.editor.draft.as_mut() {
+            draft.android_mtp = value;
+            draft.host.clear();
+            draft.working_dir = if value { "/" } else { "/sdcard/" }.into();
         }
     }
     pub(in crate::features) fn set_android_editor_usb(&mut self, value: bool) {
@@ -1188,14 +1216,50 @@ impl ConnectionFeatureState {
         self.editor.set_icon_picker_open(open)
     }
 
+    pub fn invalidate_editor_agent_preview(&mut self) {
+        self.editor.agent_preview_generation = self.editor.agent_preview_generation.wrapping_add(1);
+        if let Some(editor) = self.editor.draft.as_mut() {
+            editor.agent_preview = None;
+            editor.agent_preview_loading = false;
+        }
+    }
+
+    pub fn set_editor_agent_picker_purpose(
+        &mut self,
+        purpose: crate::models::connections::AgentIdentityPickerPurpose,
+    ) {
+        self.invalidate_editor_agent_preview();
+        if let Some(editor) = self.editor.draft.as_mut() {
+            editor.agent_picker_purpose = purpose;
+        }
+    }
+
+    pub fn set_editor_agent_auth_restricted(&mut self, restricted: bool) -> bool {
+        if self.editor_save_in_flight() {
+            return false;
+        }
+        let Some(editor) = self.editor.draft.as_mut() else {
+            return false;
+        };
+        use nyaterm_core::models::connection::agent_auth::SshAgentAuthPolicy;
+        match (&editor.agent_auth_policy, restricted) {
+            (SshAgentAuthPolicy::All, true) => {
+                editor.agent_auth_policy = SshAgentAuthPolicy::Allowlist {
+                    fingerprints: Vec::new(),
+                }
+            }
+            (_, false) => editor.agent_auth_policy = SshAgentAuthPolicy::All,
+            _ => return false,
+        }
+        editor.error = None;
+        editor.field_errors.clear();
+        true
+    }
+
     pub fn set_editor_agent_identity_picker_open(&mut self, open: bool) -> bool {
         let changed = self.editor.set_agent_identity_picker_open(open);
         if changed && !open {
-            self.editor.agent_preview_generation =
-                self.editor.agent_preview_generation.wrapping_add(1);
-            if let Some(editor) = self.editor.draft.as_mut() {
-                editor.agent_preview_loading = false;
-            }
+            self.invalidate_editor_agent_preview();
         }
         changed
     }
@@ -1204,6 +1268,9 @@ impl ConnectionFeatureState {
         &mut self,
         overlay: Option<ConnectionEditorCredentialOverlay>,
     ) -> bool {
+        if overlay.is_some() {
+            self.invalidate_editor_agent_preview();
+        }
         self.editor.set_credential_overlay(overlay)
     }
 
@@ -1323,7 +1390,10 @@ impl ConnectionFeatureState {
             };
             if !matches!(
                 editor.kind,
-                ConnectionKindTab::Ssh | ConnectionKindTab::Telnet
+                ConnectionKindTab::Et
+                    | ConnectionKindTab::Mosh
+                    | ConnectionKindTab::Ssh
+                    | ConnectionKindTab::Telnet
             ) {
                 return;
             }
@@ -1441,6 +1511,9 @@ impl ConnectionFeatureState {
             return false;
         }
         self.invalidate_editor_password_request();
+        if matches!(select, ConnectionEditorSelect::SshAgentEndpoint) {
+            self.invalidate_editor_agent_preview();
+        }
         self.editor.set_select_value(select, value)
     }
 
@@ -1575,11 +1648,13 @@ impl ConnectionFeatureState {
     }
 
     pub fn replace_editor_kind(&mut self, draft: ConnectionEditorState) {
+        self.cancel_editor_test();
         self.invalidate_editor_password_request();
         self.editor.draft = Some(draft);
     }
 
     pub fn set_editor_kind(&mut self, kind: ConnectionKindTab) -> bool {
+        self.cancel_editor_test();
         self.invalidate_editor_password_request();
         self.editor.set_kind(kind)
     }
@@ -1609,6 +1684,10 @@ impl ConnectionFeatureState {
 
     pub fn apply_editor_working_dir(&mut self, working_dir: String) -> bool {
         self.editor.apply_working_dir(working_dir)
+    }
+
+    pub fn apply_editor_custom_drive_path(&mut self, path: String) -> bool {
+        self.editor.apply_custom_drive_path(path)
     }
 
     pub fn close_editor(&mut self) {
@@ -1874,6 +1953,29 @@ impl ConnectionFeatureState {
         self.editor.forwarding_endpoint_field_subscriptions.clear();
     }
 
+    /// Claim the editor's single test slot; `None` while a test is already running.
+    pub fn begin_editor_test(
+        &mut self,
+    ) -> Option<(
+        u64,
+        nyaterm_transport::connection_attempt::ConnectionAttempt,
+    )> {
+        self.editor.begin_test()
+    }
+
+    /// Release the test slot; false when the reply belongs to a superseded draft.
+    pub fn finish_editor_test(&mut self, generation: u64) -> bool {
+        self.editor.finish_test(generation)
+    }
+
+    pub fn editor_test_in_flight(&self) -> bool {
+        self.editor.test_in_flight()
+    }
+
+    pub fn cancel_editor_test(&mut self) {
+        self.editor.cancel_test_request();
+    }
+
     /// Claim the editor's single save slot; `None` while a save is already running.
     pub fn begin_editor_save(&mut self) -> Option<u64> {
         if self.editor.draft.is_none() || self.editor.save_in_flight.is_some() {
@@ -1898,6 +2000,7 @@ impl ConnectionFeatureState {
     }
 
     pub fn finish_editor_save(&mut self, connection_id: String, group_id: Option<String>) {
+        self.editor.cancel_test_request();
         self.editor.save_in_flight = None;
         self.editor.agent_identity_picker_open = false;
         clear_connection_editor_runtime_state(
@@ -2238,6 +2341,7 @@ fn duration_ms(duration: Duration) -> f64 {
 
 impl ConnectionEditorFeatureState {
     pub fn begin_edit(&mut self, mut draft: ConnectionEditorState) {
+        self.cancel_test();
         self.kind_drafts.clear();
         self.kind_baselines.clear();
         self.password = EditorPasswordState::new(
@@ -2263,6 +2367,48 @@ impl ConnectionEditorFeatureState {
                 .insert(draft.kind, draft.default_settings_snapshot());
         }
         self.draft = Some(draft);
+    }
+
+    fn cancel_test(&mut self) {
+        if let Some(attempt) = self.test_attempt.take() {
+            attempt.cancel();
+        }
+        self.test_in_flight = None;
+    }
+
+    pub fn begin_test(
+        &mut self,
+    ) -> Option<(
+        u64,
+        nyaterm_transport::connection_attempt::ConnectionAttempt,
+    )> {
+        if self.draft.is_none() || self.test_in_flight.is_some() {
+            return None;
+        }
+        self.test_generation = self.test_generation.wrapping_add(1);
+        let generation = self.test_generation;
+        let attempt = nyaterm_transport::connection_attempt::ConnectionAttempt::default();
+        self.test_in_flight = Some(generation);
+        self.test_attempt = Some(attempt.clone());
+        Some((generation, attempt))
+    }
+
+    /// Release the test slot; false when the reply belongs to a superseded draft.
+    pub fn finish_test(&mut self, generation: u64) -> bool {
+        if self.test_in_flight != Some(generation) {
+            return false;
+        }
+        self.test_in_flight = None;
+        self.test_attempt = None;
+        true
+    }
+
+    pub fn test_in_flight(&self) -> bool {
+        self.test_in_flight.is_some()
+    }
+
+    pub fn cancel_test_request(&mut self) {
+        self.cancel_test();
     }
 
     pub fn active_draft(&self) -> Option<ConnectionEditorState> {
@@ -2527,7 +2673,12 @@ impl ConnectionEditorFeatureState {
         apply_connection_editor_working_dir(&mut self.draft, working_dir)
     }
 
+    pub fn apply_custom_drive_path(&mut self, path: String) -> bool {
+        apply_connection_editor_custom_drive_path(&mut self.draft, path)
+    }
+
     pub fn close(&mut self) {
+        self.cancel_test();
         self.kind_drafts.clear();
         self.kind_baselines.clear();
         self.password = EditorPasswordState::default();

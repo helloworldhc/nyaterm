@@ -1,9 +1,13 @@
 //! Root GPUI shell boundary.
 
+pub(crate) mod android_shutdown;
+
 use nyaterm_core::activation::ParsedActivationRequest;
 
 pub(crate) mod configuration_replacement;
 mod controller;
+pub(crate) use controller::idle_lock;
+pub(crate) use controller::mcp_http::HttpMcpView;
 pub(crate) use controller::native_menu;
 mod process_state;
 mod recovery;
@@ -175,7 +179,9 @@ impl AppShell {
             let subscription = cx.observe_self(|_, cx| native_menu::request_refresh(cx));
             self._subscriptions.push(subscription);
         }
-        self.start_main_window_state_persistence(window, cx);
+        if self.store_runtime.is_some() {
+            self.start_main_window_state_persistence(window, cx);
+        }
         // A pending data-directory switch that could not be applied falls back
         // to the previous directory. Surface that once per window instead of
         // retrying the switch on every launch.
@@ -356,15 +362,17 @@ impl AppShell {
             (!cfg!(target_os = "macos")).then(|| build_title_menu_bar(app.downgrade(), cx));
         let update_menu_bar = title_menu_bar.clone();
         let screen_locked = self.controller.read(cx).screen_locked();
+        let screen_lock_reason = self.controller.read(cx).screen_lock_reason();
         app.update(cx, |app, cx| {
             app.set_workspace_identity(self.workspace_id, workspace_revision);
             app.set_desktop_controller(self.controller.downgrade());
+
             if let Some(bar) = title_menu_bar {
                 app.set_title_menu_bar(bar);
             }
             app.start_shell_environment_preload(cx);
             if screen_locked {
-                app.apply_shared_screen_lock(true, window, cx);
+                app.apply_shared_screen_lock_for_reason(true, screen_lock_reason, window, cx);
             }
         });
         let shutdown_subscription = cx.subscribe(&app, |_, _, event: &AppLifecycleEvent, cx| {
@@ -382,7 +390,7 @@ impl AppShell {
                             }
                             if !this
                                 .controller
-                                .update(cx, |controller, _| controller.begin_process_quit())
+                                .update(cx, |controller, cx| controller.begin_process_quit(cx))
                             {
                                 return;
                             }
@@ -654,8 +662,17 @@ impl AppShell {
     }
 
     fn quit_after_worker_shutdown(&mut self, launch_update: bool, cx: &mut Context<Self>) {
-        let admitted = self.controller.update(cx, |controller, _| {
-            controller.is_process_quitting() || controller.begin_process_quit()
+        if self
+            .controller
+            .read(cx)
+            .update_store()
+            .read(cx)
+            .system_install_busy()
+        {
+            return;
+        }
+        let admitted = self.controller.update(cx, |controller, cx| {
+            controller.is_process_quitting() || controller.begin_process_quit(cx)
         });
         if !admitted {
             return;
@@ -698,6 +715,30 @@ impl AppShell {
             .detach();
             return;
         }
+        #[cfg(target_os = "linux")]
+        if launch_update
+            && let Some(task) = self
+                .controller
+                .update(cx, |controller, cx| controller.launch_package_restart(cx))
+        {
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |shell, cx| match result {
+                    Ok(()) => shell.stop_workspace_workers(false, cx),
+                    Err(error) => {
+                        shell.return_to_app_after_flush_failure(cx);
+                        shell
+                            .controller
+                            .update(cx, |controller, cx| controller.cancel_editor_quit_gates(cx));
+                        if let Some(app) = &shell.app {
+                            app.update(cx, |app, cx| app.report_close_save_failed(error, cx));
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         if launch_update && let Some(app) = &self.app {
             let launch_result =
                 app.update(cx, |app, cx| app.launch_pending_update_after_shutdown(cx));
@@ -705,8 +746,8 @@ impl AppShell {
                 if let Some(store_runtime) = &self.store_runtime {
                     store_runtime.resume_after_failed_shutdown();
                 }
-                self.controller.update(cx, |controller, _| {
-                    controller.cancel_process_quit();
+                self.controller.update(cx, |controller, cx| {
+                    controller.cancel_process_quit(cx);
                 });
                 self.lifecycle = AppShellLifecycle::FlushFailed(error.clone());
                 app.update(cx, |app, cx| app.report_close_save_failed(error, cx));
@@ -788,8 +829,8 @@ impl AppShell {
     }
 
     fn begin_shutdown(&mut self, cx: &mut Context<Self>) {
-        let admitted = self.controller.update(cx, |controller, _| {
-            controller.is_process_quitting() || controller.begin_process_quit()
+        let admitted = self.controller.update(cx, |controller, cx| {
+            controller.is_process_quitting() || controller.begin_process_quit(cx)
         });
         if !admitted {
             return;
@@ -826,7 +867,7 @@ impl AppShell {
             Ok(tasks) => self.pending_process_quit_tasks = tasks,
             Err(error) => {
                 self.controller
-                    .update(cx, |controller, _| controller.cancel_process_quit());
+                    .update(cx, |controller, cx| controller.cancel_process_quit(cx));
                 self.lifecycle = AppShellLifecycle::FlushFailed(error.to_string());
                 cx.notify();
                 return;
@@ -835,7 +876,7 @@ impl AppShell {
         let started_at = Instant::now();
         let Some(store_runtime) = &self.store_runtime else {
             self.controller
-                .update(cx, |controller, _| controller.cancel_process_quit());
+                .update(cx, |controller, cx| controller.cancel_process_quit(cx));
             self.lifecycle = AppShellLifecycle::FlushFailed(
                 "The storage runtime is unavailable; pending changes cannot be verified."
                     .to_string(),
@@ -855,7 +896,7 @@ impl AppShell {
         let Some(app) = &self.app else {
             store_runtime.resume_after_failed_shutdown();
             self.controller
-                .update(cx, |controller, _| controller.cancel_process_quit());
+                .update(cx, |controller, cx| controller.cancel_process_quit(cx));
             self.lifecycle = AppShellLifecycle::FlushFailed(
                 "The application state is unavailable; pending changes cannot be captured."
                     .to_string(),
@@ -868,7 +909,7 @@ impl AppShell {
             Err(error) => {
                 store_runtime.resume_after_failed_shutdown();
                 self.controller
-                    .update(cx, |controller, _| controller.cancel_process_quit());
+                    .update(cx, |controller, cx| controller.cancel_process_quit(cx));
                 self.lifecycle = AppShellLifecycle::FlushFailed(error.to_string());
                 cx.notify();
                 return;
@@ -887,7 +928,7 @@ impl AppShell {
             Err(error) => {
                 store_runtime.resume_after_failed_shutdown();
                 self.controller
-                    .update(cx, |controller, _| controller.cancel_process_quit());
+                    .update(cx, |controller, cx| controller.cancel_process_quit(cx));
                 self.lifecycle = AppShellLifecycle::FlushFailed(error.to_string());
                 cx.notify();
                 return;
@@ -898,7 +939,7 @@ impl AppShell {
             Err(error) => {
                 store_runtime.resume_after_failed_shutdown();
                 self.controller
-                    .update(cx, |controller, _| controller.cancel_process_quit());
+                    .update(cx, |controller, cx| controller.cancel_process_quit(cx));
                 self.lifecycle = AppShellLifecycle::FlushFailed(error.to_string());
                 cx.notify();
                 return;
@@ -941,7 +982,7 @@ impl AppShell {
                         store_runtime.resume_after_failed_shutdown();
                     }
                     this.controller
-                        .update(cx, |controller, _| controller.cancel_process_quit());
+                        .update(cx, |controller, cx| controller.cancel_process_quit(cx));
                     this.lifecycle = AppShellLifecycle::FlushFailed(error.to_string());
                     cx.notify();
                 } else {
@@ -958,7 +999,7 @@ impl AppShell {
         };
         store_runtime.resume_after_failed_shutdown();
         self.controller
-            .update(cx, |controller, _| controller.cancel_process_quit());
+            .update(cx, |controller, cx| controller.cancel_process_quit(cx));
         self.lifecycle = if self.app.is_some() {
             AppShellLifecycle::Ready
         } else {

@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, ClickEvent, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels,
-    RenderOnce, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, ClickEvent, FocusHandle, FontWeight, Hsla, IntoElement, ParentElement as _,
+    Pixels, RenderOnce, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
@@ -25,18 +25,22 @@ pub struct NyaButton {
     content: Option<AnyElement>,
     variant: NyaButtonVariant,
     height: Option<Pixels>,
+    radius: Option<Pixels>,
     text_color: Option<Hsla>,
     text_size: Option<Pixels>,
     font_weight: Option<FontWeight>,
     small: bool,
     compact: bool,
     form_control: bool,
+    input_surface: bool,
     full_width: bool,
     label_left: bool,
     selected: bool,
     disabled: bool,
     loading: bool,
     autofocus: bool,
+    focus_handle: Option<FocusHandle>,
+    accessibility_label: Option<SharedString>,
     tooltip: Option<SharedString>,
     on_click: Option<NyaButtonClickHandler>,
 }
@@ -50,18 +54,22 @@ impl NyaButton {
             content: None,
             variant: NyaButtonVariant::Secondary,
             height: None,
+            radius: None,
             text_color: None,
             text_size: None,
             font_weight: None,
             small: false,
             compact: false,
             form_control: false,
+            input_surface: false,
             full_width: false,
             label_left: false,
             selected: false,
             disabled: false,
             loading: false,
             autofocus: false,
+            focus_handle: None,
+            accessibility_label: None,
             tooltip: None,
             on_click: None,
         }
@@ -84,6 +92,11 @@ impl NyaButton {
 
     pub fn height(mut self, height: Pixels) -> Self {
         self.height = Some(height);
+        self
+    }
+
+    pub fn radius(mut self, radius: Pixels) -> Self {
+        self.radius = Some(radius);
         self
     }
 
@@ -115,6 +128,12 @@ impl NyaButton {
     /// Matches ordinary single-line inputs, with room for a readable action label.
     pub fn form_control(mut self) -> Self {
         self.form_control = true;
+        self
+    }
+
+    /// Paint the button on the input/select surface so custom triggers match `NyaSelect`.
+    pub fn input_surface(mut self) -> Self {
+        self.input_surface = true;
         self
     }
 
@@ -150,6 +169,17 @@ impl NyaButton {
         self
     }
 
+    /// Use the caller's handle for keyboard activation and focus restoration.
+    pub fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
+        self.focus_handle = Some(focus_handle.clone());
+        self
+    }
+
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
+    }
+
     pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tooltip.into());
         self
@@ -172,16 +202,22 @@ impl RenderOnce for NyaButton {
             // Render it in this scope below so its focus ring and keyboard clicks
             // use this handle too. Keyed state expires when the button disappears.
             window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-                let focus = cx.focus_handle();
+                let focus = self
+                    .focus_handle
+                    .clone()
+                    .unwrap_or_else(|| cx.focus_handle());
                 window.focus(&focus, cx);
                 focus
             });
         }
         let mut button = Button::new(self.id).loading(self.loading);
+        if let Some(focus) = self.focus_handle {
+            button = button.track_focus(&focus);
+        }
         if icon_only {
             // An empty label would create a second content slot and offset the icon.
-            if let Some(tooltip) = &self.tooltip {
-                button = button.accessibility_label(tooltip.clone());
+            if let Some(label) = self.accessibility_label.as_ref().or(self.tooltip.as_ref()) {
+                button = button.accessibility_label(label.clone());
             }
         } else if self.text_color.is_some()
             || self.text_size.is_some()
@@ -190,18 +226,26 @@ impl RenderOnce for NyaButton {
         {
             // Kit's label container sets its own size. Style the label itself,
             // retaining one visible label and its accessible name.
-            button = button.accessibility_label(self.label.clone()).child(
-                div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .when(self.label_left, |this| this.flex_1().text_left())
-                    .when_some(self.text_color, |this, color| this.text_color(color))
-                    .when_some(self.text_size, |this, size| this.text_size(size))
-                    .when_some(self.font_weight, |this, weight| this.font_weight(weight))
-                    .child(self.label),
-            );
+            button = button
+                .accessibility_label(
+                    self.accessibility_label
+                        .unwrap_or_else(|| self.label.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(self.label_left, |this| this.flex_1().text_left())
+                        .when_some(self.text_color, |this, color| this.text_color(color))
+                        .when_some(self.text_size, |this, size| this.text_size(size))
+                        .when_some(self.font_weight, |this, weight| this.font_weight(weight))
+                        .child(self.label),
+                );
         } else {
+            if let Some(label) = self.accessibility_label {
+                button = button.accessibility_label(label);
+            }
             button = button.label(self.label);
         }
         if let Some(icon_path) = self.icon_path {
@@ -246,8 +290,14 @@ impl RenderOnce for NyaButton {
         if let Some(height) = self.height {
             button = button.h(height);
         }
+        if self.input_surface {
+            button = button.bg(crate::theme_bridge::input_surface_color(cx));
+        }
         if let Some(color) = self.text_color {
             button = button.text_color(color);
+        }
+        if let Some(radius) = self.radius {
+            button = button.rounded(radius);
         }
         button.disabled(self.disabled).render(window, cx)
     }
@@ -259,9 +309,14 @@ pub struct NyaIconButton {
     icon_path: SharedString,
     icon_size: Option<Pixels>,
     size: Option<Pixels>,
+    color: Option<Hsla>,
     disabled: bool,
     tooltip: Option<SharedString>,
+    tab_stop: bool,
     on_click: Option<NyaButtonClickHandler>,
+    content: Option<AnyElement>,
+    radius: Option<Pixels>,
+    toggled: Option<bool>,
 }
 
 impl NyaIconButton {
@@ -271,14 +326,42 @@ impl NyaIconButton {
             icon_path: icon_path.into(),
             icon_size: None,
             size: None,
+            color: None,
             disabled: false,
             tooltip: None,
+            tab_stop: true,
             on_click: None,
+            content: None,
+            radius: None,
+            toggled: None,
         }
     }
 
     pub fn icon_size(mut self, size: Pixels) -> Self {
         self.icon_size = Some(size);
+        self
+    }
+
+    /// A composed icon, for example a glyph with independent status marks.
+    pub fn content(mut self, content: impl IntoElement) -> Self {
+        self.content = Some(content.into_any_element());
+        self
+    }
+
+    pub fn radius(mut self, radius: Pixels) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    /// Expose a toggle's state to assistive technology without a selected fill.
+    pub fn toggled(mut self, toggled: bool) -> Self {
+        self.toggled = Some(toggled);
+        self
+    }
+
+    /// Recolors the icon in its idle state; hover/active keep their own theme fg.
+    pub fn color(mut self, color: impl Into<Hsla>) -> Self {
+        self.color = Some(color.into());
         self
     }
 
@@ -302,6 +385,12 @@ impl NyaIconButton {
         self
     }
 
+    /// Removes the button from Tab traversal while keeping it clickable.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -316,17 +405,31 @@ impl RenderOnce for NyaIconButton {
         let icon = Icon::default()
             .path(self.icon_path)
             .when_some(self.icon_size, |icon, size| icon.with_size(size));
-        let mut button = Button::new(self.id).icon(icon).ghost().small();
+        let mut button = Button::new(self.id).ghost().small();
+        button = if let Some(content) = self.content {
+            button.p_0().child(content)
+        } else {
+            button.icon(icon)
+        };
+        if let Some(radius) = self.radius {
+            button = button.rounded(radius);
+        }
+        if let Some(toggled) = self.toggled {
+            button = button.toggled(toggled);
+        }
         if let Some(size) = self.size {
             button = button.size(size).flex_none();
         }
+        if let Some(color) = self.color {
+            button = button.text_color(color);
+        }
         if let Some(tooltip) = self.tooltip {
-            button = button.tooltip(tooltip);
+            button = button.accessibility_label(tooltip.clone()).tooltip(tooltip);
         }
         if let Some(on_click) = self.on_click {
             button = button.on_click(on_click);
         }
-        button.disabled(self.disabled)
+        button.disabled(self.disabled).tab_stop(self.tab_stop)
     }
 }
 

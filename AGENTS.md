@@ -22,6 +22,38 @@ must include explicit conversion logic and tests.
 * `crates/nyaterm-desktop`: GPUI application composition, `AppShell`,
   `NyaTermApp`, feature state, views, platform adapters, background-job
   coordination, service adapters, and GPUI Entity stores.
+* Presentation crates depend on core, ui and i18n, never desktop, store,
+  transport, gpui-kit or another presentation crate, including tests:
+  * `nyaterm-remote-monitor-gpui`: Stats/GPU/NPU/Processes/Docker panel entities,
+    immutable projections, chart geometry and polling clocks. May also depend
+    on remote-ops. Desktop owns refresh jobs, caches, host-token validation
+    against the current session and SSH lease, and deferred snapshot delivery.
+  * `nyaterm-file-browser-gpui`: file cells, path projections, transfer queue
+    presentation and preview components. May also depend on files and preview.
+    Desktop owns panes, navigation, frozen operation targets and transfer jobs.
+  * `nyaterm-ai-gpui`: AI presentation contracts, layout, message/tool components
+    and approval cards. May also depend on mcp-protocol for tool names. Desktop
+    owns execution, approval validation, transcript scheduling and input entities.
+  * `nyaterm-notes-gpui`: note tree rows and editor presentation/formatting.
+    Desktop owns document/input entities, 800ms autosave, conflicts and closing.
+  * `nyaterm-connections-gpui`: connection list panel, immutable snapshots,
+    typed interactions, menus, drag presentation, connection details and shared
+    connection/batch editor presentation. Desktop owns catalogs, drafts, input
+    entities, credentials, discovery, target validation, deferred snapshot delivery
+    and saving. Its default-off `test-support` exposes controlled drag observations
+    and render counters for desktop integration tests. Core's `connection_list`
+    owns pure list projections, sorting, cache-key contracts and import summaries.
+  The default-off remote-monitor `test-support` feature exposes only fixtures
+  and observations needed by desktop integration tests.
+* `crates/nyaterm-executor`: UI-independent bounded blocking executor, cancellation,
+  task results, metrics and worker shutdown. No workspace or GPUI dependencies,
+  including tests. Desktop owns executor instances, scheduling and shutdown coordination.
+* `crates/nyaterm-host-tools-gpui`: Ports/Services panel entities, presentation,
+  filtering, refresh clocks and task application. May depend on core, executor,
+  i18n, remote-ops and ui; never desktop, store or gpui-kit directly, including tests.
+  Desktop resolves hosts and SSH leases, pushes appearance and visibility, and
+  presents confirmation requests. Its default-off `test-support` exposes only
+  controlled fixtures and observations for integration tests.
 * `crates/nyaterm-i18n`: shared translation catalogs, locale normalization and
   one-time preload. No workspace dependencies, including tests. Desktop retains
   language settings and component-label updates, using the public rust-i18n
@@ -35,11 +67,15 @@ must include explicit conversion logic and tests.
   depend on core and mcp-protocol only among workspace crates. Desktop injects
   discovery permissions and owns approval, capability execution, configuration
   paths, generation registration, and ephemeral credential lifetime.
-* `crates/nyaterm-agent-client`: UI-independent Codex and Claude Code CLI clients,
-  executable discovery, account/version/authentication probes, and owned child
+* `crates/nyaterm-agent-client`: UI-independent ACP clients for Codex, Claude Code,
+  Gemini CLI, OpenCode and custom agents, executable discovery,
+  account/version/authentication probes, and owned child
   process trees and pipe readers. Only core is allowed as a workspace dependency,
   including tests. Desktop injects MCP helper paths/environment and callbacks,
-  retaining task scheduling, UI state, persistence, and credential guards.
+  retaining task scheduling, UI state, persistence, credential guards and single-use
+  ACP approval state. Generic ACP agents retain their own local tools; Codex and
+  Claude retain their strict execution policies. The default-off `test-support`
+  feature exposes only a deterministic test peer and controlled approval fixtures.
 * `crates/nyaterm-ai-client`: UI-independent native AI provider HTTP clients,
   request and streaming-response adapters, model discovery, and proxy handling.
   Runtime/task ownership and AI feature orchestration remain in desktop.
@@ -60,6 +96,11 @@ must include explicit conversion logic and tests.
   cancellation and helper progress execution are injected through callbacks.
   These adapter crates may depend on `nyaterm-core`, but not GPUI, desktop,
   store, other business crates, or each other, including in development dependencies.
+* `crates/nyaterm-browser`: UI-independent asynchronous helper supervision,
+  bounded IPC queues, process-wide admission, watchdogs and ephemeral profile
+  leases. It may depend on the pinned native protocol, never GPUI or desktop.
+  Desktop owns tabs, credential resolution, component installation and presentation.
+  WebView2 lives in the independent Browser helper in `nyaterm-plugins`.
 * `crates/nyaterm-terminal`: terminal state machine, snapshots,
   control-sequence handling, encoding, and graphics protocols. It must remain
   independent of UI frameworks.
@@ -70,10 +111,15 @@ must include explicit conversion logic and tests.
   ownership and shutdown scheduling. Transferred frame sessions are opaque;
   its default-off `test-support` feature exposes only integration fixtures.
 * `crates/nyaterm-terminal-gpui`: GPUI-specific terminal layout, input,
-  highlighting, images, and painting. Its `scrollbar`, `decorations` and `ime`
+  highlighting, images, and painting. Its `scrollbar`, `decorations`, `gutter` and `ime`
   modules own reusable presentation; desktop retains drag/session routing,
   action-link cache selection and composition editing state.
-* `crates/nyaterm-transport`: local PTY, SSH authentication and channels, Telnet,
+* `crates/nyaterm-et`: UI-independent Eternal Terminal protocol, authenticated
+  recovery, bounded replay and byte-stream client. It has no workspace dependencies.
+  Transport owns dialing, SSH bootstrap and worker lifetimes; desktop owns auxiliary
+  SSH recovery and notices. Session credentials are memory-only.
+* `crates/nyaterm-mosh`: UI-independent authenticated Mosh UDP protocol, state synchronization, framebuffer and prediction engine, adapted from NyaMosh. It has no workspace dependencies. Transport owns SSH bootstrap and worker lifetimes; desktop owns auxiliary SSH recovery.
+* `crates/nyaterm-transport`: local PTY, SSH authentication and channels, Mosh, ET, Telnet,
   Serial, tunnels, session lifecycle, tmux, and transfer-protocol runtime. It
   exposes file-session probe injection and must not depend on the file,
   recording, or remote-operations crates.
@@ -95,8 +141,10 @@ must include explicit conversion logic and tests.
   the three business crates must not depend on each other.
 * `crates/nyaterm-ui`: shared GPUI theme tokens, the `gpui-kit`
   integration boundary, static icon catalogs/resolvers/rendering, and reusable
-  NyaTerm presentation and interaction widgets. `markdown::lightweight` retains the lightweight Markdown renderer
-  separately from `NyaMarkdown`; `presentation` owns stateless menu rows and panel
+  NyaTerm presentation and interaction widgets. `NyaMarkdown` owns shared Markdown
+  presentation; desktop owns persistent preview text states. Notes and file previews
+  use its HTTPS-only image-source policy; other callers retain their existing policy.
+  `presentation` owns stateless menu rows and panel
   headers. `child_window::shell` and `window_chrome` own reusable child-window
   presentation and placement; desktop injects application and platform policies.
 * `crates/nyaterm-sync`: UI-independent sync protocol and policies. Its
@@ -114,19 +162,22 @@ must include explicit conversion logic and tests.
   tracker, native Shell v2 and Sync channels, bounded Android helper IPC and
   screen process supervision. It may depend on core, but not GPUI, desktop,
   store, transport, files, or decoder libraries.
-* `crates/nyaterm-android-helper`: isolated scrcpy protocol, H.264 decoding,
-  BGRA conversion and Android input enforcement. Only this helper links FFmpeg.
-* `crates/nyaterm-rdp-helper`: isolated IronRDP helper process that communicates
-  with the application through the typed IPC protocol in
-  `nyaterm-remote-desktop`.
-* `crates/nyaterm-vnc-helper`: isolated VNC helper process using the same IPC
-  protocol. It owns the forked `vnc-rs` decoders, the VNC reconnect ladder, and
-  the server-facing policy gates (`view_only`, `shared`, clipboard enablement).
-  Those gates must stay enforced here, not only in the application.
+* Android, RDP, VNC and SPICE helpers live in the independent
+  `nyakang/nyaterm-plugins` repository under `native/crates/`. The application
+  consumes `nyaterm-native-protocol` at an exact Git revision. Decoder dependencies,
+  scrcpy resources, helper versions and native component releases belong there.
+  The VNC helper must continue enforcing view-only/shared/clipboard policy.
 * `crates/nyaterm-windows-rdp`: explicitly selected Windows Native RDP system
   component exception. Thread-bound ActiveX/ATL host and staged controller;
   COM runs on the creating UI/STA thread outside all GPUI borrows. No GPUI
   production dependency, no protocol decoder or exposed COM interfaces.
+* `crates/nyaterm-x11`: UI-independent X11 service discovery, authentication
+  probes and native-helper process supervision. Only core and the pinned native
+  protocol are allowed as workspace dependencies. Desktop owns preparation,
+  prompts and settings; transport owns SSH forwarding and holds opaque runtime
+  leases. Windows managed instances are application-wide, start only after authenticated X11 use,
+  and stop after five minutes without active channels; system/external servers
+  are never stopped by the application.
 * `crates/nyaterm-otp`: bundled HOTP/TOTP implementation.
 * `crates/nyaterm-app/assets`: bundled icons and images. Assets under
   `icons/**` are normally tintable and rendered through `svg()` or
@@ -136,13 +187,15 @@ must include explicit conversion logic and tests.
   patch series on a fork under <https://github.com/nyakang> on branch
   `nyaterm`, consumed from a revision pinned in the root `Cargo.toml`:
   `alacritty` (`alacritty_terminal`), `gpui-kit`, `IronRDP`
-  (`ironrdp-client`, `ironrdp-connector`), `russh`, `russh-sftp`, `sspi-rs`,
+  (`ironrdp-client`, `ironrdp-connector`), `russh`, `russh-sftp`, `ssh-key`
+  (`RustCrypto/SSH`), `sspi-rs`,
   `picky-rs` (Picky and its ASN.1 crates),
-  `vnc-rs`, `zed` (`gpui`, `gpui_platform`), and `zmodem2`. Each branch carries
+  `suppaftp`, `vnc-rs`, `zed` (`gpui`, `gpui_platform`), and `zmodem2`. Each branch carries
   a `NYATERM.md` recording its base revision, its patches, and how they were
   validated.
 * `temp/vendor/`: untracked, read-only copies of those sources, kept only so
-  they can be read locally. Nothing under `temp/` is compiled. **Editing
+  they can be read locally. Reference copies under `temp/vendor/` are not compiled.
+  `temp/nyaterm-plugins` is a separate Git checkout with its own build. **Editing
   anything there has no effect on the build and produces no error** — change
   the fork branch instead.
 
@@ -320,23 +373,21 @@ Use package-specific checks while iterating:
 * `cargo test -p <crate-name>`
 * `cargo run -p nyaterm-app --bin nyaterm`
 
-Builtin/IronRDP, VNC and Android screen run in helper processes that the application resolves
-beside its own executable. Windows Native RDP is the explicitly selected
-in-process system-component exception and requires MSVC with ATL when building.
-`cargo run -p nyaterm-app --bin nyaterm` builds only the application, so build the
-helpers into the same target directory first or the helper backends fail with
-`HelperMissing`:
+SPICE, Builtin/IronRDP, VNC and Android run in isolated, independently released
+helpers acquired through `nyaterm-plugin-host`. Windows Native RDP remains the
+explicit in-process MSVC/ATL system-component exception.
 
-* `python3 scripts/release/prepare_android.py` (export its reported `FFMPEG_DIR`)
-* `cargo build -p nyaterm-rdp-helper -p nyaterm-vnc-helper -p nyaterm-android-helper`
+`cargo run -p nyaterm-app --bin nyaterm` and the workspace default build compile
+only application-owned crates. Install native components from Plugins or build
+in `temp/nyaterm-plugins/native` and set `NYATERM_RDP_HELPER`,
+`NYATERM_VNC_HELPER`, `NYATERM_SPICE_HELPER` or `NYATERM_ANDROID_HELPER`.
+Debug builds also look beside the application executable. Android requires its
+ADB/FFmpeg resources; use the independent repository's packaging instructions.
 
-A bare `cargo build` or `cargo check` covers the app and helpers: they are the workspace
-`default-members`. `NYATERM_RDP_HELPER` and `NYATERM_VNC_HELPER` override the
-lookup with an explicit path; `NYATERM_ANDROID_HELPER` does the same for Android.
-See `crates/nyaterm-android/README.md` for pinned dependencies and acceptance probes.
-`scripts/release/package_native.py` is what puts the
-helpers next to the application in release packages; its `HELPER_BINS` list must
-name every helper.
+`scripts/release/package_native.py` produces application packages with MCP only.
+Component publication uses the independent repository's protected signing pipeline
+and signed `native/v1/index.json`. Updates are manual; compatible installed
+versions survive app upgrades. See `NATIVE_COMPONENTS.md`.
 
 Before review, run the relevant broader checks:
 
@@ -372,6 +423,12 @@ type-only splits that leave coupling behind.
 ## Testing Guidelines
 
 Add tests beside the behavior being changed.
+
+* Blocking executor queue, cancellation, panic and shutdown tests belong in
+  `nyaterm-executor`; application shutdown integration remains in desktop.
+* Ports/Services panel state, jobs and rendering tests belong in
+  `nyaterm-host-tools-gpui`; application navigation, host resolution and
+  confirmation-dialog integration tests remain in desktop.
 
 * Frame queue, search worker, ingress routing, recording order and shutdown tests
   belong in `nyaterm-terminal-runtime`; GPUI event-application tests stay in desktop.

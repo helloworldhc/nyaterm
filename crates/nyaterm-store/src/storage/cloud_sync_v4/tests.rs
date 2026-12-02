@@ -9,6 +9,24 @@ use uuid::Uuid;
 use crate::sync_v4::{LocalReplica, PreparedApply};
 use crate::{ConnectionStore, StorageError};
 
+#[test]
+fn review_browser_connection_survives_sync_apply() {
+    let dir = TestTempDir::new("nyaterm-review-browser-sync");
+    let store = ConnectionStore::open(dir.path()).unwrap();
+    enable(&store);
+    let browser: SavedConnection = serde_json::from_value(json!({
+        "id": "local-browser", "name": "Console", "type": "browser",
+        "url": "https://console.example", "username": "admin"
+    }))
+    .unwrap();
+    store.save_connection(&browser).unwrap();
+    store.apply_v4_plan(prepared(&store), "password").unwrap();
+    assert!(
+        store.get_connection("local-browser").unwrap().is_some(),
+        "a local-only browser connection must survive sync application"
+    );
+}
+
 pub(super) fn connection() -> SavedConnection {
     serde_json::from_value(json!({"id":"server","name":"Server","type":"ssh","host":"server.example","port":22,"username":"root"})).unwrap()
 }
@@ -321,6 +339,96 @@ fn fixed_snapshot_round_trip_preserves_local_vault_settings_and_unknown_fields()
         "fixed-custom-theme"
     );
     assert!(!target.has_v4_replicas().unwrap());
+}
+
+#[test]
+fn serial_connect_prompts_survive_both_sync_modes_and_can_be_pushed_again() {
+    use nyaterm_core::portable_snapshot::project_fixed_sync_entities;
+    use nyaterm_core::sync_schema::FIXED_CLOUD_SYNC_SCOPE;
+
+    for field_mode in [false, true] {
+        for prompt in [
+            None,
+            Some(json!({"port":true})),
+            Some(json!({"baud_rate":true})),
+            Some(json!({"port":true,"baud_rate":true})),
+        ] {
+            let source_dir = TestTempDir::new("nyaterm-serial-prompt-source");
+            let target_dir = TestTempDir::new("nyaterm-serial-prompt-target");
+            let source = ConnectionStore::open(source_dir.path()).unwrap();
+            let target = ConnectionStore::open(target_dir.path()).unwrap();
+            enable(&source);
+            enable(&target);
+            // A missing prompt is the persisted format from before this option.
+            let mut raw = json!({
+                "id":"serial", "name":"Serial", "type":"serial",
+                "port_name":"COM9", "baud_rate":115200
+            });
+            if let Some(prompt) = &prompt {
+                raw["connect_prompt"] = prompt.clone();
+            }
+            source
+                .save_connection(&serde_json::from_value::<SavedConnection>(raw).unwrap())
+                .unwrap();
+            let snapshot = source
+                .build_fixed_sync_snapshot("source", "version")
+                .unwrap();
+            let encoded =
+                crate::encode_encrypted_raw_portable_snapshot(&snapshot, "password").unwrap();
+            let decoded =
+                crate::decode_encrypted_raw_portable_snapshot(&encoded, "password").unwrap();
+            let sessions: serde_json::Value =
+                serde_json::from_str(&decoded.entities["sessions"]).unwrap();
+            assert!(sessions["connections"][0].get("port_name").is_none());
+            assert_eq!(
+                sessions["connections"][0].get("connect_prompt"),
+                prompt.as_ref()
+            );
+
+            if field_mode {
+                let projection = project_fixed_sync_entities(&decoded).unwrap();
+                let mut wire = SyncReplica::new(Uuid::new_v4());
+                wire.capture(&Default::default(), &projection, &FIXED_CLOUD_SYNC_SCOPE)
+                    .unwrap();
+                let mut proposal = prepared(&target);
+                proposal.plan = prepare(
+                    proposal.local.writer,
+                    proposal.local.replica.as_ref(),
+                    &proposal.local.effective,
+                    proposal.plan.expected_local.clone(),
+                    &[wire.fixed_snapshot().unwrap()],
+                    FIXED_CLOUD_SYNC_SCOPE,
+                )
+                .unwrap();
+                target.apply_v4_plan(proposal, "password").unwrap();
+            } else {
+                target
+                    .apply_fixed_sync_snapshot(&decoded, "password")
+                    .unwrap();
+            }
+
+            let saved = target.get_connection("serial").unwrap().unwrap();
+            let saved = serde_json::to_value(saved).unwrap();
+            assert_eq!(saved["port_name"], "");
+            assert_eq!(saved["baud_rate"], 115200);
+            assert_eq!(saved["connect_prompt"]["port"], true);
+            assert_eq!(
+                saved["connect_prompt"].get("baud_rate"),
+                prompt.as_ref().and_then(|prompt| prompt.get("baud_rate"))
+            );
+            let outgoing = target
+                .build_fixed_sync_snapshot("target", "version")
+                .unwrap();
+            let encoded =
+                crate::encode_encrypted_raw_portable_snapshot(&outgoing, "password").unwrap();
+            let decoded =
+                crate::decode_encrypted_raw_portable_snapshot(&encoded, "password").unwrap();
+            let sessions: serde_json::Value =
+                serde_json::from_str(&decoded.entities["sessions"]).unwrap();
+            assert_eq!(sessions["connections"][0]["connect_prompt"]["port"], true);
+            assert!(!source.has_v4_replicas().unwrap());
+        }
+    }
 }
 
 #[test]
@@ -992,6 +1100,17 @@ fn legacy_secret_projection_is_read_only_and_replaces_master_key_material_with_v
     let store = ConnectionStore::open(dir.path()).unwrap();
     store.save_master_password(Some("password")).unwrap();
     store
+        .save_otp_entry(
+            serde_json::from_value(json!({
+                "id": "otp-pattern-fixture",
+                "otp_type": "totp",
+                "secret": "JBSWY3DPEHPK3PXP",
+                "prompt_regex": "Verification code:"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    store
         .save_password(
             serde_json::from_value(
                 json!({"id":"account","name":"Account","password":"legacy-fixture-password"}),
@@ -1011,6 +1130,23 @@ fn legacy_secret_projection_is_read_only_and_replaces_master_key_material_with_v
     assert_eq!(projection.complete.len(), 6);
     assert!(!objects.is_empty());
     let codec = nyaterm_core::sync_schema::secrets::SecretValueCodec::new("password").unwrap();
+    let otp_object = objects
+        .values()
+        .find(|object| object.reference.resource.kind == "otp")
+        .unwrap();
+    let otp_payload = codec
+        .open(&otp_object.reference, otp_object)
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(otp_payload["prompt_regex"], "Verification code:");
+    assert_eq!(otp_payload["secret"], "JBSWY3DPEHPK3PXP");
+    assert!(
+        !otp_object
+            .ciphertext
+            .windows(b"Verification code:".len())
+            .any(|window| window == b"Verification code:")
+    );
     let object = objects
         .values()
         .find(|object| object.reference.resource.kind == "password")

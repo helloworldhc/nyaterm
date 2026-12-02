@@ -4,9 +4,8 @@ use std::time::{Duration, Instant};
 
 use crate::models::{
     EffectiveTerminalPaintPolicy, TerminalFrameActionLinks, TerminalPerformanceMode,
-    TerminalPresentation, TerminalProtocolState, TerminalSearchMode, TerminalSelection,
-    TerminalViewState, TerminalWorkPolicy, terminal_action_link_matcher_key,
-    terminal_snapshot_matches_grid_geometry,
+    TerminalPresentation, TerminalProtocolState, TerminalSelection, TerminalViewState,
+    TerminalWorkPolicy, terminal_action_link_matcher_key, terminal_snapshot_matches_grid_geometry,
 };
 use gpui::{AppContext, Context, Entity, Window};
 #[cfg(test)]
@@ -27,7 +26,9 @@ use super::{
 
 mod input;
 
-pub(in crate::features) use input::TerminalMouseReportRequest;
+pub(in crate::features) use input::{
+    StagedCommandInput, StagedQuickCommandWriteError, TerminalMouseReportRequest,
+};
 #[cfg(test)]
 use input::{
     lost_mouse_report_release_button, mouse_report_allowed_by_alt,
@@ -70,13 +71,17 @@ fn terminal_paint_snapshot_for_view(
 }
 
 /// Cached and retained scroll snapshots may only be reused while their shared
-/// rows still match the live frame; in-place output keeps history coordinates unchanged.
+/// rows and layout still match the live frame. Mode changes and folding can
+/// change presentation without changing the history coordinates or row text.
 pub(super) fn terminal_cached_snapshot_is_current(
     view: &TerminalViewState,
     snapshot: &TerminalSnapshot,
 ) -> bool {
     view.frame_snapshot.as_ref().is_none_or(|live| {
-        std::ptr::eq(live.as_ref(), snapshot) || snapshot.content_agrees_with(live)
+        std::ptr::eq(live.as_ref(), snapshot)
+            || (snapshot.logical_lines.is_some() == live.logical_lines.is_some()
+                && snapshot.display_rows == live.display_rows
+                && snapshot.content_agrees_with(live))
     })
 }
 
@@ -124,12 +129,6 @@ fn terminal_retained_snapshot_matches_view(
     view.history_state()
         .preserves_coordinates_from(snapshot.history)
         && terminal_cached_snapshot_is_current(view, snapshot)
-        // Folding changes presentation without changing VT history or row text.
-        // Once the worker publishes the new layout, a retained surface frame
-        // must not take precedence over its replacement scroll snapshot.
-        && view.frame_snapshot.as_ref().is_none_or(|live| {
-            snapshot.display_rows == live.display_rows
-        })
         && terminal_snapshot_matches_grid_geometry(snapshot, view.screen.cols(), view.screen.rows())
         && snapshot.scrollback_len == scrollback_len
         && terminal_snapshot_covers_display_offset(
@@ -562,12 +561,24 @@ impl NyaTermApp {
         &self,
         session_id: &str,
     ) -> TerminalProtocolState {
-        self.terminal
+        let state = self
+            .terminal
             .view
             .views
             .get(session_id)
             .map(|view| view.protocol_state)
-            .unwrap_or_else(|| TerminalProtocolState::from_screen(&self.terminal.view.screen))
+            .unwrap_or_else(|| TerminalProtocolState::from_screen(&self.terminal.view.screen));
+        self.apply_alternate_scroll_setting(state)
+    }
+
+    /// DECSET 1007 is honoured only while the user keeps the setting on; the
+    /// view's own state keeps tracking the remote's mode untouched.
+    fn apply_alternate_scroll_setting(
+        &self,
+        mut state: TerminalProtocolState,
+    ) -> TerminalProtocolState {
+        state.alternate_scroll &= self.settings.summary().interaction_alternate_scroll;
+        state
     }
 
     pub(in crate::features) fn open_terminal_actions(
@@ -721,8 +732,9 @@ impl NyaTermApp {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalSurface> {
-        if let Some(surface) = self.terminal.view.surfaces.get(session_id) {
-            return surface.clone();
+        if let Some(surface) = self.terminal.view.surfaces.get(session_id).cloned() {
+            self.sync_terminal_keyword_source(session_id, &surface, cx);
+            return surface;
         }
         let layout_cache = self
             .terminal
@@ -775,7 +787,54 @@ impl NyaTermApp {
             .view
             .surfaces
             .insert(session_id.to_string(), surface.clone());
+        self.sync_terminal_keyword_source(session_id, &surface, cx);
         surface
+    }
+
+    pub(in crate::features) fn sync_terminal_keyword_source(
+        &self,
+        session_id: &str,
+        surface: &Entity<TerminalSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.terminal.view.views.get(session_id) else {
+            return;
+        };
+        let rules = view.keyword_highlights.snapshot();
+        let enabled = self.settings.keyword_config().enabled;
+        surface.update(cx, |surface, cx| {
+            surface.set_keyword_highlight_source(enabled, rules, cx);
+        });
+    }
+
+    pub(in crate::features) fn set_session_keyword_rules(
+        &mut self,
+        session_id: &str,
+        rules: Vec<nyaterm_core::models::KeywordHighlightRule>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.terminal.view.views.get_mut(session_id)
+            && view.keyword_highlights.replace(rules)
+        {
+            self.sync_terminal_surface_paint(session_id, cx);
+        }
+    }
+
+    pub(in crate::features) fn session_keyword_rules(
+        &self,
+        session_id: &str,
+    ) -> Option<&[nyaterm_core::models::KeywordHighlightRule]> {
+        self.terminal
+            .view
+            .views
+            .get(session_id)
+            .map(|view| view.keyword_highlights.rules())
+    }
+
+    pub(in crate::features) fn refresh_terminal_keyword_sources(&self, cx: &mut Context<Self>) {
+        for (id, surface) in &self.terminal.view.surfaces {
+            self.sync_terminal_keyword_source(id, surface, cx);
+        }
     }
 
     pub(in crate::features) fn remove_terminal_surface(&mut self, session_id: &str) {
@@ -801,16 +860,10 @@ impl NyaTermApp {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.refresh_terminal_local_mode(session_id, cx);
         if session_id.is_empty() {
             return false;
         }
-        self.terminal
-            .view
-            .frame_pipeline
-            .set_logical_line_snapshots(
-                self.settings.summary().terminal_wrap_mode
-                    == nyaterm_core::models::settings::TerminalWrapMode::None,
-            );
         let surface = self.ensure_terminal_surface(session_id, cx);
         let Some(view) = self.terminal.view.views.get(session_id) else {
             return false;
@@ -851,11 +904,12 @@ impl NyaTermApp {
         let font = self.gpui_terminal_font();
         let font_family = font.family;
         let font_fallbacks = font.fallbacks;
-        let font_size = self.settings.summary().terminal_font_size as f32;
+        let font_size = self.effective_terminal_font_size() as f32;
         let normal_weight = self.settings.summary().terminal_font_weight as f32;
         let bold_weight = self.settings.summary().terminal_font_weight_bold as f32;
         let bold_default_foreground = self.settings.summary().bold_default_foreground;
         let minimum_contrast_ratio = self.settings.terminal_minimum_contrast_ratio();
+        let show_command_blocks = self.settings.summary().terminal_show_command_blocks;
         let show_line_numbers = self.settings.summary().terminal_show_line_numbers;
         let max_line_number_digits = view.max_line_number_digits;
         let show_timestamps = self.settings.summary().terminal_show_timestamps;
@@ -879,13 +933,9 @@ impl NyaTermApp {
         let has_new = view.has_new_while_scrolled;
         let performance_overlay = view.performance_overlay;
         let skipped = view.skipped_output_chars;
-        let protocol_state = view.protocol_state;
-        let search_matches = if is_active
-            && !input_latency_active
-            && self.terminal.search.open
-            && self.terminal.search.mode == TerminalSearchMode::Buffer
-        {
-            self.terminal_buffer_matches().unwrap_or_default()
+        let protocol_state = self.apply_alternate_scroll_setting(view.protocol_state);
+        let search_matches = if is_active && !input_latency_active && self.terminal.search.open {
+            self.terminal_find_highlights()
         } else {
             std::sync::Arc::from([])
         };
@@ -958,6 +1008,7 @@ impl NyaTermApp {
                 minimum_contrast_ratio,
                 cell_width: cell_w,
                 cell_height: cell_h,
+                show_command_blocks,
                 show_line_numbers,
                 max_line_number_digits,
                 show_timestamps,
@@ -1099,19 +1150,13 @@ impl NyaTermApp {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_terminal_local_mode(session_id, cx);
         if session_id.is_empty() {
             return;
         }
         let is_active = self.session.active_id() == Some(session_id);
         let paint_started_at = Instant::now();
         self.ensure_paint_theme_caches();
-        self.terminal
-            .view
-            .frame_pipeline
-            .set_logical_line_snapshots(
-                self.settings.summary().terminal_wrap_mode
-                    == nyaterm_core::models::settings::TerminalWrapMode::None,
-            );
         let surface = self.ensure_terminal_surface(session_id, cx);
         // Read only the lightweight row/column pair for the active surface; no
         // snapshot is cloned, and inactive surfaces do not need this check.
@@ -1133,7 +1178,8 @@ impl NyaTermApp {
         let has_new = view.map(|v| v.has_new_while_scrolled).unwrap_or(false);
         let performance_overlay = view.and_then(|v| v.performance_overlay);
         let skipped = view.map(|v| v.skipped_output_chars).unwrap_or(0);
-        let protocol_state = view.map(|v| v.protocol_state).unwrap_or_default();
+        let protocol_state =
+            self.apply_alternate_scroll_setting(view.map(|v| v.protocol_state).unwrap_or_default());
         let target_line = view.and_then(|v| v.target_line);
         let command_blocks = view.map(|v| v.command_blocks.clone()).unwrap_or_default();
         let zebra_stripes_enabled = self.settings.summary().terminal_zebra_stripes_enabled;
@@ -1270,11 +1316,12 @@ impl NyaTermApp {
         let font = self.gpui_terminal_font();
         let font_family = font.family;
         let font_fallbacks = font.fallbacks;
-        let font_size = self.settings.summary().terminal_font_size as f32;
+        let font_size = self.effective_terminal_font_size() as f32;
         let normal_weight = self.settings.summary().terminal_font_weight as f32;
         let bold_weight = self.settings.summary().terminal_font_weight_bold as f32;
         let bold_default_foreground = self.settings.summary().bold_default_foreground;
         let minimum_contrast_ratio = self.settings.terminal_minimum_contrast_ratio();
+        let show_command_blocks = self.settings.summary().terminal_show_command_blocks;
         let show_line_numbers = self.settings.summary().terminal_show_line_numbers;
         let max_line_number_digits = view.map_or(1, |view| view.max_line_number_digits);
         let show_timestamps = self.settings.summary().terminal_show_timestamps;
@@ -1287,6 +1334,7 @@ impl NyaTermApp {
             .cell_metrics
             .unwrap_or(((font_size * 0.6).max(6.0), (font_size * 1.35).max(12.0)));
         let Some(snapshot) = snapshot else {
+            self.request_terminal_live_snapshot(session_id);
             if let Some(request_offset) = terminal_scroll_snapshot_request_offset(
                 scroll_offset,
                 scroll_residual_lines,
@@ -1318,6 +1366,9 @@ impl NyaTermApp {
                     );
                 }
             }
+            if surface.read(cx).wrap_layout_pending() {
+                return;
+            }
             let scroll_state = TerminalScrollVisualState {
                 history,
                 session_id: session_id.to_string(),
@@ -1345,6 +1396,7 @@ impl NyaTermApp {
                     minimum_contrast_ratio,
                     cell_width: cell_w,
                     cell_height: cell_h,
+                    show_command_blocks,
                     show_line_numbers,
                     max_line_number_digits,
                     show_timestamps,
@@ -1441,11 +1493,7 @@ impl NyaTermApp {
                     .push((search_match.start_col, search_match.end_col));
             }
         }
-        if enhanced
-            && is_active
-            && self.terminal.search.open
-            && self.terminal.search.mode == TerminalSearchMode::Buffer
-        {
+        if enhanced && is_active && self.terminal.search.open {
             let search_matches = self.terminal_buffer_matches().unwrap_or_default();
             let (abs_start, abs_end) =
                 crate::features::terminal::terminal_surface::terminal_snapshot_absolute_range(
@@ -1460,29 +1508,17 @@ impl NyaTermApp {
                         .min(occurrences.len().saturating_sub(1)),
                 )
                 .cloned();
-            let visible_matches = crate::features::terminal::terminal_search_runtime::terminal_matches_in_absolute_range(
-                &search_matches,
-                abs_start..abs_end,
-            );
-            let first_visible_index =
-                search_matches.partition_point(|search_match| search_match.line_index < abs_start);
-            for (visible_index, search_match) in visible_matches.iter().enumerate() {
-                let match_index = first_visible_index + visible_index;
-                let abs = search_match.line_index;
-                let view_row = abs - abs_start;
-                let range = (search_match.start_col, search_match.end_col);
-                search_ranges_by_line
-                    .entry(view_row)
-                    .or_default()
-                    .push(range);
-                if active_range
-                    .as_ref()
-                    .is_some_and(|active| active.contains(&match_index))
+            let highlights = self.terminal_find_highlights();
+            for hit in crate::features::terminal::terminal_search_runtime::terminal_matches_in_absolute_range(&highlights,abs_start..abs_end) {search_ranges_by_line.entry(hit.line_index-abs_start).or_default().push((hit.start_col,hit.end_col));}
+            if let Some(active) = active_range.and_then(|range| search_matches.get(range)) {
+                for hit in active
+                    .iter()
+                    .filter(|hit| (abs_start..abs_end).contains(&hit.line_index))
                 {
                     active_search_ranges_by_line
-                        .entry(view_row)
+                        .entry(hit.line_index - abs_start)
                         .or_default()
-                        .push(range);
+                        .push((hit.start_col, hit.end_col));
                 }
             }
         }
@@ -1636,6 +1672,7 @@ impl NyaTermApp {
                 minimum_contrast_ratio,
                 cell_width: cell_w,
                 cell_height: cell_h,
+                show_command_blocks,
                 show_line_numbers,
                 max_line_number_digits,
                 show_timestamps,
@@ -1751,14 +1788,17 @@ impl NyaTermApp {
         if session_id.is_empty() {
             return;
         }
-        let notify_started_at = Instant::now();
-        self.terminal
+        if self
+            .terminal
             .view
-            .frame_pipeline
-            .set_logical_line_snapshots(
-                self.settings.summary().terminal_wrap_mode
-                    == nyaterm_core::models::settings::TerminalWrapMode::None,
-            );
+            .surfaces
+            .get(session_id)
+            .is_some_and(|surface| surface.read(cx).wrap_layout_pending())
+        {
+            self.sync_terminal_surface_paint(session_id, cx);
+            return;
+        }
+        let notify_started_at = Instant::now();
         let surface = self.ensure_terminal_surface(session_id, cx);
         let Some(view) = self.terminal.view.views.get(session_id) else {
             return;
@@ -1900,14 +1940,17 @@ impl NyaTermApp {
         if session_id.is_empty() {
             return;
         }
-        let notify_started_at = Instant::now();
-        self.terminal
+        if self
+            .terminal
             .view
-            .frame_pipeline
-            .set_logical_line_snapshots(
-                self.settings.summary().terminal_wrap_mode
-                    == nyaterm_core::models::settings::TerminalWrapMode::None,
-            );
+            .surfaces
+            .get(session_id)
+            .is_some_and(|surface| surface.read(cx).wrap_layout_pending())
+        {
+            self.sync_terminal_surface_paint(session_id, cx);
+            return;
+        }
+        let notify_started_at = Instant::now();
         let surface = self.ensure_terminal_surface(session_id, cx);
         let Some(view) = self.terminal.view.views.get(session_id) else {
             return;
