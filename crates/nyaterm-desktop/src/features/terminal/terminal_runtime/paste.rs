@@ -53,7 +53,6 @@ impl NyaTermApp {
                 KittyClipboardTerminator::St,
             );
             let _ = self.write_session_protocol_response(&session_id, &packet);
-            self.mark_user_activity();
             cx.notify();
             return;
         }
